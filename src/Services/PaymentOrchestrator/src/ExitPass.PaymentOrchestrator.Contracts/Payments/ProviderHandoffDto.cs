@@ -29,4 +29,5 @@ public sealed record ProviderHandoffDto(
     IReadOnlyDictionary<string, string>? FormFields,
     string? QrPayload,
     string? QrImageBase64,
-    DateTimeOffset? ExpiresAtUtc);
+    DateTimeOffset? ExpiresAtUtc,
+    string? QrImageUrl = null);
