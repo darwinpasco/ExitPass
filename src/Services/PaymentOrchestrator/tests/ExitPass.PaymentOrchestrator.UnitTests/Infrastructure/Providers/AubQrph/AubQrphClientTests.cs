@@ -364,6 +364,34 @@ public sealed class AubQrphClientTests
     }
 
     [Fact]
+    public async Task QueryByMerchantOrderAsync_WhenSignedFeeTypeIsNotPhp_RejectsCurrencyMismatch()
+    {
+        using var fixture = new AubQrphTestFixture();
+        var responseFields = new Dictionary<string, string?>
+        {
+            ["status"] = "0",
+            ["result_code"] = "0",
+            ["mch_id"] = fixture.Options.MerchantId,
+            ["trade_type"] = AubQrphClient.CreateService,
+            ["trade_state"] = "SUCCESS",
+            ["out_trade_no"] = "EP_ORDER_0001",
+            ["transaction_id"] = "AUB-TXN-1",
+            ["total_fee"] = "5000",
+            ["fee_type"] = "USD",
+            ["time_end"] = "20261202204530"
+        };
+        var handler = new CapturingHandler((_, _) =>
+            CapturingHandler.Xml(fixture.SignProviderFields(responseFields)));
+
+        var exception = await Assert.ThrowsAsync<AubQrphProtocolException>(() =>
+            fixture.CreateClient(handler).QueryByMerchantOrderAsync(
+                new AubQrphMerchantOrderQueryRequest("EP_ORDER_0001"),
+                CancellationToken.None));
+
+        Assert.Equal("AUB_QRPH_STATUS_CURRENCY_MISMATCH", exception.Code);
+    }
+
+    [Fact]
     public async Task QueryByMerchantOrderAsync_WhenSignedPaidEvidenceHasWrongTradeType_RejectsProductMismatch()
     {
         using var fixture = new AubQrphTestFixture();

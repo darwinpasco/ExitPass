@@ -274,6 +274,12 @@ public sealed class AubQrphClient
         // configured currency instead of turning otherwise valid paid evidence into an
         // unrecoverable protocol failure.
         var currency = GetOptional(responseFields, "fee_type") ?? "PHP";
+        if (!string.Equals(currency, "PHP", StringComparison.Ordinal))
+        {
+            throw new AubQrphProtocolException(
+                "AUB_QRPH_STATUS_CURRENCY_MISMATCH",
+                "AUB merchant-order inquiry currency did not match the configured QRPh currency.");
+        }
         var completedAt = ParseManilaTimestamp(RequireOne(responseFields, "time_end"));
         if (totalFee is null || totalFee <= 0 || completedAt is null)
         {
