@@ -213,10 +213,11 @@ export function buildPaymentIntentBody(
   /*
    * ExitPass v1.2 BRD 18.3 Payment Initiation.
    * ExitPass v1.2 SDD 10.2.4 Initiate Payment Attempt.
-   * Invariant: WebPay customer-facing methods may initiate only through the PayMongo-backed server route.
+   * Invariant: WebPay submits only the customer-selected payment method. Provider routing and fallback
+   * remain server-owned and are never selected by the browser.
    */
   if (!["QRPH", "GCASH", "MAYA", "CARD"].includes(request.paymentMethod)) {
-    throw new Error("Only QRPh, GCash, Maya, and Card payment through PayMongo Checkout are available right now.");
+    throw new Error("Only QRPh, GCash, Maya, and Card payment are available right now.");
   }
 
   const body: PaymentIntentRequest = {
@@ -519,6 +520,9 @@ export async function createPaymentIntent(
         statusUrl: error.statusUrl,
         checkStatusUrl: error.checkStatusUrl,
         paymentMethod: error.paymentMethod,
+        selectedProviderCode: error.selectedProviderCode,
+        recoveryState: error.recoveryState,
+        replacementAllowed: error.replacementAllowed,
         amountMinorUnits: error.amountMinorUnits,
         currency: error.currency,
         siteName: error.siteName,
@@ -1072,7 +1076,16 @@ function normalizeHandoff(error: ApiError): WebPayHandoff | null {
   const handoffUrl = firstNonBlank(error.handoffUrl ?? undefined, handoff.handoffUrl ?? undefined);
   const checkoutUrl = firstNonBlank(error.checkoutUrl ?? undefined, handoff.checkoutUrl ?? undefined);
 
-  if (!resumePaymentUrl && !handoffUrl && !checkoutUrl && !handoff.qrCodeUrl && !handoff.expiresAt && !handoff.type) {
+  if (
+    !resumePaymentUrl &&
+    !handoffUrl &&
+    !checkoutUrl &&
+    !handoff.qrCodeUrl &&
+    !handoff.qrPayload &&
+    !handoff.qrImageUrl &&
+    !handoff.expiresAt &&
+    !handoff.type
+  ) {
     return null;
   }
 

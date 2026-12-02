@@ -32,8 +32,17 @@ export type WebPayHandoff = {
   checkoutUrl?: string | null;
   resumePaymentUrl?: string | null;
   qrCodeUrl?: string | null;
+  qrPayload?: string | null;
+  qrImageUrl?: string | null;
   expiresAt?: string | null;
 };
+
+export type WebPayPaymentRecoveryState =
+  | "NONE"
+  | "RECONCILIATION_REQUIRED"
+  | "REPLACEMENT_ALLOWED"
+  | "UNAVAILABLE"
+  | "EXPIRED";
 
 export type ParkingSessionSummary = {
   siteGroupName?: string | null;
@@ -87,6 +96,8 @@ export type PaymentIntentResponse = {
   routingReason?: string;
   status: string;
   handoff?: WebPayHandoff | null;
+  recoveryState?: WebPayPaymentRecoveryState | string | null;
+  replacementAllowed?: boolean;
   correlationId: string;
   siteName?: string | null;
   ticketReference?: string | null;
@@ -168,6 +179,11 @@ export type ParkingSessionResolveResponse = {
 
 export type WebPayPaymentAttemptStatusResponse = ParkingSessionResolveResponse & {
   paymentAttemptId: string;
+  selectedProviderCode?: string | null;
+  paymentMethod?: PaymentMethod | string | null;
+  handoff?: WebPayHandoff | null;
+  recoveryState?: WebPayPaymentRecoveryState | string | null;
+  replacementAllowed?: boolean;
   exitAuthorizationId?: string | null;
 };
 
@@ -252,6 +268,9 @@ export type ApiError = {
   statusUrl?: string | null;
   checkStatusUrl?: string | null;
   paymentMethod?: PaymentMethod | string;
+  selectedProviderCode?: string | null;
+  recoveryState?: WebPayPaymentRecoveryState | string | null;
+  replacementAllowed?: boolean;
   amountMinorUnits?: number | null;
   currency?: string | null;
   siteName?: string | null;
@@ -545,6 +564,9 @@ export type ActivePaymentAttemptState = {
   statusUrl?: string | null;
   checkStatusUrl?: string | null;
   paymentMethod?: PaymentMethod | string;
+  selectedProviderCode?: string | null;
+  recoveryState?: WebPayPaymentRecoveryState | string | null;
+  replacementAllowed?: boolean;
   amountMinorUnits?: number | null;
   currency?: string | null;
   siteName?: string | null;
