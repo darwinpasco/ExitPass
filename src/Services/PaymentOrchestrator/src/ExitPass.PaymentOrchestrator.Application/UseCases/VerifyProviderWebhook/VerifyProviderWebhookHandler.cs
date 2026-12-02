@@ -77,8 +77,19 @@ public sealed class VerifyProviderWebhookHandler
     /// <param name="request">The provider webhook request.</param>
     /// <param name="cancellationToken">The cancellation token.</param>
     /// <returns>The deterministic webhook handling result.</returns>
+    public Task<VerifyProviderWebhookResult> HandleAsync(
+        ProviderWebhookRequest request,
+        CancellationToken cancellationToken) =>
+        HandleAsync(request, verificationEnricher: null, cancellationToken);
+
+    /// <summary>
+    /// Verifies and processes a provider webhook, allowing a provider-specific
+    /// boundary to add only persisted internal correlation after authenticity
+    /// has been established.
+    /// </summary>
     public async Task<VerifyProviderWebhookResult> HandleAsync(
         ProviderWebhookRequest request,
+        Func<ProviderWebhookVerificationResult, CancellationToken, Task<ProviderWebhookVerificationResult>>? verificationEnricher,
         CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(request);
@@ -89,6 +100,11 @@ public sealed class VerifyProviderWebhookHandler
         _metrics.ProviderWebhookReceived(_adapter.ProviderCode, _adapter.ProviderProduct);
 
         var verification = await _adapter.VerifyWebhookAsync(request, cancellationToken);
+
+        if (verification.IsAuthentic && verificationEnricher is not null)
+        {
+            verification = await verificationEnricher(verification, cancellationToken).ConfigureAwait(false);
+        }
 
         activity?.SetTag("provider_event.id", verification.EventId);
         activity?.SetTag("provider_event.type", verification.EventType);
@@ -159,33 +175,6 @@ public sealed class VerifyProviderWebhookHandler
             return VerifyProviderWebhookResult.CreateRejected(resolvedRejectionCode);
         }
 
-        var isDuplicate = await _providerWebhookEventRepository.ExistsByProviderEventIdAsync(
-            _adapter.ProviderCode,
-            verification.EventId,
-            cancellationToken);
-
-        if (isDuplicate)
-        {
-            await ReplayDuplicateTerminalOutcomeAsync(
-                verification,
-                report,
-                activity,
-                cancellationToken);
-
-            _logger.LogInformation(
-                "Accepted duplicate provider webhook before persistence. ProviderCode {ProviderCode}, EventId {EventId}",
-                _adapter.ProviderCode,
-                verification.EventId);
-
-            activity?.SetTag("webhook.accepted", true);
-            activity?.SetTag("webhook.duplicate", true);
-            activity?.SetTag("webhook.ignored", false);
-
-            _metrics.ProviderWebhookDuplicateIgnored(_adapter.ProviderCode, _adapter.ProviderProduct);
-
-            return VerifyProviderWebhookResult.CreateAcceptedDuplicate(verification.EventId);
-        }
-
         var eventRecord = new ProviderWebhookEventRecord(
             Guid.NewGuid(),
             _adapter.ProviderCode,
@@ -200,64 +189,188 @@ public sealed class VerifyProviderWebhookHandler
             false,
             DateTimeOffset.UtcNow);
 
-        try
+        var outcomeCommittedTransactionally = false;
+        if (_providerWebhookEventRepository is IProviderWebhookOutcomeCommitter outcomeCommitter)
         {
-            await _providerWebhookEventRepository.AddAsync(eventRecord, cancellationToken);
+            ProviderWebhookOutcomeCommitResult commitResult;
+            try
+            {
+                commitResult = await outcomeCommitter.CommitVerifiedOutcomeAsync(
+                    eventRecord,
+                    verification.CanonicalStatus.ToString().ToUpperInvariant(),
+                    cancellationToken);
+            }
+            catch (ProviderWebhookEvidenceConflictException exception)
+            {
+                _logger.LogWarning(
+                    exception,
+                    "Rejected provider webhook because its event identifier conflicts with immutable callback evidence. ProviderCode {ProviderCode}, EventId {EventId}",
+                    _adapter.ProviderCode,
+                    verification.EventId);
+
+                TagRejected(activity, "WEBHOOK_DUPLICATE_EVIDENCE_MISMATCH");
+                return VerifyProviderWebhookResult.CreateRejected("WEBHOOK_DUPLICATE_EVIDENCE_MISMATCH");
+            }
+            catch (UnknownProviderSessionException exception)
+            {
+                _logger.LogWarning(
+                    exception,
+                    "Rejected provider webhook because the provider session is unknown at transactional commit. ProviderCode {ProviderCode}, EventId {EventId}, ProviderSessionId {ProviderSessionId}",
+                    _adapter.ProviderCode,
+                    verification.EventId,
+                    verification.ProviderSessionId);
+
+                TagRejected(activity, "WEBHOOK_UNKNOWN_PROVIDER_SESSION");
+                return VerifyProviderWebhookResult.CreateRejected("WEBHOOK_UNKNOWN_PROVIDER_SESSION");
+            }
+            catch (ProviderSessionOutcomeConflictException exception)
+            {
+                _logger.LogWarning(
+                    exception,
+                    "Rejected provider webhook because it conflicts with existing terminal provider-session evidence. ProviderCode {ProviderCode}, EventId {EventId}, ProviderSessionId {ProviderSessionId}",
+                    _adapter.ProviderCode,
+                    verification.EventId,
+                    verification.ProviderSessionId);
+
+                TagRejected(activity, "WEBHOOK_PROVIDER_SESSION_OUTCOME_CONFLICT");
+                return VerifyProviderWebhookResult.CreateRejected("WEBHOOK_PROVIDER_SESSION_OUTCOME_CONFLICT");
+            }
+
+            if (commitResult == ProviderWebhookOutcomeCommitResult.IdenticalDuplicate)
+            {
+                await ReplayDuplicateTerminalOutcomeAsync(
+                    verification,
+                    report,
+                    activity,
+                    cancellationToken);
+
+                _logger.LogInformation(
+                    "Accepted exact duplicate provider webhook after transactional commit. ProviderCode {ProviderCode}, EventId {EventId}",
+                    _adapter.ProviderCode,
+                    verification.EventId);
+
+                activity?.SetTag("webhook.accepted", true);
+                activity?.SetTag("webhook.duplicate", true);
+                activity?.SetTag("webhook.ignored", false);
+                _metrics.ProviderWebhookDuplicateIgnored(_adapter.ProviderCode, _adapter.ProviderProduct);
+
+                return VerifyProviderWebhookResult.CreateAcceptedDuplicate(verification.EventId);
+            }
+
+            outcomeCommittedTransactionally = true;
         }
-        catch (DuplicateProviderWebhookEventException)
+
+        if (!outcomeCommittedTransactionally)
         {
-            await ReplayDuplicateTerminalOutcomeAsync(
-                verification,
-                report,
-                activity,
-                cancellationToken);
-
-            _logger.LogInformation(
-                "Accepted duplicate provider webhook after unique-constraint detection. ProviderCode {ProviderCode}, EventId {EventId}",
-                _adapter.ProviderCode,
-                verification.EventId);
-
-            activity?.SetTag("webhook.accepted", true);
-            activity?.SetTag("webhook.duplicate", true);
-            activity?.SetTag("webhook.ignored", false);
-
-            _metrics.ProviderWebhookDuplicateIgnored(_adapter.ProviderCode, _adapter.ProviderProduct);
-
-            return VerifyProviderWebhookResult.CreateAcceptedDuplicate(verification.EventId);
-        }
-        catch (UnknownProviderSessionException exception)
-        {
-            _logger.LogWarning(
-                exception,
-                "Rejected provider webhook because the provider session is unknown. ProviderCode {ProviderCode}, EventId {EventId}, ProviderSessionId {ProviderSessionId}",
+            var isDuplicate = await _providerWebhookEventRepository.ExistsByProviderEventIdAsync(
                 _adapter.ProviderCode,
                 verification.EventId,
-                verification.ProviderSessionId);
-
-            TagRejected(activity, "WEBHOOK_UNKNOWN_PROVIDER_SESSION");
-            return VerifyProviderWebhookResult.CreateRejected("WEBHOOK_UNKNOWN_PROVIDER_SESSION");
-        }
-
-        try
-        {
-            await _providerSessionRepository.MarkWebhookOutcomeAsync(
-                _adapter.ProviderCode,
-                verification.ProviderSessionId,
-                verification.ProviderReference,
-                verification.CanonicalStatus.ToString().ToUpperInvariant(),
                 cancellationToken);
-        }
-        catch (UnknownProviderSessionException exception)
-        {
-            _logger.LogWarning(
-                exception,
-                "Rejected provider webhook because the provider session disappeared before outcome update. ProviderCode {ProviderCode}, EventId {EventId}, ProviderSessionId {ProviderSessionId}",
-                _adapter.ProviderCode,
-                verification.EventId,
-                verification.ProviderSessionId);
 
-            TagRejected(activity, "WEBHOOK_UNKNOWN_PROVIDER_SESSION");
-            return VerifyProviderWebhookResult.CreateRejected("WEBHOOK_UNKNOWN_PROVIDER_SESSION");
+            if (isDuplicate)
+            {
+                if (!await IsMatchingDuplicateEvidenceAsync(eventRecord, cancellationToken))
+                {
+                    TagRejected(activity, "WEBHOOK_DUPLICATE_EVIDENCE_MISMATCH");
+                    return VerifyProviderWebhookResult.CreateRejected("WEBHOOK_DUPLICATE_EVIDENCE_MISMATCH");
+                }
+
+                await ReplayDuplicateTerminalOutcomeAsync(
+                    verification,
+                    report,
+                    activity,
+                    cancellationToken);
+
+                _logger.LogInformation(
+                    "Accepted duplicate provider webhook before persistence. ProviderCode {ProviderCode}, EventId {EventId}",
+                    _adapter.ProviderCode,
+                    verification.EventId);
+
+                activity?.SetTag("webhook.accepted", true);
+                activity?.SetTag("webhook.duplicate", true);
+                activity?.SetTag("webhook.ignored", false);
+
+                _metrics.ProviderWebhookDuplicateIgnored(_adapter.ProviderCode, _adapter.ProviderProduct);
+
+                return VerifyProviderWebhookResult.CreateAcceptedDuplicate(verification.EventId);
+            }
+
+            try
+            {
+                await _providerWebhookEventRepository.AddAsync(eventRecord, cancellationToken);
+            }
+            catch (DuplicateProviderWebhookEventException)
+            {
+                if (!await IsMatchingDuplicateEvidenceAsync(eventRecord, cancellationToken))
+                {
+                    TagRejected(activity, "WEBHOOK_DUPLICATE_EVIDENCE_MISMATCH");
+                    return VerifyProviderWebhookResult.CreateRejected("WEBHOOK_DUPLICATE_EVIDENCE_MISMATCH");
+                }
+
+                await ReplayDuplicateTerminalOutcomeAsync(
+                    verification,
+                    report,
+                    activity,
+                    cancellationToken);
+
+                _logger.LogInformation(
+                    "Accepted duplicate provider webhook after unique-constraint detection. ProviderCode {ProviderCode}, EventId {EventId}",
+                    _adapter.ProviderCode,
+                    verification.EventId);
+
+                activity?.SetTag("webhook.accepted", true);
+                activity?.SetTag("webhook.duplicate", true);
+                activity?.SetTag("webhook.ignored", false);
+
+                _metrics.ProviderWebhookDuplicateIgnored(_adapter.ProviderCode, _adapter.ProviderProduct);
+
+                return VerifyProviderWebhookResult.CreateAcceptedDuplicate(verification.EventId);
+            }
+            catch (UnknownProviderSessionException exception)
+            {
+                _logger.LogWarning(
+                    exception,
+                    "Rejected provider webhook because the provider session is unknown. ProviderCode {ProviderCode}, EventId {EventId}, ProviderSessionId {ProviderSessionId}",
+                    _adapter.ProviderCode,
+                    verification.EventId,
+                    verification.ProviderSessionId);
+
+                TagRejected(activity, "WEBHOOK_UNKNOWN_PROVIDER_SESSION");
+                return VerifyProviderWebhookResult.CreateRejected("WEBHOOK_UNKNOWN_PROVIDER_SESSION");
+            }
+            try
+            {
+                await _providerSessionRepository.MarkWebhookOutcomeAsync(
+                    _adapter.ProviderCode,
+                    verification.ProviderSessionId,
+                    verification.ProviderReference,
+                    verification.CanonicalStatus.ToString().ToUpperInvariant(),
+                    cancellationToken);
+            }
+            catch (UnknownProviderSessionException exception)
+            {
+                _logger.LogWarning(
+                    exception,
+                    "Rejected provider webhook because the provider session disappeared before outcome update. ProviderCode {ProviderCode}, EventId {EventId}, ProviderSessionId {ProviderSessionId}",
+                    _adapter.ProviderCode,
+                    verification.EventId,
+                    verification.ProviderSessionId);
+
+                TagRejected(activity, "WEBHOOK_UNKNOWN_PROVIDER_SESSION");
+                return VerifyProviderWebhookResult.CreateRejected("WEBHOOK_UNKNOWN_PROVIDER_SESSION");
+            }
+            catch (ProviderSessionOutcomeConflictException exception)
+            {
+                _logger.LogWarning(
+                    exception,
+                    "Rejected provider webhook because it conflicts with existing terminal provider-session evidence. ProviderCode {ProviderCode}, EventId {EventId}, ProviderSessionId {ProviderSessionId}",
+                    _adapter.ProviderCode,
+                    verification.EventId,
+                    verification.ProviderSessionId);
+
+                TagRejected(activity, "WEBHOOK_PROVIDER_SESSION_OUTCOME_CONFLICT");
+                return VerifyProviderWebhookResult.CreateRejected("WEBHOOK_PROVIDER_SESSION_OUTCOME_CONFLICT");
+            }
         }
 
         if (!verification.IsTerminal)
@@ -309,6 +422,20 @@ public sealed class VerifyProviderWebhookHandler
         activity?.SetTag("parking_session_id", resolvedReport.ParkingSessionId);
 
         return VerifyProviderWebhookResult.CreateAccepted(verification.EventId);
+    }
+
+    private async Task<bool> IsMatchingDuplicateEvidenceAsync(
+        ProviderWebhookEventRecord eventRecord,
+        CancellationToken cancellationToken)
+    {
+        if (_providerWebhookEventRepository is IProviderWebhookDuplicateEvidenceVerifier verifier)
+        {
+            return await verifier.MatchesPersistedEvidenceAsync(eventRecord, cancellationToken);
+        }
+
+        // Existing providers retain their established duplicate behavior. AUB notifications
+        // must fail closed because their transaction id is also the security-sensitive event id.
+        return !string.Equals(_adapter.ProviderCode, "AUB", StringComparison.OrdinalIgnoreCase);
     }
 
     private async Task ReplayDuplicateTerminalOutcomeAsync(
@@ -455,9 +582,40 @@ public sealed class VerifyProviderWebhookHandler
             return false;
         }
 
+        var persistedStatus = NormalizeProviderSessionStatus(providerSession.SessionStatus);
+        var incomingStatus = NormalizeProviderSessionStatus(verification.CanonicalStatus.ToString());
+        if (IsTerminalProviderSessionStatus(persistedStatus) &&
+            !string.Equals(persistedStatus, incomingStatus, StringComparison.Ordinal))
+        {
+            rejectionCode = "WEBHOOK_PROVIDER_SESSION_OUTCOME_CONFLICT";
+            return false;
+        }
+
+        if (IsTerminalProviderSessionStatus(persistedStatus) &&
+            !string.IsNullOrWhiteSpace(providerSession.ProviderReference) &&
+            !string.IsNullOrWhiteSpace(verification.ProviderReference) &&
+            !string.Equals(providerSession.ProviderReference, verification.ProviderReference, StringComparison.Ordinal))
+        {
+            rejectionCode = "WEBHOOK_PROVIDER_REFERENCE_CONFLICT";
+            return false;
+        }
+
         rejectionCode = null;
         return true;
     }
+
+    private static string NormalizeProviderSessionStatus(string? status) =>
+        status?.Trim().ToUpperInvariant() switch
+        {
+            "SUCCESS" or "SUCCEEDED" or "PAID" or "CONFIRMED" => "PAID",
+            "FAILED" => "FAILED",
+            "EXPIRED" => "EXPIRED",
+            "CANCELLED" => "CANCELLED",
+            _ => "PENDING"
+        };
+
+    private static bool IsTerminalProviderSessionStatus(string status) =>
+        status is "PAID" or "FAILED" or "EXPIRED" or "CANCELLED";
 
     private static bool TryGetRequiredGuid(
         IReadOnlyDictionary<string, string> rawAttributes,

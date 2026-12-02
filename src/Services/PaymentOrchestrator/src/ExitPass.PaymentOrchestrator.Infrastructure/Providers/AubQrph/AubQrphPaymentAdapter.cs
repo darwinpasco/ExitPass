@@ -87,7 +87,9 @@ public sealed class AubQrphPaymentAdapter : IPaymentProviderAdapter, IProviderSt
 
         return new CreateProviderPaymentSessionResult(
             response.InvoiceId,
-            response.OutTradeNo,
+            string.IsNullOrWhiteSpace(response.TransactionId)
+                ? merchantOrderReference
+                : response.TransactionId,
             "AWAITING_CUSTOMER_ACTION",
             handoff,
             response.ExpiresAtUtc,
@@ -171,6 +173,11 @@ public sealed class AubQrphPaymentAdapter : IPaymentProviderAdapter, IProviderSt
         CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(request);
+        if (!_options.Enabled)
+        {
+            return Task.FromResult(Rejected("AUB_QRPH_DISABLED"));
+        }
+
         if (string.IsNullOrWhiteSpace(request.RawBody))
         {
             return Task.FromResult(Rejected("AUB_QRPH_NOTIFICATION_EMPTY"));

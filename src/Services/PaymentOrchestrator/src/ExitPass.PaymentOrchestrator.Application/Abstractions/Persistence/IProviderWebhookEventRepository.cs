@@ -40,3 +40,38 @@ public interface IProviderWebhookEventRepository
         ProviderWebhookEventRecord record,
         CancellationToken cancellationToken);
 }
+
+/// <summary>
+/// Compares a repeated provider event identifier with the immutable evidence that was
+/// previously persisted for that identifier. Providers that reuse an event identifier
+/// with different order, session, outcome, or payload evidence must be rejected.
+/// </summary>
+public interface IProviderWebhookDuplicateEvidenceVerifier
+{
+    Task<bool> MatchesPersistedEvidenceAsync(
+        ProviderWebhookEventRecord record,
+        CancellationToken cancellationToken);
+}
+
+/// <summary>
+/// Atomically persists verified callback evidence and the corresponding provider-session
+/// outcome. Production repositories implement this boundary so a committed callback can
+/// never be separated from its monotonic provider-session transition.
+/// </summary>
+public interface IProviderWebhookOutcomeCommitter
+{
+    Task<ProviderWebhookOutcomeCommitResult> CommitVerifiedOutcomeAsync(
+        ProviderWebhookEventRecord record,
+        string sessionStatus,
+        CancellationToken cancellationToken);
+}
+
+/// <summary>
+/// Describes whether a verified provider outcome created new durable evidence or exactly
+/// matched evidence that was already committed.
+/// </summary>
+public enum ProviderWebhookOutcomeCommitResult
+{
+    Persisted = 1,
+    IdenticalDuplicate = 2
+}

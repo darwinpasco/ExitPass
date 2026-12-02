@@ -220,6 +220,121 @@ public sealed class VerifyProviderWebhookHandlerTests
     }
 
     [Fact]
+    public async Task HandleAsync_WhenTransactionalCommitFindsIdenticalDuplicate_ReplaysOutcomeWithoutLegacyWrites()
+    {
+        var adapter = new Mock<IPaymentProviderAdapter>(MockBehavior.Strict);
+        var repository = new Mock<IProviderWebhookEventRepository>(MockBehavior.Strict);
+        var committer = repository.As<IProviderWebhookOutcomeCommitter>();
+        var providerSessions = new Mock<IProviderSessionRepository>(MockBehavior.Strict);
+        var reporter = new Mock<ICentralPmsPaymentOutcomeReporter>(MockBehavior.Strict);
+
+        adapter.SetupGet(x => x.ProviderCode).Returns("PAYMONGO");
+        adapter.SetupGet(x => x.ProviderProduct).Returns("PAYMONGO_CHECKOUT_SESSION");
+        adapter
+            .Setup(x => x.VerifyWebhookAsync(It.IsAny<ProviderWebhookRequest>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(CreateAuthenticCheckoutSessionPaidVerificationResult());
+        providerSessions
+            .Setup(x => x.FindByProviderSessionIdAsync("PAYMONGO", "cs_293285f3347f5496c48332d8", It.IsAny<CancellationToken>()))
+            .ReturnsAsync(CreateProviderSessionRecord("PAYMONGO", "cs_293285f3347f5496c48332d8"));
+        committer
+            .Setup(x => x.CommitVerifiedOutcomeAsync(
+                It.IsAny<ProviderWebhookEventRecord>(),
+                "SUCCEEDED",
+                It.IsAny<CancellationToken>()))
+            .ReturnsAsync(ProviderWebhookOutcomeCommitResult.IdenticalDuplicate);
+        reporter
+            .Setup(x => x.ReportVerifiedOutcomeAsync(It.IsAny<VerifiedPaymentOutcomeReport>(), It.IsAny<CancellationToken>()))
+            .Returns(Task.CompletedTask);
+
+        var handler = CreateHandler(adapter, repository, providerSessions, reporter);
+        var result = await handler.HandleAsync(CreateRequest(), CancellationToken.None);
+
+        Assert.True(result.Accepted);
+        Assert.True(result.Duplicate);
+        Assert.Equal("evt_test_009", result.Code);
+        repository.Verify(
+            x => x.ExistsByProviderEventIdAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<CancellationToken>()),
+            Times.Never);
+        repository.Verify(
+            x => x.AddAsync(It.IsAny<ProviderWebhookEventRecord>(), It.IsAny<CancellationToken>()),
+            Times.Never);
+        providerSessions.Verify(
+            x => x.MarkWebhookOutcomeAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string?>(), It.IsAny<string>(), It.IsAny<CancellationToken>()),
+            Times.Never);
+        reporter.Verify(
+            x => x.ReportVerifiedOutcomeAsync(It.IsAny<VerifiedPaymentOutcomeReport>(), It.IsAny<CancellationToken>()),
+            Times.Once);
+    }
+
+    [Fact]
+    public async Task HandleAsync_WhenTransactionalCommitFindsAlteredDuplicate_RejectsEvidence()
+    {
+        var adapter = new Mock<IPaymentProviderAdapter>(MockBehavior.Strict);
+        var repository = new Mock<IProviderWebhookEventRepository>(MockBehavior.Strict);
+        var committer = repository.As<IProviderWebhookOutcomeCommitter>();
+        var providerSessions = new Mock<IProviderSessionRepository>(MockBehavior.Strict);
+        var reporter = new Mock<ICentralPmsPaymentOutcomeReporter>(MockBehavior.Strict);
+
+        adapter.SetupGet(x => x.ProviderCode).Returns("PAYMONGO");
+        adapter.SetupGet(x => x.ProviderProduct).Returns("PAYMONGO_CHECKOUT_SESSION");
+        adapter
+            .Setup(x => x.VerifyWebhookAsync(It.IsAny<ProviderWebhookRequest>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(CreateAuthenticCheckoutSessionPaidVerificationResult());
+        providerSessions
+            .Setup(x => x.FindByProviderSessionIdAsync("PAYMONGO", "cs_293285f3347f5496c48332d8", It.IsAny<CancellationToken>()))
+            .ReturnsAsync(CreateProviderSessionRecord("PAYMONGO", "cs_293285f3347f5496c48332d8"));
+        committer
+            .Setup(x => x.CommitVerifiedOutcomeAsync(
+                It.IsAny<ProviderWebhookEventRecord>(),
+                "SUCCEEDED",
+                It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new ProviderWebhookEvidenceConflictException("evt_test_009"));
+
+        var handler = CreateHandler(adapter, repository, providerSessions, reporter);
+        var result = await handler.HandleAsync(CreateRequest(), CancellationToken.None);
+
+        Assert.False(result.Accepted);
+        Assert.Equal("WEBHOOK_DUPLICATE_EVIDENCE_MISMATCH", result.Code);
+        reporter.Verify(
+            x => x.ReportVerifiedOutcomeAsync(It.IsAny<VerifiedPaymentOutcomeReport>(), It.IsAny<CancellationToken>()),
+            Times.Never);
+    }
+
+    [Fact]
+    public async Task HandleAsync_WhenTransactionalCommitFindsTerminalConflict_RejectsOutcome()
+    {
+        var adapter = new Mock<IPaymentProviderAdapter>(MockBehavior.Strict);
+        var repository = new Mock<IProviderWebhookEventRepository>(MockBehavior.Strict);
+        var committer = repository.As<IProviderWebhookOutcomeCommitter>();
+        var providerSessions = new Mock<IProviderSessionRepository>(MockBehavior.Strict);
+        var reporter = new Mock<ICentralPmsPaymentOutcomeReporter>(MockBehavior.Strict);
+
+        adapter.SetupGet(x => x.ProviderCode).Returns("PAYMONGO");
+        adapter.SetupGet(x => x.ProviderProduct).Returns("PAYMONGO_CHECKOUT_SESSION");
+        adapter
+            .Setup(x => x.VerifyWebhookAsync(It.IsAny<ProviderWebhookRequest>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(CreateAuthenticCheckoutSessionPaidVerificationResult());
+        providerSessions
+            .Setup(x => x.FindByProviderSessionIdAsync("PAYMONGO", "cs_293285f3347f5496c48332d8", It.IsAny<CancellationToken>()))
+            .ReturnsAsync(CreateProviderSessionRecord("PAYMONGO", "cs_293285f3347f5496c48332d8"));
+        committer
+            .Setup(x => x.CommitVerifiedOutcomeAsync(
+                It.IsAny<ProviderWebhookEventRecord>(),
+                "SUCCEEDED",
+                It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new ProviderSessionOutcomeConflictException("cs_293285f3347f5496c48332d8"));
+
+        var handler = CreateHandler(adapter, repository, providerSessions, reporter);
+        var result = await handler.HandleAsync(CreateRequest(), CancellationToken.None);
+
+        Assert.False(result.Accepted);
+        Assert.Equal("WEBHOOK_PROVIDER_SESSION_OUTCOME_CONFLICT", result.Code);
+        reporter.Verify(
+            x => x.ReportVerifiedOutcomeAsync(It.IsAny<VerifiedPaymentOutcomeReport>(), It.IsAny<CancellationToken>()),
+            Times.Never);
+    }
+
+    [Fact]
     public async Task HandleAsync_WhenAuthoritativeWebhookIsFirstSeen_PersistsEventReportsOutcomeAndReturnsAccepted()
     {
         var adapter = new Mock<IPaymentProviderAdapter>(MockBehavior.Strict);
