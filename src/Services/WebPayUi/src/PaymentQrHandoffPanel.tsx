@@ -172,7 +172,9 @@ export function PaymentQrHandoffPanel({
 
   const recoveryState = normalizeRecoveryState(presentation.recoveryState);
   const display = getQrPaymentDisplay(presentation.paymentStatus, recoveryState);
-  const replacementAllowed = presentation.replacementAllowed === true;
+  const replacementAllowed =
+    presentation.replacementAllowed === true &&
+    (recoveryState === "REPLACEMENT_ALLOWED" || recoveryState === "EXPIRED");
   const qrImageSource = qrDataUrl || providerImageUrl;
   const showQr = display.kind === "pending" && Boolean(qrImageSource);
   const supportReference = formatCustomerSupportReference(presentation.correlationId);

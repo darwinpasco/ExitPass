@@ -132,26 +132,85 @@ describe("PaymentQrHandoffPanel", () => {
     expect(screen.queryByRole("button", { name: /replacement payment/i })).not.toBeInTheDocument();
   });
 
-  it("offers replacement only when the backend explicitly allows it", async () => {
-    const onRequestReplacement = vi.fn();
-    const fetchMock = stubStatus(statusResponse({
-      recoveryState: "REPLACEMENT_ALLOWED",
-      replacementAllowed: true,
-      paymentStatus: "EXPIRED"
-    }));
-    render(
-      <PaymentQrHandoffPanel
-        initialPresentation={initialPresentation}
-        onRequestReplacement={onRequestReplacement}
-      />
-    );
+  it("shows provider unavailability without offering a replacement or continuing automatic polling", async () => {
+    vi.useFakeTimers();
+    const fetchMock = stubStatus(statusResponse({ recoveryState: "UNAVAILABLE", replacementAllowed: false }));
+    render(<PaymentQrHandoffPanel initialPresentation={initialPresentation} onRequestReplacement={vi.fn()} />);
 
-    const replacementButton = await screen.findByRole("button", { name: /start a replacement payment/i });
-    await userEvent.click(replacementButton);
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(qrStatusPollIntervalMs * 3);
+    });
 
-    expect(onRequestReplacement).toHaveBeenCalledOnce();
-    expect(fetchMock.mock.calls.every((call) => (call[1] as RequestInit).method !== "POST")).toBe(true);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole("heading", { name: /qr payment unavailable/i })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /replacement payment/i })).not.toBeInTheDocument();
   });
+
+  it("shows an expired QR without a replacement action when the backend has not allowed replacement", async () => {
+    stubStatus(statusResponse({ recoveryState: "EXPIRED", replacementAllowed: false, paymentStatus: "EXPIRED" }));
+    render(<PaymentQrHandoffPanel initialPresentation={initialPresentation} onRequestReplacement={vi.fn()} />);
+
+    expect(await screen.findByRole("heading", { name: /qr payment expired/i })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /replacement payment/i })).not.toBeInTheDocument();
+  });
+
+  it("recovers through a manual status check after an automatic status request fails", async () => {
+    const fetchMock = vi.fn()
+      .mockRejectedValueOnce(new Error("temporary status failure"))
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: async () => statusResponse({ paymentStatus: "PAID" })
+      });
+    vi.stubGlobal("fetch", fetchMock);
+    render(<PaymentQrHandoffPanel initialPresentation={initialPresentation} />);
+
+    expect(await screen.findByRole("alert")).toHaveTextContent("temporary status failure");
+    await userEvent.click(screen.getByRole("button", { name: /check status/i }));
+
+    expect(await screen.findByRole("heading", { name: /payment confirmed/i })).toBeInTheDocument();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([
+    ["RECONCILIATION_REQUIRED", true],
+    ["REPLACEMENT_ALLOWED", false]
+  ])("fails closed for contradictory recovery state %s and replacementAllowed=%s", async (recoveryState, replacementAllowed) => {
+    stubStatus(statusResponse({ recoveryState, replacementAllowed }));
+    render(<PaymentQrHandoffPanel initialPresentation={initialPresentation} onRequestReplacement={vi.fn()} />);
+
+    await screen.findByRole("heading");
+    expect(screen.queryByRole("button", { name: /replacement payment/i })).not.toBeInTheDocument();
+  });
+
+  it.each(["REPLACEMENT_ALLOWED", "EXPIRED"])(
+    "offers replacement for %s only when the backend explicitly allows it",
+    async (recoveryState) => {
+      const onRequestReplacement = vi.fn();
+      const fetchMock = stubStatus(statusResponse({
+        recoveryState,
+        replacementAllowed: true,
+        paymentStatus: "EXPIRED"
+      }));
+      render(
+        <PaymentQrHandoffPanel
+          initialPresentation={initialPresentation}
+          onRequestReplacement={onRequestReplacement}
+        />
+      );
+
+      const replacementButton = await screen.findByRole("button", { name: /start a replacement payment/i });
+      await userEvent.click(replacementButton);
+
+      expect(onRequestReplacement).toHaveBeenCalledOnce();
+      expect(fetchMock.mock.calls.every((call) => (call[1] as RequestInit).method !== "POST")).toBe(true);
+    }
+  );
 
   it("rejects an insecure provider image URL and preserves status recovery", async () => {
     stubStatus(statusResponse({
