@@ -32,6 +32,7 @@ public sealed class WebPayPaymentIntentHandler
     private readonly IProviderPaymentHandoffInitiator _handoffInitiator;
     private readonly IProviderSessionRepository _providerSessionRepository;
     private readonly WebPayReturnUrlOptions _returnUrlOptions;
+    private readonly WebPayProviderBindingOptions _providerBindingOptions;
     private readonly ILogger<WebPayPaymentIntentHandler> _logger;
     private readonly PaymentOrchestratorMetrics _metrics;
 
@@ -53,7 +54,8 @@ public sealed class WebPayPaymentIntentHandler
         IProviderSessionRepository providerSessionRepository,
         IOptions<WebPayReturnUrlOptions> returnUrlOptions,
         ILogger<WebPayPaymentIntentHandler> logger,
-        PaymentOrchestratorMetrics? metrics = null)
+        PaymentOrchestratorMetrics? metrics = null,
+        IOptions<WebPayProviderBindingOptions>? providerBindingOptions = null)
     {
         _centralPmsClient = centralPmsClient ?? throw new ArgumentNullException(nameof(centralPmsClient));
         _routingPolicyResolver = routingPolicyResolver ?? throw new ArgumentNullException(nameof(routingPolicyResolver));
@@ -61,6 +63,7 @@ public sealed class WebPayPaymentIntentHandler
         _handoffInitiator = handoffInitiator ?? throw new ArgumentNullException(nameof(handoffInitiator));
         _providerSessionRepository = providerSessionRepository ?? throw new ArgumentNullException(nameof(providerSessionRepository));
         _returnUrlOptions = returnUrlOptions?.Value ?? throw new ArgumentNullException(nameof(returnUrlOptions));
+        _providerBindingOptions = providerBindingOptions?.Value ?? new WebPayProviderBindingOptions();
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
         _metrics = metrics ?? new PaymentOrchestratorMetrics();
     }
@@ -147,7 +150,7 @@ public sealed class WebPayPaymentIntentHandler
                 paymentMethod,
                 payableBasis.NetPayableMinorUnits!.Value,
                 payableBasis.Currency!,
-                request.PreferredProviderCode,
+                paymentMethod == PaymentMethodCode.QrPh ? null : request.PreferredProviderCode,
                 correlationId),
             cancellationToken);
 
@@ -169,12 +172,29 @@ public sealed class WebPayPaymentIntentHandler
                 FallbackProviderCode: route.FallbackProviderCode));
         }
 
-        if (IsUnsupportedWebPayPayMongoRoute(route.SelectedProviderCode, paymentMethod))
+        var durableRoute = await ApplyVerifiedTerminalFallbackAsync(
+            route,
+            parking.Value,
+            paymentMethod,
+            payableBasis.NetPayableMinorUnits!.Value,
+            payableBasis.Currency!,
+            correlationId,
+            cancellationToken);
+        if (durableRoute.Error is not null)
+        {
+            return WebPayPaymentIntentResult.Failure(durableRoute.Error);
+        }
+
+        route = durableRoute.Route
+            ?? throw new InvalidOperationException("Durable provider routing returned no route and no error.");
+        var selectedProviderCode = route.SelectedProviderCode!;
+
+        if (IsUnsupportedWebPayRoute(selectedProviderCode, paymentMethod))
         {
             return WebPayPaymentIntentResult.Failure(new WebPayPaymentIntentError(
                 422,
-                "WEBPAY_PAYMONGO_PROVIDER_ROUTE_REGRESSION",
-                $"WebPay QRPH, GCASH, MAYA, and CARD must route to PAYMONGO, but routing selected '{route.SelectedProviderCode}'.",
+                "WEBPAY_PROVIDER_ROUTE_NOT_SUPPORTED",
+                $"WebPay provider '{selectedProviderCode}' is not supported for payment method '{paymentMethod}'.",
                 false,
                 correlationId,
                 parking.Value.ParkingSessionId,
@@ -184,19 +204,19 @@ public sealed class WebPayPaymentIntentHandler
                 SiteName: WebPayDisplayNameSanitizer.ResolveSiteName(parking.Value.SiteName),
                 TicketReference: BlankToNull(parking.Value.TicketReference),
                 PlateNumber: BlankToNull(parking.Value.PlateNumber),
-                SelectedProviderCode: route.SelectedProviderCode,
+                SelectedProviderCode: selectedProviderCode,
                 FallbackProviderCode: route.FallbackProviderCode));
         }
 
         var centralPmsPaymentProviderRail = ResolveCentralPmsPaymentProviderRail(
-            route.SelectedProviderCode,
+            selectedProviderCode,
             paymentMethod);
         if (centralPmsPaymentProviderRail is null)
         {
             return WebPayPaymentIntentResult.Failure(new WebPayPaymentIntentError(
                 422,
                 "PAYMENT_PROVIDER_MAPPING_NOT_SUPPORTED",
-                $"No Central PMS payment provider rail mapping is configured for provider '{route.SelectedProviderCode}' and payment method '{paymentMethod}'.",
+                $"No Central PMS payment provider rail mapping is configured for provider '{selectedProviderCode}' and payment method '{paymentMethod}'.",
                 false,
                 correlationId,
                 parking.Value.ParkingSessionId,
@@ -206,7 +226,7 @@ public sealed class WebPayPaymentIntentHandler
                 SiteName: WebPayDisplayNameSanitizer.ResolveSiteName(parking.Value.SiteName),
                 TicketReference: BlankToNull(parking.Value.TicketReference),
                 PlateNumber: BlankToNull(parking.Value.PlateNumber),
-                SelectedProviderCode: route.SelectedProviderCode,
+                SelectedProviderCode: selectedProviderCode,
                 FallbackProviderCode: route.FallbackProviderCode));
         }
 
@@ -224,7 +244,7 @@ public sealed class WebPayPaymentIntentHandler
         {
             if (IsActivePaymentAttemptConflictCode(attemptResolution.Error.ErrorCode))
             {
-                _metrics.ActivePaymentAttemptConflict(paymentMethod, route.SelectedProviderCode);
+                _metrics.ActivePaymentAttemptConflict(paymentMethod, selectedProviderCode);
             }
 
             return WebPayPaymentIntentResult.Failure(attemptResolution.Error);
@@ -238,7 +258,7 @@ public sealed class WebPayPaymentIntentHandler
         try
         {
             providerProduct = _providerProductResolver.ResolveProviderProduct(
-                route.SelectedProviderCode,
+                selectedProviderCode,
                 paymentMethod);
         }
         catch (InvalidOperationException exception)
@@ -247,7 +267,7 @@ public sealed class WebPayPaymentIntentHandler
                 exception,
                 "Failed to resolve WebPay provider product. PaymentMethod {PaymentMethod}, SelectedProviderCode {SelectedProviderCode}, FallbackProviderCode {FallbackProviderCode}, CorrelationId {CorrelationId}",
                 paymentMethod,
-                route.SelectedProviderCode,
+                selectedProviderCode,
                 route.FallbackProviderCode,
                 correlationId);
 
@@ -255,7 +275,7 @@ public sealed class WebPayPaymentIntentHandler
                 exception,
                 resolvedParking,
                 paymentMethod,
-                route.SelectedProviderCode,
+                selectedProviderCode,
                 route.FallbackProviderCode,
                 null,
                 correlationId));
@@ -264,7 +284,7 @@ public sealed class WebPayPaymentIntentHandler
         _logger.LogInformation(
             "WebPay provider handoff route selected. PaymentMethod {PaymentMethod}, SelectedProviderCode {SelectedProviderCode}, FallbackProviderCode {FallbackProviderCode}, CentralPmsPaymentProviderRail {CentralPmsPaymentProviderRail}, ProviderProduct {ProviderProduct}, CorrelationId {CorrelationId}",
             paymentMethod,
-            route.SelectedProviderCode,
+            selectedProviderCode,
             route.FallbackProviderCode,
             centralPmsPaymentProviderRail,
             providerProduct,
@@ -289,6 +309,8 @@ public sealed class WebPayPaymentIntentHandler
             attempt.PaymentAttemptId,
             resolvedParking,
             paymentMethod,
+            route,
+            providerProduct,
             correlationId);
         InitiateProviderPaymentResponse handoff;
         try
@@ -311,7 +333,7 @@ public sealed class WebPayPaymentIntentHandler
             handoff = await _handoffInitiator.InitiateAsync(
                 new InitiateProviderPaymentRequest(
                     attempt.PaymentAttemptId,
-                    route.SelectedProviderCode,
+                    selectedProviderCode,
                     providerProduct,
                     paymentMethod,
                     resolvedParking.NetPayableMinorUnits!.Value,
@@ -332,7 +354,7 @@ public sealed class WebPayPaymentIntentHandler
                 exception,
                 "Provider handoff cannot be initiated because durable initiation state already exists. PaymentMethod {PaymentMethod}, SelectedProviderCode {SelectedProviderCode}, PaymentAttemptId {PaymentAttemptId}, ProviderSessionStatus {ProviderSessionStatus}, CorrelationId {CorrelationId}",
                 paymentMethod,
-                route.SelectedProviderCode,
+                selectedProviderCode,
                 attempt.PaymentAttemptId,
                 exception.Status,
                 correlationId);
@@ -352,18 +374,18 @@ public sealed class WebPayPaymentIntentHandler
                 SiteName: WebPayDisplayNameSanitizer.ResolveSiteName(resolvedParking.SiteName),
                 TicketReference: BlankToNull(resolvedParking.TicketReference),
                 PlateNumber: BlankToNull(resolvedParking.PlateNumber),
-                SelectedProviderCode: route.SelectedProviderCode,
+                SelectedProviderCode: selectedProviderCode,
                 FallbackProviderCode: route.FallbackProviderCode));
         }
         catch (InvalidOperationException exception)
         {
-            _metrics.ProviderCheckoutCreationFailed(route.SelectedProviderCode, providerProduct, exception.GetType().Name);
+            _metrics.ProviderCheckoutCreationFailed(selectedProviderCode, providerProduct, exception.GetType().Name);
 
             _logger.LogError(
                 exception,
                 "Failed to initiate WebPay provider handoff. PaymentMethod {PaymentMethod}, SelectedProviderCode {SelectedProviderCode}, FallbackProviderCode {FallbackProviderCode}, ProviderProduct {ProviderProduct}, PaymentAttemptId {PaymentAttemptId}, CorrelationId {CorrelationId}",
                 paymentMethod,
-                route.SelectedProviderCode,
+                selectedProviderCode,
                 route.FallbackProviderCode,
                 providerProduct,
                 attempt.PaymentAttemptId,
@@ -373,14 +395,14 @@ public sealed class WebPayPaymentIntentHandler
                 exception,
                 resolvedParking,
                 paymentMethod,
-                route.SelectedProviderCode,
+                selectedProviderCode,
                 route.FallbackProviderCode,
                 providerProduct,
                 correlationId,
                 attempt.PaymentAttemptId));
         }
 
-        _metrics.WebPayPaymentIntentCreated(paymentMethod, route.SelectedProviderCode);
+        _metrics.WebPayPaymentIntentCreated(paymentMethod, selectedProviderCode);
 
         return WebPayPaymentIntentResult.Success(BuildPaymentIntentResponse(
             attempt.PaymentAttemptId,
@@ -463,17 +485,25 @@ public sealed class WebPayPaymentIntentHandler
             providerSession.SessionStatus,
             correlationId);
 
+        var persistedRoute = route with
+        {
+            SelectedProviderCode = providerSession.ProviderCode,
+            FallbackProviderCode = providerSession.FallbackProviderCode,
+            RoutingPolicyId = providerSession.RoutingPolicyId ?? route.RoutingPolicyId,
+            RoutingReason = "PERSISTED_PROVIDER_SESSION_REUSED",
+            IsFallbackEligible = !string.IsNullOrWhiteSpace(providerSession.FallbackProviderCode)
+        };
         var handoff = BuildProviderHandoffResponseFromRecord(
             providerSession,
-            route.SelectedProviderCode ?? string.Empty,
-            providerProduct,
+            persistedRoute.SelectedProviderCode ?? string.Empty,
+            providerSession.ProviderProduct,
             attempt.PaymentAttemptId);
 
         return WebPayPaymentIntentResult.Success(BuildPaymentIntentResponse(
             attempt.PaymentAttemptId,
             resolvedParking,
             paymentMethod,
-            route,
+            persistedRoute,
             handoff,
             correlationId));
     }
@@ -515,7 +545,9 @@ public sealed class WebPayPaymentIntentHandler
             {
                 Type = handoff.ProviderHandoff.Type.ToString(),
                 HandoffUrl = handoff.ProviderHandoff.RedirectUrl,
-                QrCodeUrl = handoff.ProviderHandoff.QrPayload ?? handoff.ProviderHandoff.QrImageBase64,
+                QrCodeUrl = handoff.ProviderHandoff.QrImageUrl,
+                QrPayload = handoff.ProviderHandoff.QrPayload,
+                QrImageUrl = handoff.ProviderHandoff.QrImageUrl,
                 ExpiresAt = handoff.ProviderHandoff.ExpiresAtUtc ?? handoff.ExpiresAtUtc
             },
             CorrelationId = correlationId
@@ -611,7 +643,7 @@ public sealed class WebPayPaymentIntentHandler
             return new WebPayPaymentIntentError(
                 422,
                 "UNSUPPORTED_PAYMENT_METHOD",
-                "WebPay supports only QRPH, GCASH, MAYA, and CARD payment initiation through PayMongo.",
+                "WebPay supports QRPH through its configured provider order and GCASH, MAYA, and CARD through PayMongo.",
                 false,
                 correlationId,
                 PaymentMethod: Normalize(request.PaymentMethod!));
@@ -1114,17 +1146,9 @@ public sealed class WebPayPaymentIntentHandler
             parking.ParkingSessionId!.Value,
             cancellationToken);
 
-        if (providerSession is not null && !string.IsNullOrWhiteSpace(providerSession.RedirectUrl))
-        {
-            return PaymentAttemptResolution.Failure(BuildActivePaymentAttemptError(
-                attempt.Error,
-                parking,
-                paymentMethod,
-                correlationId,
-                providerSession));
-        }
-
-        if (activeAttemptId is null || activeAttemptId == Guid.Empty)
+        if (activeAttemptId is null || activeAttemptId == Guid.Empty ||
+            providerSession is null ||
+            !IsVerifiedTerminalNonCollectible(providerSession))
         {
             return PaymentAttemptResolution.Failure(BuildActivePaymentAttemptError(
                 attempt.Error,
@@ -1137,8 +1161,9 @@ public sealed class WebPayPaymentIntentHandler
         /*
          * ExitPass v1.2 BRD 9.13 Timeout, Retry, and Duplicate Handling.
          * ExitPass v1.2 SDD 6.4 Finalize Payment and 9.2 Payments Domain.
-         * Invariant: a PaymentAttempt with no persisted hosted checkout URL is not resumable and must not keep
-         * the one-active-attempt reservation for the ParkingSession indefinitely.
+         * Invariant: only durable dispatch-confirmed terminal non-collectible provider evidence permits an
+         * active PaymentAttempt to be failed and replaced. Missing, uncertain, unknown, or reusable handoff
+         * evidence remains reconciliation-owned and cannot authorize a second collectible provider order.
          */
         var recovery = await _centralPmsClient.FinalizePaymentAttemptAsync(
             activeAttemptId.Value,
@@ -1232,20 +1257,49 @@ public sealed class WebPayPaymentIntentHandler
             parking.ParkingSessionId,
             providerSession?.PaymentAttemptId ?? error?.PaymentAttemptId,
             providerSession?.SessionStatus,
-            providerSession is null || string.IsNullOrWhiteSpace(providerSession.RedirectUrl)
-                ? null
-                : new WebPayPaymentHandoffDto
-                {
-                    Type = "Redirect",
-                    HandoffUrl = providerSession.RedirectUrl,
-                    ExpiresAt = providerSession.ExpiresAtUtc
-                },
+            BuildResumableHandoff(providerSession),
             paymentMethod,
             parking.NetPayableMinorUnits,
             parking.Currency,
             WebPayDisplayNameSanitizer.ResolveSiteName(parking.SiteName),
             BlankToNull(parking.TicketReference),
-            BlankToNull(parking.PlateNumber));
+            BlankToNull(parking.PlateNumber),
+            providerSession?.ProviderCode,
+            providerSession?.FallbackProviderCode,
+            providerSession?.ProviderProduct);
+    }
+
+    private static WebPayPaymentHandoffDto? BuildResumableHandoff(ProviderSessionRecord? providerSession)
+    {
+        if (providerSession is null)
+        {
+            return null;
+        }
+
+        if (!string.IsNullOrWhiteSpace(providerSession.RedirectUrl))
+        {
+            return new WebPayPaymentHandoffDto
+            {
+                Type = "Redirect",
+                HandoffUrl = providerSession.RedirectUrl,
+                ExpiresAt = providerSession.ExpiresAtUtc
+            };
+        }
+
+        if (string.IsNullOrWhiteSpace(providerSession.QrPayload) &&
+            string.IsNullOrWhiteSpace(providerSession.QrImageUrl))
+        {
+            return null;
+        }
+
+        return new WebPayPaymentHandoffDto
+        {
+            Type = "QrDisplay",
+            QrCodeUrl = providerSession.QrImageUrl,
+            QrPayload = providerSession.QrPayload,
+            QrImageUrl = providerSession.QrImageUrl,
+            ExpiresAt = providerSession.ExpiresAtUtc
+        };
     }
 
     private static bool IsReusableProviderSession(ProviderSessionRecord providerSession)
@@ -1312,7 +1366,8 @@ public sealed class WebPayPaymentIntentHandler
                 null,
                 providerSession.QrPayload,
                 null,
-                providerSession.ExpiresAtUtc),
+                providerSession.ExpiresAtUtc,
+                providerSession.QrImageUrl),
             providerSession.ExpiresAtUtc);
     }
 
@@ -1345,10 +1400,152 @@ public sealed class WebPayPaymentIntentHandler
             ProviderProduct: providerProduct);
     }
 
-    private static bool IsUnsupportedWebPayPayMongoRoute(string selectedProviderCode, string paymentMethod)
+    private async Task<ProviderRouteResolution> ApplyVerifiedTerminalFallbackAsync(
+        ResolvePaymentProviderRouteResponse route,
+        CentralPmsResolvedParking parking,
+        string paymentMethod,
+        long amountMinorUnits,
+        string currency,
+        Guid correlationId,
+        CancellationToken cancellationToken)
     {
-        return IsSupportedWebPayPaymentMethod(paymentMethod) &&
-            !string.Equals(Normalize(selectedProviderCode), ProviderCode.PayMongo, StringComparison.Ordinal);
+        if (string.IsNullOrWhiteSpace(route.SelectedProviderCode))
+        {
+            return ProviderRouteResolution.Success(route);
+        }
+
+        var previous = await _providerSessionRepository.FindLatestByParkingSessionIdAsync(
+            parking.ParkingSessionId!.Value,
+            cancellationToken);
+        if (previous is null)
+        {
+            return ProviderRouteResolution.Success(route);
+        }
+
+        if (!IsVerifiedTerminalNonCollectible(previous))
+        {
+            return ProviderRouteResolution.Failure(BuildProviderReconciliationError(
+                previous,
+                parking,
+                paymentMethod,
+                amountMinorUnits,
+                currency,
+                correlationId));
+        }
+
+        var samePayableAndPolicy =
+            previous.RoutingPolicyId == route.RoutingPolicyId &&
+            previous.AmountMinorUnits == amountMinorUnits &&
+            string.Equals(previous.CurrencyCode, currency, StringComparison.OrdinalIgnoreCase);
+        if (!samePayableAndPolicy ||
+            !route.IsFallbackEligible ||
+            string.IsNullOrWhiteSpace(route.FallbackProviderCode) ||
+            string.Equals(route.SelectedProviderCode, route.FallbackProviderCode, StringComparison.OrdinalIgnoreCase))
+        {
+            return ProviderRouteResolution.Success(route);
+        }
+
+        var previousWasConfiguredPrimary =
+            string.Equals(previous.ProviderCode, route.SelectedProviderCode, StringComparison.OrdinalIgnoreCase) &&
+            string.Equals(previous.FallbackProviderCode, route.FallbackProviderCode, StringComparison.OrdinalIgnoreCase);
+        if (!previousWasConfiguredPrimary)
+        {
+            var previousWasConfiguredSecondary =
+                string.Equals(previous.ProviderCode, route.FallbackProviderCode, StringComparison.OrdinalIgnoreCase) &&
+                (string.IsNullOrWhiteSpace(previous.FallbackProviderCode) ||
+                 string.Equals(previous.FallbackProviderCode, previous.ProviderCode, StringComparison.OrdinalIgnoreCase));
+            return previousWasConfiguredSecondary
+                ? ProviderRouteResolution.Failure(BuildProviderOrderExhaustedError(
+                    previous,
+                    parking,
+                    paymentMethod,
+                    amountMinorUnits,
+                    currency,
+                    correlationId))
+                : ProviderRouteResolution.Success(route);
+        }
+
+        _logger.LogInformation(
+            "Selecting the configured secondary provider for a new WebPay attempt after verified terminal non-collectible evidence. ParkingSessionId {ParkingSessionId}, PreviousPaymentAttemptId {PreviousPaymentAttemptId}, PreviousProviderCode {PreviousProviderCode}, SelectedProviderCode {SelectedProviderCode}, RoutingPolicyId {RoutingPolicyId}",
+            parking.ParkingSessionId,
+            previous.PaymentAttemptId,
+            previous.ProviderCode,
+            route.FallbackProviderCode,
+            route.RoutingPolicyId);
+
+        return ProviderRouteResolution.Success(route with
+        {
+            SelectedProviderCode = route.FallbackProviderCode,
+            FallbackProviderCode = null,
+            RoutingReason = "FALLBACK_PROVIDER_SELECTED_VERIFIED_NONCOLLECTIBLE",
+            IsFallbackEligible = false
+        });
+    }
+
+    private static WebPayPaymentIntentError BuildProviderReconciliationError(
+        ProviderSessionRecord previous,
+        CentralPmsResolvedParking parking,
+        string paymentMethod,
+        long amountMinorUnits,
+        string currency,
+        Guid correlationId) =>
+        new(
+            409,
+            "PAYMENT_PROVIDER_HANDOFF_RECONCILIATION_REQUIRED",
+            "A previous provider order may still be collectible. Refresh payment status before starting another provider order.",
+            true,
+            correlationId,
+            parking.ParkingSessionId,
+            previous.PaymentAttemptId,
+            previous.SessionStatus,
+            BuildResumableHandoff(previous),
+            paymentMethod,
+            amountMinorUnits,
+            currency,
+            WebPayDisplayNameSanitizer.ResolveSiteName(parking.SiteName),
+            BlankToNull(parking.TicketReference),
+            BlankToNull(parking.PlateNumber),
+            previous.ProviderCode,
+            previous.FallbackProviderCode,
+            previous.ProviderProduct);
+
+    private static WebPayPaymentIntentError BuildProviderOrderExhaustedError(
+        ProviderSessionRecord previous,
+        CentralPmsResolvedParking parking,
+        string paymentMethod,
+        long amountMinorUnits,
+        string currency,
+        Guid correlationId) =>
+        new(
+            503,
+            "PAYMENT_PROVIDER_ORDER_EXHAUSTED",
+            "The configured primary and secondary provider orders are terminal and non-collectible. No further automatic provider switch is permitted.",
+            false,
+            correlationId,
+            parking.ParkingSessionId,
+            previous.PaymentAttemptId,
+            previous.SessionStatus,
+            PaymentMethod: paymentMethod,
+            AmountMinorUnits: amountMinorUnits,
+            Currency: currency,
+            SiteName: WebPayDisplayNameSanitizer.ResolveSiteName(parking.SiteName),
+            TicketReference: BlankToNull(parking.TicketReference),
+            PlateNumber: BlankToNull(parking.PlateNumber),
+            SelectedProviderCode: previous.ProviderCode,
+            FallbackProviderCode: previous.FallbackProviderCode,
+            ProviderProduct: previous.ProviderProduct);
+
+    private static bool IsVerifiedTerminalNonCollectible(ProviderSessionRecord session) =>
+        string.Equals(session.DispatchState, "DISPATCH_CONFIRMED", StringComparison.Ordinal) &&
+        Normalize(session.SessionStatus) is "FAILED" or "EXPIRED" or "CANCELLED";
+
+    private static bool IsUnsupportedWebPayRoute(string selectedProviderCode, string paymentMethod)
+    {
+        var provider = Normalize(selectedProviderCode);
+        var method = Normalize(paymentMethod);
+        return method == PaymentMethodCode.QrPh
+            ? provider is not (ProviderCode.PayMongo or ProviderCode.Aub)
+            : IsSupportedWebPayPaymentMethod(method) && provider != ProviderCode.PayMongo;
     }
 
     private static bool IsSupportedWebPayPaymentMethod(string paymentMethod)
@@ -1393,10 +1590,12 @@ public sealed class WebPayPaymentIntentHandler
             : string.Join("  ", parts);
     }
 
-    private static Dictionary<string, string> BuildProviderMetadata(
+    private Dictionary<string, string> BuildProviderMetadata(
         Guid paymentAttemptId,
         CentralPmsResolvedParking parking,
         string paymentMethod,
+        ResolvePaymentProviderRouteResponse route,
+        string providerProduct,
         Guid correlationId)
     {
         var metadata = new Dictionary<string, string>
@@ -1406,12 +1605,32 @@ public sealed class WebPayPaymentIntentHandler
             ["tariff_snapshot_id"] = parking.TariffSnapshotId!.Value.ToString(),
             ["payment_method"] = paymentMethod,
             ["requested_by"] = RequestedBy,
-            ["correlation_id"] = correlationId.ToString()
+            ["correlation_id"] = correlationId.ToString(),
+            ["selected_provider_code"] = route.SelectedProviderCode ?? string.Empty,
+            ["provider_product"] = providerProduct,
+            ["merchant_order_reference"] = BuildMerchantOrderReference(paymentAttemptId)
         };
+
+        if (route.RoutingPolicyId.HasValue)
+        {
+            metadata["routing_policy_id"] = route.RoutingPolicyId.Value.ToString("D");
+        }
+
+        AddMetadata(metadata, "fallback_provider_code", route.FallbackProviderCode);
+        var isAub = string.Equals(route.SelectedProviderCode, ProviderCode.Aub, StringComparison.OrdinalIgnoreCase);
+        metadata["merchant_profile_code"] = isAub
+            ? _providerBindingOptions.AubMerchantProfileCode
+            : _providerBindingOptions.PayMongoMerchantProfileCode;
+        metadata["provider_environment"] = isAub
+            ? _providerBindingOptions.AubEnvironment
+            : _providerBindingOptions.PayMongoEnvironment;
 
         AddMetadata(metadata, "site_name", WebPayDisplayNameSanitizer.ResolveSiteName(parking.SiteName));
         return metadata;
     }
+
+    private static string BuildMerchantOrderReference(Guid paymentAttemptId) =>
+        "EP" + paymentAttemptId.ToString("N")[..30];
 
     private static string BuildReturnUrl(
         string publicBaseUrl,
@@ -1519,6 +1738,7 @@ public sealed class WebPayPaymentIntentHandler
             (ProviderCode.PayMongo, PaymentMethodCode.GCash) => "PAYMONGO_CHECKOUT_SESSION",
             (ProviderCode.PayMongo, PaymentMethodCode.Maya) => "PAYMONGO_CHECKOUT_SESSION",
             (ProviderCode.PayMongo, PaymentMethodCode.Card) => "PAYMONGO_CHECKOUT_SESSION",
+            (ProviderCode.Aub, PaymentMethodCode.QrPh) => "AUB_QRPH",
             _ => null
         };
     }
@@ -1571,6 +1791,17 @@ public sealed class WebPayPaymentIntentHandler
             new(decision, null);
 
         public static StatutoryReadinessValidation Failure(WebPayPaymentIntentError error) =>
+            new(null, error);
+    }
+
+    private sealed record ProviderRouteResolution(
+        ResolvePaymentProviderRouteResponse? Route,
+        WebPayPaymentIntentError? Error)
+    {
+        public static ProviderRouteResolution Success(ResolvePaymentProviderRouteResponse route) =>
+            new(route, null);
+
+        public static ProviderRouteResolution Failure(WebPayPaymentIntentError error) =>
             new(null, error);
     }
 
