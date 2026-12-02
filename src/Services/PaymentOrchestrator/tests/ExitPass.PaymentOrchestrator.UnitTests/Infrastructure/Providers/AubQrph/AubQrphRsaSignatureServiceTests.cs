@@ -56,7 +56,84 @@ public sealed class AubQrphRsaSignatureServiceTests : IDisposable
         Assert.True(service.Verify(fields, Sign(platform, fields)));
     }
 
-    private AubQrphRsaSignatureService CreateService(RSA merchant, RSA platform, bool headerlessPublicKey = false)
+    [Fact]
+    public void ValidateKeyMaterial_WithConfiguredRsa2048Keys_Succeeds()
+    {
+        using var merchant = RSA.Create(2048);
+        using var platform = RSA.Create(2048);
+
+        var exception = Record.Exception(() => CreateService(merchant, platform).ValidateKeyMaterial());
+
+        Assert.Null(exception);
+    }
+
+    [Fact]
+    public void ValidateKeyMaterial_WithMissingPrivateKey_FailsClosed()
+    {
+        using var merchant = RSA.Create(2048);
+        using var platform = RSA.Create(2048);
+        var service = CreateService(merchant, platform);
+        foreach (var path in Directory.EnumerateFiles(_directory, "merchant-*.pem"))
+        {
+            File.Delete(path);
+        }
+
+        var exception = Assert.Throws<AubQrphProtocolException>(() => service.ValidateKeyMaterial());
+
+        Assert.Equal("AUB_QRPH_SIGNING_KEY_UNREADABLE", exception.Code);
+    }
+
+    [Fact]
+    public void ValidateKeyMaterial_WithDifferentConfiguredFingerprint_FailsClosed()
+    {
+        using var merchant = RSA.Create(2048);
+        using var platform = RSA.Create(2048);
+        using var different = RSA.Create(2048);
+        var service = CreateService(
+            merchant,
+            platform,
+            signingFingerprintOverride: Convert.ToHexString(SHA256.HashData(different.ExportSubjectPublicKeyInfo())));
+
+        var exception = Assert.Throws<AubQrphProtocolException>(() => service.ValidateKeyMaterial());
+
+        Assert.Equal("AUB_QRPH_SIGNING_KEY_FINGERPRINT_MISMATCH", exception.Code);
+    }
+
+    [Fact]
+    public void Sign_WhenConfiguredKeyFileIsReplacedAfterStartup_FailsFingerprintCheck()
+    {
+        using var fixture = new AubQrphTestFixture();
+        using var replacement = RSA.Create(2048);
+        File.WriteAllText(fixture.MerchantKeyPath, replacement.ExportPkcs8PrivateKeyPem());
+
+        var exception = Assert.Throws<AubQrphProtocolException>(() =>
+            fixture.SignatureService.Sign(new Dictionary<string, string?> { ["mch_id"] = fixture.Options.MerchantId }));
+
+        Assert.Equal("AUB_QRPH_SIGNING_KEY_FINGERPRINT_MISMATCH", exception.Code);
+    }
+
+    [Fact]
+    public void Verify_WhenConfiguredPlatformKeyFileIsReplacedAfterStartup_FailsFingerprintCheck()
+    {
+        using var fixture = new AubQrphTestFixture();
+        var fields = new Dictionary<string, string?> { ["status"] = "0" };
+        var signature = Sign(fixture.PlatformKey, fields);
+        using var replacement = RSA.Create(2048);
+        File.WriteAllText(
+            fixture.PlatformKeyPath,
+            Convert.ToBase64String(replacement.ExportSubjectPublicKeyInfo()));
+
+        var exception = Assert.Throws<AubQrphProtocolException>(() =>
+            fixture.SignatureService.Verify(fields, signature));
+
+        Assert.Equal("AUB_QRPH_PLATFORM_KEY_FINGERPRINT_MISMATCH", exception.Code);
+    }
+
+    private AubQrphRsaSignatureService CreateService(
+        RSA merchant,
+        RSA platform,
+        bool headerlessPublicKey = false,
+        string? signingFingerprintOverride = null)
     {
         var merchantPath = Path.Combine(_directory, $"merchant-{Guid.NewGuid():N}.pem");
         var platformPath = Path.Combine(_directory, $"platform-{Guid.NewGuid():N}.txt");
@@ -73,7 +150,11 @@ public sealed class AubQrphRsaSignatureServiceTests : IDisposable
             MerchantProfile = "AUB_DEV",
             Environment = "TEST",
             SigningPrivateKeyPath = merchantPath,
+            SigningPublicKeySpkiSha256 = signingFingerprintOverride ??
+                Convert.ToHexString(SHA256.HashData(merchant.ExportSubjectPublicKeyInfo())),
             PlatformVerificationKeyPath = platformPath,
+            PlatformVerificationKeySpkiSha256 =
+                Convert.ToHexString(SHA256.HashData(platform.ExportSubjectPublicKeyInfo())),
             NotificationUrl = "https://example.test/v1/provider/aub/qrph/notifications",
             MerchantCreateIp = "127.0.0.1"
         }));

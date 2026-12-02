@@ -25,6 +25,11 @@ public sealed class AubQrphRsaSignatureService
     {
         var canonical = AubQrphCanonicalizer.Canonicalize(fields);
         using var rsa = LoadPrivateKey(_options.SigningPrivateKeyPath);
+        RequireFingerprint(
+            rsa,
+            _options.SigningPublicKeySpkiSha256,
+            "AUB_QRPH_SIGNING_KEY_FINGERPRINT_MISMATCH",
+            "AUB QRPh signing key did not match its configured public fingerprint.");
         var signature = rsa.SignData(
             Encoding.UTF8.GetBytes(canonical),
             HashAlgorithmName.SHA256,
@@ -51,11 +56,37 @@ public sealed class AubQrphRsaSignatureService
 
         var canonical = AubQrphCanonicalizer.Canonicalize(fields);
         using var rsa = LoadPublicKey(_options.PlatformVerificationKeyPath);
+        RequireFingerprint(
+            rsa,
+            _options.PlatformVerificationKeySpkiSha256,
+            "AUB_QRPH_PLATFORM_KEY_FINGERPRINT_MISMATCH",
+            "AUB platform verification key did not match its configured public fingerprint.");
         return rsa.VerifyData(
             Encoding.UTF8.GetBytes(canonical),
             signatureBytes,
             HashAlgorithmName.SHA256,
             RSASignaturePadding.Pkcs1);
+    }
+
+    /// <summary>
+    /// Loads and validates both configured key files without signing or exposing key material.
+    /// Enabled AUB environments call this during application startup so an unreadable mount or
+    /// invalid key cannot remain latent until the first payment request.
+    /// </summary>
+    public void ValidateKeyMaterial()
+    {
+        using var privateKey = LoadPrivateKey(_options.SigningPrivateKeyPath);
+        using var platformKey = LoadPublicKey(_options.PlatformVerificationKeyPath);
+        RequireFingerprint(
+            privateKey,
+            _options.SigningPublicKeySpkiSha256,
+            "AUB_QRPH_SIGNING_KEY_FINGERPRINT_MISMATCH",
+            "AUB QRPh signing key did not match its configured public fingerprint.");
+        RequireFingerprint(
+            platformKey,
+            _options.PlatformVerificationKeySpkiSha256,
+            "AUB_QRPH_PLATFORM_KEY_FINGERPRINT_MISMATCH",
+            "AUB platform verification key did not match its configured public fingerprint.");
     }
 
     private static RSA LoadPrivateKey(string path)
@@ -130,6 +161,16 @@ public sealed class AubQrphRsaSignatureService
         {
             rsa.Dispose();
             throw new AubQrphProtocolException(code, "AUB QRPh requires an RSA-2048 key.");
+        }
+    }
+
+    private static void RequireFingerprint(RSA rsa, string expected, string code, string message)
+    {
+        var actual = Convert.ToHexString(SHA256.HashData(rsa.ExportSubjectPublicKeyInfo()));
+        if (string.IsNullOrWhiteSpace(expected) ||
+            !string.Equals(actual, expected.Trim(), StringComparison.OrdinalIgnoreCase))
+        {
+            throw new AubQrphProtocolException(code, message);
         }
     }
 }

@@ -107,7 +107,13 @@ public sealed class InitiateProviderPaymentHandler
                     requestJson,
                     request.AmountMinor,
                     request.Currency,
-                    startedAtUtc),
+                    startedAtUtc,
+                    TryGetMetadata(request.Metadata, "merchant_profile_code"),
+                    TryGetMetadata(request.Metadata, "provider_environment"),
+                    TryGetMetadata(request.Metadata, "merchant_order_reference"),
+                    TryGetGuidMetadata(request.Metadata, "routing_policy_id"),
+                    TryGetMetadata(request.Metadata, "fallback_provider_code"),
+                    TryGetGuidMetadata(request.Metadata, "parking_session_id")),
                 cancellationToken);
 
             if (reservation.Outcome == ProviderSessionInitiationReservationOutcome.Existing)
@@ -132,10 +138,37 @@ public sealed class InitiateProviderPaymentHandler
                 request.Metadata,
                 request.CustomerDisplayName);
 
+            await _providerSessionRepository.MarkInitiationDispatchStartedAsync(
+                reservation.ProviderSession.ProviderSessionRecordId,
+                request.PaymentAttemptId,
+                cancellationToken);
+
             CreateProviderPaymentSessionResult result;
             try
             {
                 result = await adapter.CreatePaymentSessionAsync(command, cancellationToken);
+            }
+            catch (ProviderPaymentInitiationException exception)
+            {
+                _metrics.ProviderCheckoutCreationFailed(
+                    request.ProviderCode,
+                    request.ProviderProduct,
+                    exception.Classification.ToString());
+                _logger.LogWarning(
+                    "Provider create failed with a controlled classification. PaymentAttemptId {PaymentAttemptId}, ProviderCode {ProviderCode}, ProviderProduct {ProviderProduct}, Classification {Classification}, ErrorCode {ErrorCode}",
+                    request.PaymentAttemptId,
+                    request.ProviderCode,
+                    request.ProviderProduct,
+                    exception.Classification,
+                    exception.ErrorCode);
+
+                var controlled = MapControlledInitiationFailure(exception.Classification);
+                throw new ProviderSessionInitiationPendingException(
+                    controlled.ErrorCode,
+                    controlled.Message,
+                    controlled.Retryable,
+                    request.PaymentAttemptId,
+                    "DISPATCHING");
             }
             catch (Exception exception)
             {
@@ -161,7 +194,16 @@ public sealed class InitiateProviderPaymentHandler
                 TryGetCorrelationId(request.Metadata),
                 requestJson,
                 result.RawResponseJson,
-                startedAtUtc);
+                startedAtUtc,
+                request.AmountMinor,
+                request.Currency,
+                TryGetMetadata(request.Metadata, "merchant_profile_code"),
+                TryGetMetadata(request.Metadata, "provider_environment"),
+                TryGetMetadata(request.Metadata, "merchant_order_reference"),
+                TryGetGuidMetadata(request.Metadata, "routing_policy_id"),
+                TryGetMetadata(request.Metadata, "fallback_provider_code"),
+                "DISPATCH_CONFIRMED",
+                result.Handoff.QrImageUrl);
 
             await _providerSessionRepository.CompleteInitiationAsync(
                 reservation.ProviderSession.ProviderSessionRecordId,
@@ -202,6 +244,37 @@ public sealed class InitiateProviderPaymentHandler
             ? correlationId
             : null;
     }
+
+    private static string? TryGetMetadata(IReadOnlyDictionary<string, string> metadata, string key) =>
+        metadata.TryGetValue(key, out var value) && !string.IsNullOrWhiteSpace(value)
+            ? value.Trim()
+            : null;
+
+    private static Guid? TryGetGuidMetadata(IReadOnlyDictionary<string, string> metadata, string key) =>
+        metadata.TryGetValue(key, out var value) && Guid.TryParse(value, out var parsed)
+            ? parsed
+            : null;
+
+    private static ControlledInitiationFailure MapControlledInitiationFailure(
+        ProviderPaymentInitiationFailureClassification classification) => classification switch
+        {
+            ProviderPaymentInitiationFailureClassification.DispatchUncertain => new(
+                "PAYMENT_PROVIDER_HANDOFF_RECONCILIATION_REQUIRED",
+                "The provider create result is uncertain and must be reconciled before another payment order is created.",
+                Retryable: true),
+            ProviderPaymentInitiationFailureClassification.ConclusivePreDispatchUnavailable => new(
+                "PAYMENT_PROVIDER_UNAVAILABLE",
+                "The selected payment provider is currently unavailable. Retry after provider availability is restored.",
+                Retryable: true),
+            ProviderPaymentInitiationFailureClassification.VerifiedTerminalNonCollectible => new(
+                "PAYMENT_PROVIDER_ORDER_NONCOLLECTIBLE",
+                "The provider verified that this payment order cannot collect payment.",
+                Retryable: false),
+            _ => new(
+                "PAYMENT_PROVIDER_HANDOFF_REJECTED",
+                "The provider handoff was rejected or its secure configuration could not be verified.",
+                Retryable: false)
+        };
 
     private InitiateProviderPaymentResponse HandleExistingProviderSessionReservation(
         InitiateProviderPaymentRequest request,
@@ -298,12 +371,15 @@ public sealed class InitiateProviderPaymentHandler
                 null,
                 providerSession.QrPayload,
                 null,
-                providerSession.ExpiresAtUtc),
+                providerSession.ExpiresAtUtc,
+                providerSession.QrImageUrl),
             providerSession.ExpiresAtUtc);
     }
 
     private static string Normalize(string? value) =>
         string.IsNullOrWhiteSpace(value) ? string.Empty : value.Trim().ToUpperInvariant();
+
+    private sealed record ControlledInitiationFailure(string ErrorCode, string Message, bool Retryable);
 }
 
 /// <summary>

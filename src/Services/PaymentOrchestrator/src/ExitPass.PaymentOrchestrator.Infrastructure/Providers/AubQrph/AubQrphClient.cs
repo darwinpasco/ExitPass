@@ -19,6 +19,7 @@ public sealed class AubQrphClient
 {
     public const string CreateService = "pay.instapay.native.v2";
     public const string QueryService = "pay.instapay.query";
+    public const string MerchantOrderQueryService = "unified.trade.query";
     public const string SignType = "RSA_1_256";
 
     private const int MaximumResponseBytes = 524_288;
@@ -65,6 +66,7 @@ public sealed class AubQrphClient
         fields["expiration_date"] = FormatManilaTimestamp(request.ExpirationUtc);
 
         var responseFields = await SendSignedAsync(fields, cancellationToken);
+        RequireResponseIdentity(responseFields);
         RequireProtocolSuccess(responseFields);
         RequireMerchant(responseFields);
         var invoiceId = RequireOne(
@@ -76,6 +78,22 @@ public sealed class AubQrphClient
             responseFields,
             AubQrphFailureClassification.DispatchUncertain,
             "code_url");
+        var qrImageUrl = RequireOne(
+            responseFields,
+            AubQrphFailureClassification.DispatchUncertain,
+            "code_img_url");
+        var expirationText = RequireOne(
+            responseFields,
+            AubQrphFailureClassification.DispatchUncertain,
+            "expiration_date");
+        var expirationUtc = ParseManilaTimestamp(expirationText);
+        if (expirationUtc is null)
+        {
+            throw new AubQrphProtocolException(
+                "AUB_QRPH_INVALID_EXPIRATION",
+                "AUB QRPh create response contained an invalid expiration timestamp.",
+                AubQrphFailureClassification.DispatchUncertain);
+        }
         var outTradeNo = GetOptional(responseFields, "out_trade_no") ?? request.OutTradeNo;
         if (!string.Equals(outTradeNo, request.OutTradeNo, StringComparison.Ordinal))
         {
@@ -87,8 +105,8 @@ public sealed class AubQrphClient
             outTradeNo,
             GetOptional(responseFields, "transaction_id"),
             qrPayload,
-            GetOptional(responseFields, "code_img_url"),
-            ParseManilaTimestamp(GetOptional(responseFields, "expiration_date")),
+            qrImageUrl,
+            expirationUtc,
             responseFields);
     }
 
@@ -117,6 +135,7 @@ public sealed class AubQrphClient
         if (!string.IsNullOrWhiteSpace(request.TransactionId)) fields["transaction_id"] = request.TransactionId;
 
         var responseFields = await SendSignedAsync(fields, cancellationToken);
+        RequireResponseIdentity(responseFields);
         RequireProtocolSuccess(responseFields);
         RequireMerchant(responseFields);
         if (!string.Equals(RequireOne(responseFields, "trade_type"), CreateService, StringComparison.Ordinal))
@@ -158,6 +177,114 @@ public sealed class AubQrphClient
             PaymentCompleted: true,
             totalFee,
             GetOptional(responseFields, "fee_type"),
+            completedAt,
+            responseFields);
+    }
+
+    /// <summary>
+    /// Uses AUB's documented generic merchant-order inquiry to reconcile a create whose
+    /// response was lost before an invoice id/QR handoff could be persisted. This operation
+    /// can prove a paid outcome, but cannot reconstruct the missing QR handoff.
+    /// </summary>
+    public async Task<AubQrphMerchantOrderQueryResponse> QueryByMerchantOrderAsync(
+        AubQrphMerchantOrderQueryRequest request,
+        CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        ValidateOptions();
+        ValidateOutTradeNo(request.OutTradeNo);
+
+        var fields = CreateCommonFields(MerchantOrderQueryService, request.Nonce);
+        fields["out_trade_no"] = request.OutTradeNo;
+        if (!string.IsNullOrWhiteSpace(request.TransactionId))
+        {
+            fields["transaction_id"] = request.TransactionId;
+        }
+
+        var responseFields = await SendSignedAsync(fields, cancellationToken);
+        RequireResponseIdentity(responseFields, requireVersionAndCharset: false);
+        var communicationStatus = RequireOne(responseFields, "status");
+        if (!string.Equals(communicationStatus, "0", StringComparison.Ordinal))
+        {
+            throw new AubQrphProtocolException(
+                "AUB_QRPH_RECONCILIATION_COMMUNICATION_FAILED",
+                "AUB merchant-order inquiry did not establish a provider result.",
+                AubQrphFailureClassification.DispatchUncertain);
+        }
+
+        RequireMerchant(responseFields);
+        var resultCode = RequireOne(responseFields, "result_code");
+        if (!string.Equals(resultCode, "0", StringComparison.Ordinal))
+        {
+            return new AubQrphMerchantOrderQueryResponse(
+                request.OutTradeNo,
+                TransactionId: null,
+                SourceStatus: $"RESULT_{resultCode}",
+                PaymentCompleted: false,
+                TotalFee: null,
+                Currency: null,
+                CompletedAtUtc: null,
+                responseFields);
+        }
+
+        // The generic-query table omits invoice_id and cannot recover the QR handoff. The
+        // accompanying contract conditions payment fields on trade_state=SUCCESS, so absent
+        // or non-success trade_state remains reconciliation-required rather than finality.
+        var tradeState = GetOptional(responseFields, "trade_state");
+        if (!string.Equals(tradeState, "SUCCESS", StringComparison.Ordinal))
+        {
+            return new AubQrphMerchantOrderQueryResponse(
+                request.OutTradeNo,
+                TransactionId: null,
+                SourceStatus: tradeState ?? "RECONCILIATION_REQUIRED",
+                PaymentCompleted: false,
+                TotalFee: null,
+                Currency: null,
+                CompletedAtUtc: null,
+                responseFields);
+        }
+
+        if (!string.Equals(RequireOne(responseFields, "trade_type"), CreateService, StringComparison.Ordinal))
+        {
+            throw new AubQrphProtocolException(
+                "AUB_QRPH_PRODUCT_MISMATCH",
+                "AUB merchant-order inquiry paid evidence did not match the QRPh product.");
+        }
+
+        var outTradeNo = RequireOne(responseFields, "out_trade_no");
+        if (!string.Equals(outTradeNo, request.OutTradeNo, StringComparison.Ordinal))
+        {
+            throw new AubQrphProtocolException(
+                "AUB_QRPH_ORDER_MISMATCH",
+                "AUB merchant-order inquiry response did not match the persisted order.");
+        }
+
+        var transactionId = RequireOne(responseFields, "transaction_id");
+        if (!string.IsNullOrWhiteSpace(request.TransactionId) &&
+            !string.Equals(transactionId, request.TransactionId, StringComparison.Ordinal))
+        {
+            throw new AubQrphProtocolException(
+                "AUB_QRPH_TRANSACTION_MISMATCH",
+                "AUB merchant-order inquiry transaction did not match the expected transaction.");
+        }
+
+        var totalFee = ParseInt64(RequireOne(responseFields, "total_fee"));
+        var currency = RequireOne(responseFields, "fee_type");
+        var completedAt = ParseManilaTimestamp(RequireOne(responseFields, "time_end"));
+        if (totalFee is null || totalFee <= 0 || completedAt is null)
+        {
+            throw new AubQrphProtocolException(
+                "AUB_QRPH_INVALID_PAYMENT_EVIDENCE",
+                "AUB merchant-order inquiry did not contain valid signed payment evidence.");
+        }
+
+        return new AubQrphMerchantOrderQueryResponse(
+            outTradeNo,
+            transactionId,
+            tradeState,
+            PaymentCompleted: true,
+            totalFee,
+            currency,
             completedAt,
             responseFields);
     }
@@ -299,6 +426,14 @@ public sealed class AubQrphClient
 
     private void ValidateOptions()
     {
+        if (!_options.Enabled)
+        {
+            throw new AubQrphProtocolException(
+                "AUB_QRPH_DISABLED",
+                "AUB QRPh is not enabled for this Payment Orchestrator environment.",
+                AubQrphFailureClassification.SecurityOrConfiguration);
+        }
+
         var errors = _options.Validate();
         if (errors.Count > 0)
         {
@@ -312,6 +447,29 @@ public sealed class AubQrphClient
         if (!string.Equals(merchantId, _options.MerchantId, StringComparison.Ordinal))
         {
             throw new AubQrphProtocolException("AUB_QRPH_MERCHANT_MISMATCH", "AUB QRPh response merchant did not match the configured merchant.");
+        }
+    }
+
+    private static void RequireResponseIdentity(
+        IReadOnlyDictionary<string, string> fields,
+        bool requireVersionAndCharset = true)
+    {
+        var versionMatches = requireVersionAndCharset
+            ? string.Equals(RequireOne(fields, "version"), "2.0", StringComparison.Ordinal)
+            : GetOptional(fields, "version") is not { } version ||
+              string.Equals(version, "2.0", StringComparison.Ordinal);
+        var charsetMatches = requireVersionAndCharset
+            ? string.Equals(RequireOne(fields, "charset"), "UTF-8", StringComparison.Ordinal)
+            : GetOptional(fields, "charset") is not { } charset ||
+              string.Equals(charset, "UTF-8", StringComparison.Ordinal);
+        if (!versionMatches ||
+            !charsetMatches ||
+            !string.Equals(RequireOne(fields, "sign_type"), SignType, StringComparison.Ordinal) ||
+            string.IsNullOrWhiteSpace(RequireOne(fields, "nonce_str")))
+        {
+            throw new AubQrphProtocolException(
+                "AUB_QRPH_PROTOCOL_IDENTITY_MISMATCH",
+                "AUB QRPh response protocol identity did not match RSA_1_256 version 2.0.");
         }
     }
 

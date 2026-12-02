@@ -15,36 +15,49 @@ public sealed class AubQrphNotificationProcessor
 {
     public const string SuccessAcknowledgement = "success";
 
+    private static readonly TimeSpan DefaultDurableHandlingDeadline = TimeSpan.FromSeconds(4);
+
     private readonly AubQrphPaymentAdapter _adapter;
     private readonly IAubQrphVerifiedNotificationHandler _handler;
     private readonly ILogger<AubQrphNotificationProcessor> _logger;
+    private readonly TimeSpan _durableHandlingDeadline;
 
     public AubQrphNotificationProcessor(
         AubQrphPaymentAdapter adapter,
         IAubQrphVerifiedNotificationHandler handler,
-        ILogger<AubQrphNotificationProcessor> logger)
+        ILogger<AubQrphNotificationProcessor> logger,
+        TimeSpan? durableHandlingDeadline = null)
     {
         _adapter = adapter ?? throw new ArgumentNullException(nameof(adapter));
         _handler = handler ?? throw new ArgumentNullException(nameof(handler));
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
+        _durableHandlingDeadline = durableHandlingDeadline ?? DefaultDurableHandlingDeadline;
+        if (_durableHandlingDeadline <= TimeSpan.Zero || _durableHandlingDeadline >= TimeSpan.FromSeconds(5))
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(durableHandlingDeadline),
+                "AUB durable notification handling must complete inside the provider's five-second acknowledgement window.");
+        }
     }
 
     public async Task<AubQrphNotificationProcessResult> ProcessAsync(
         ProviderWebhookRequest request,
         CancellationToken cancellationToken)
     {
-        var verification = await _adapter.VerifyWebhookAsync(request, cancellationToken);
-        if (!verification.IsAuthentic)
-        {
-            return AubQrphNotificationProcessResult.Rejected(
-                verification.EventId,
-                401,
-                retryable: false);
-        }
-
         try
         {
-            var result = await _handler.HandleVerifiedAsync(verification, cancellationToken);
+            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            deadline.CancelAfter(_durableHandlingDeadline);
+            var verification = await _adapter.VerifyWebhookAsync(request, deadline.Token);
+            if (!verification.IsAuthentic)
+            {
+                return AubQrphNotificationProcessResult.Rejected(
+                    verification.EventId,
+                    401,
+                    retryable: false);
+            }
+
+            var result = await _handler.HandleVerifiedAsync(verification, request, deadline.Token);
             if (!result.DurablyHandled)
             {
                 return AubQrphNotificationProcessResult.Rejected(
@@ -58,6 +71,15 @@ public sealed class AubQrphNotificationProcessor
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
             throw;
+        }
+        catch (OperationCanceledException)
+        {
+            _logger.LogWarning(
+                "AUB QRPh notification handling exceeded the durable acknowledgement deadline and was not acknowledged.");
+            return AubQrphNotificationProcessResult.Rejected(
+                "AUB_QRPH_NOTIFICATION_DURABILITY_TIMEOUT",
+                503,
+                retryable: true);
         }
         catch (Exception ex)
         {
@@ -77,6 +99,7 @@ public interface IAubQrphVerifiedNotificationHandler
 {
     Task<AubQrphVerifiedNotificationHandlingResult> HandleVerifiedAsync(
         ProviderWebhookVerificationResult verification,
+        ProviderWebhookRequest request,
         CancellationToken cancellationToken);
 }
 

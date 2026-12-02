@@ -15,7 +15,6 @@ public sealed record ProviderWebhookPersistedEvidence(
     string ProviderReference,
     string ProviderSessionId,
     Guid PaymentAttemptId,
-    string HeadersSha256,
     string PayloadSha256,
     bool IsAuthentic)
 {
@@ -33,7 +32,6 @@ public sealed record ProviderWebhookPersistedEvidence(
             record.ProviderReference,
             record.ProviderSessionId,
             record.PaymentAttemptId,
-            ComputeSha256(record.RawHeadersJson),
             ComputeSha256(record.RawBodyJson),
             record.IsAuthentic);
     }
@@ -59,9 +57,9 @@ public sealed record ProviderSessionOutcomeTransition(
 public static class ProviderWebhookOutcomeRules
 {
     /// <summary>
-    /// Requires equality for every immutable callback-evidence field retained by PostgreSQL.
-    /// Receipt timestamps and generated record identifiers are intentionally excluded because
-    /// a provider retry is received at a different time under a different local identifier.
+    /// Requires equality for immutable signed body and business-binding evidence retained by
+    /// PostgreSQL. Transport headers, receipt timestamps, and generated local identifiers are
+    /// intentionally excluded because a legitimate replay can traverse a different proxy/trace.
     /// </summary>
     public static bool IsExactDuplicateEvidence(
         ProviderWebhookEventRecord incoming,
@@ -77,7 +75,6 @@ public static class ProviderWebhookOutcomeRules
                string.Equals(expected.ProviderReference, persisted.ProviderReference, StringComparison.Ordinal) &&
                string.Equals(expected.ProviderSessionId, persisted.ProviderSessionId, StringComparison.Ordinal) &&
                expected.PaymentAttemptId == persisted.PaymentAttemptId &&
-               string.Equals(expected.HeadersSha256, persisted.HeadersSha256, StringComparison.OrdinalIgnoreCase) &&
                string.Equals(expected.PayloadSha256, persisted.PayloadSha256, StringComparison.OrdinalIgnoreCase) &&
                expected.IsAuthentic == persisted.IsAuthentic;
     }

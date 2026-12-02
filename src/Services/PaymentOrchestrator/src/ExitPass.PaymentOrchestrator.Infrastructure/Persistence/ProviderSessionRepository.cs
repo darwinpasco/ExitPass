@@ -1,8 +1,10 @@
+using System.Text;
 using System.Text.Json;
 using ExitPass.PaymentOrchestrator.Application.Abstractions.Persistence;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging;
 using Npgsql;
+using NpgsqlTypes;
 
 namespace ExitPass.PaymentOrchestrator.Infrastructure.Persistence;
 
@@ -22,6 +24,7 @@ public sealed class ProviderSessionRepository : IProviderSessionRepository
 {
     private const string ServiceIdentityCode = "payment-orchestrator";
     private const string DuplicateUniqueConstraintSqlState = "23505";
+    private const int MaxEvidencePayloadBytes = 65_536;
 
     private readonly string _connectionString;
     private readonly ILogger<ProviderSessionRepository> _logger;
@@ -49,6 +52,9 @@ public sealed class ProviderSessionRepository : IProviderSessionRepository
         CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(reservation);
+        var requestPayloadJson = ValidateEvidenceJson(
+            reservation.RequestPayloadJson,
+            nameof(reservation.RequestPayloadJson));
 
         await using var connection = new NpgsqlConnection(_connectionString);
         await connection.OpenAsync(cancellationToken);
@@ -66,6 +72,7 @@ public sealed class ProviderSessionRepository : IProviderSessionRepository
             (
                 provider_session_id,
                 payment_attempt_id,
+                parking_session_id,
                 payment_rail_id,
                 provider_session_ref,
                 provider_transaction_ref,
@@ -75,10 +82,19 @@ public sealed class ProviderSessionRepository : IProviderSessionRepository
                 amount,
                 checkout_url,
                 qr_payload,
+                qr_image_url,
                 expires_at,
                 provider_created_at,
                 provider_expires_at,
                 raw_provider_metadata_ref,
+                request_payload_json,
+                response_payload_json,
+                merchant_profile_code,
+                provider_environment,
+                merchant_order_reference,
+                routing_policy_id,
+                fallback_provider_code,
+                dispatch_state,
                 correlation_id,
                 created_by_service_identity_id,
                 updated_by_service_identity_id
@@ -87,6 +103,7 @@ public sealed class ProviderSessionRepository : IProviderSessionRepository
             (
                 @provider_session_id,
                 @payment_attempt_id,
+                @parking_session_id,
                 @payment_rail_id,
                 null,
                 null,
@@ -100,6 +117,15 @@ public sealed class ProviderSessionRepository : IProviderSessionRepository
                 null,
                 null,
                 null,
+                null,
+                @request_payload_json,
+                '{}'::jsonb,
+                @merchant_profile_code,
+                @provider_environment,
+                @merchant_order_reference,
+                @routing_policy_id,
+                @fallback_provider_code,
+                'NOT_DISPATCHED',
                 @correlation_id,
                 @created_by_service_identity_id,
                 @updated_by_service_identity_id
@@ -109,10 +135,17 @@ public sealed class ProviderSessionRepository : IProviderSessionRepository
         await using var command = new NpgsqlCommand(sql, connection);
         command.Parameters.AddWithValue("provider_session_id", reservation.ProviderSessionRecordId);
         command.Parameters.AddWithValue("payment_attempt_id", reservation.PaymentAttemptId);
+        command.Parameters.AddWithValue("parking_session_id", (object?)reservation.ParkingSessionId ?? DBNull.Value);
         command.Parameters.AddWithValue("payment_rail_id", paymentRailId);
         command.Parameters.AddWithValue("idempotency_key", reservation.IdempotencyKey);
         command.Parameters.AddWithValue("currency_code", reservation.CurrencyCode);
         command.Parameters.AddWithValue("amount", reservation.AmountMinorUnits);
+        command.Parameters.AddWithValue("request_payload_json", NpgsqlDbType.Jsonb, requestPayloadJson);
+        command.Parameters.AddWithValue("merchant_profile_code", (object?)reservation.MerchantProfileCode ?? DBNull.Value);
+        command.Parameters.AddWithValue("provider_environment", (object?)reservation.ProviderEnvironment ?? DBNull.Value);
+        command.Parameters.AddWithValue("merchant_order_reference", (object?)reservation.MerchantOrderReference ?? DBNull.Value);
+        command.Parameters.AddWithValue("routing_policy_id", (object?)reservation.RoutingPolicyId ?? DBNull.Value);
+        command.Parameters.AddWithValue("fallback_provider_code", (object?)reservation.FallbackProviderCode ?? DBNull.Value);
         command.Parameters.AddWithValue("correlation_id", (object?)reservation.CorrelationId ?? DBNull.Value);
         command.Parameters.AddWithValue("created_by_service_identity_id", serviceIdentityId);
         command.Parameters.AddWithValue("updated_by_service_identity_id", serviceIdentityId);
@@ -134,11 +167,19 @@ public sealed class ProviderSessionRepository : IProviderSessionRepository
                 null,
                 reservation.IdempotencyKey,
                 reservation.CorrelationId,
-                reservation.RequestPayloadJson,
+                requestPayloadJson,
                 "{}",
                 reservation.CreatedAtUtc,
                 reservation.AmountMinorUnits,
-                reservation.CurrencyCode);
+                reservation.CurrencyCode,
+                reservation.MerchantProfileCode,
+                reservation.ProviderEnvironment,
+                reservation.MerchantOrderReference,
+                reservation.RoutingPolicyId,
+                reservation.FallbackProviderCode,
+                "NOT_DISPATCHED",
+                QrImageUrl: null,
+                ParkingSessionId: reservation.ParkingSessionId);
 
             _logger.LogInformation(
                 "Reserved provider session initiation. PaymentAttemptId {PaymentAttemptId}, ProviderProduct {ProviderProduct}",
@@ -173,12 +214,44 @@ public sealed class ProviderSessionRepository : IProviderSessionRepository
     }
 
     /// <inheritdoc />
+    public async Task MarkInitiationDispatchStartedAsync(
+        Guid providerSessionRecordId,
+        Guid paymentAttemptId,
+        CancellationToken cancellationToken)
+    {
+        await using var connection = new NpgsqlConnection(_connectionString);
+        await connection.OpenAsync(cancellationToken);
+
+        const string sql = """
+            update payments.provider_sessions
+            set dispatch_state = 'DISPATCHING',
+                updated_at = now(),
+                row_version = row_version + 1
+            where provider_session_id = @provider_session_id
+              and payment_attempt_id = @payment_attempt_id
+              and provider_session_ref is null
+              and dispatch_state = 'NOT_DISPATCHED';
+            """;
+
+        await using var command = new NpgsqlCommand(sql, connection);
+        command.Parameters.AddWithValue("provider_session_id", providerSessionRecordId);
+        command.Parameters.AddWithValue("payment_attempt_id", paymentAttemptId);
+        if (await command.ExecuteNonQueryAsync(cancellationToken) != 1)
+        {
+            throw new InvalidOperationException(
+                "Provider session dispatch could not be marked safely before the provider request.");
+        }
+    }
+
+    /// <inheritdoc />
     public async Task CompleteInitiationAsync(
         Guid providerSessionRecordId,
         ProviderSessionRecord record,
         CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(record);
+        var requestPayloadJson = ValidateEvidenceJson(record.RequestPayloadJson, nameof(record.RequestPayloadJson));
+        var responsePayloadJson = ValidateEvidenceJson(record.ResponsePayloadJson, nameof(record.ResponsePayloadJson));
 
         await using var connection = new NpgsqlConnection(_connectionString);
         await connection.OpenAsync(cancellationToken);
@@ -195,13 +268,19 @@ public sealed class ProviderSessionRepository : IProviderSessionRepository
                 session_status = cast(@session_status as payments.provider_session_status_enum),
                 checkout_url = @checkout_url,
                 qr_payload = @qr_payload,
+                qr_image_url = @qr_image_url,
                 expires_at = @expires_at,
                 provider_expires_at = @provider_expires_at,
+                request_payload_json = @request_payload_json,
+                response_payload_json = @response_payload_json,
+                dispatch_state = 'DISPATCH_CONFIRMED',
                 updated_at = now(),
+                row_version = row_version + 1,
                 updated_by_service_identity_id = @updated_by_service_identity_id
             where provider_session_id = @provider_session_id
               and payment_attempt_id = @payment_attempt_id
-              and provider_session_ref is null;
+              and provider_session_ref is null
+              and dispatch_state = 'DISPATCHING';
             """;
 
         await using var command = new NpgsqlCommand(sql, connection);
@@ -212,8 +291,11 @@ public sealed class ProviderSessionRepository : IProviderSessionRepository
         command.Parameters.AddWithValue("session_status", NormalizeProviderSessionStatus(record.SessionStatus));
         command.Parameters.AddWithValue("checkout_url", (object?)record.RedirectUrl ?? DBNull.Value);
         command.Parameters.AddWithValue("qr_payload", (object?)record.QrPayload ?? DBNull.Value);
+        command.Parameters.AddWithValue("qr_image_url", (object?)record.QrImageUrl ?? DBNull.Value);
         command.Parameters.AddWithValue("expires_at", (object?)record.ExpiresAtUtc ?? DBNull.Value);
         command.Parameters.AddWithValue("provider_expires_at", (object?)record.ExpiresAtUtc ?? DBNull.Value);
+        command.Parameters.AddWithValue("request_payload_json", NpgsqlDbType.Jsonb, requestPayloadJson);
+        command.Parameters.AddWithValue("response_payload_json", NpgsqlDbType.Jsonb, responsePayloadJson);
         command.Parameters.AddWithValue("updated_by_service_identity_id", serviceIdentityId);
 
         var rows = await command.ExecuteNonQueryAsync(cancellationToken);
@@ -235,6 +317,8 @@ public sealed class ProviderSessionRepository : IProviderSessionRepository
         CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(record);
+        var requestPayloadJson = ValidateEvidenceJson(record.RequestPayloadJson, nameof(record.RequestPayloadJson));
+        var responsePayloadJson = ValidateEvidenceJson(record.ResponsePayloadJson, nameof(record.ResponsePayloadJson));
 
         await using var connection = new NpgsqlConnection(_connectionString);
         await connection.OpenAsync(cancellationToken);
@@ -252,6 +336,7 @@ public sealed class ProviderSessionRepository : IProviderSessionRepository
             (
                 provider_session_id,
                 payment_attempt_id,
+                parking_session_id,
                 payment_rail_id,
                 provider_session_ref,
                 provider_transaction_ref,
@@ -261,10 +346,19 @@ public sealed class ProviderSessionRepository : IProviderSessionRepository
                 amount,
                 checkout_url,
                 qr_payload,
+                qr_image_url,
                 expires_at,
                 provider_created_at,
                 provider_expires_at,
                 raw_provider_metadata_ref,
+                request_payload_json,
+                response_payload_json,
+                merchant_profile_code,
+                provider_environment,
+                merchant_order_reference,
+                routing_policy_id,
+                fallback_provider_code,
+                dispatch_state,
                 correlation_id,
                 created_by_service_identity_id,
                 updated_by_service_identity_id
@@ -273,6 +367,7 @@ public sealed class ProviderSessionRepository : IProviderSessionRepository
             (
                 @provider_session_id,
                 @payment_attempt_id,
+                @parking_session_id,
                 @payment_rail_id,
                 @provider_session_ref,
                 @provider_transaction_ref,
@@ -282,10 +377,19 @@ public sealed class ProviderSessionRepository : IProviderSessionRepository
                 @amount,
                 @checkout_url,
                 @qr_payload,
+                @qr_image_url,
                 @expires_at,
                 @provider_created_at,
                 @provider_expires_at,
                 @raw_provider_metadata_ref,
+                @request_payload_json,
+                @response_payload_json,
+                @merchant_profile_code,
+                @provider_environment,
+                @merchant_order_reference,
+                @routing_policy_id,
+                @fallback_provider_code,
+                @dispatch_state,
                 @correlation_id,
                 @created_by_service_identity_id,
                 @updated_by_service_identity_id
@@ -295,6 +399,7 @@ public sealed class ProviderSessionRepository : IProviderSessionRepository
         await using var command = new NpgsqlCommand(sql, connection);
         command.Parameters.AddWithValue("provider_session_id", record.ProviderSessionRecordId);
         command.Parameters.AddWithValue("payment_attempt_id", record.PaymentAttemptId);
+        command.Parameters.AddWithValue("parking_session_id", (object?)record.ParkingSessionId ?? DBNull.Value);
         command.Parameters.AddWithValue("payment_rail_id", paymentRailId);
         command.Parameters.AddWithValue("provider_session_ref", record.ProviderSessionId);
         command.Parameters.AddWithValue("provider_transaction_ref", (object?)record.ProviderReference ?? DBNull.Value);
@@ -304,10 +409,19 @@ public sealed class ProviderSessionRepository : IProviderSessionRepository
         command.Parameters.AddWithValue("amount", ExtractAmountRequested(record));
         command.Parameters.AddWithValue("checkout_url", (object?)record.RedirectUrl ?? DBNull.Value);
         command.Parameters.AddWithValue("qr_payload", (object?)record.QrPayload ?? DBNull.Value);
+        command.Parameters.AddWithValue("qr_image_url", (object?)record.QrImageUrl ?? DBNull.Value);
         command.Parameters.AddWithValue("expires_at", (object?)record.ExpiresAtUtc ?? DBNull.Value);
         command.Parameters.AddWithValue("provider_created_at", DBNull.Value);
         command.Parameters.AddWithValue("provider_expires_at", (object?)record.ExpiresAtUtc ?? DBNull.Value);
         command.Parameters.AddWithValue("raw_provider_metadata_ref", DBNull.Value);
+        command.Parameters.AddWithValue("request_payload_json", NpgsqlDbType.Jsonb, requestPayloadJson);
+        command.Parameters.AddWithValue("response_payload_json", NpgsqlDbType.Jsonb, responsePayloadJson);
+        command.Parameters.AddWithValue("merchant_profile_code", (object?)record.MerchantProfileCode ?? DBNull.Value);
+        command.Parameters.AddWithValue("provider_environment", (object?)record.ProviderEnvironment ?? DBNull.Value);
+        command.Parameters.AddWithValue("merchant_order_reference", (object?)record.MerchantOrderReference ?? DBNull.Value);
+        command.Parameters.AddWithValue("routing_policy_id", (object?)record.RoutingPolicyId ?? DBNull.Value);
+        command.Parameters.AddWithValue("fallback_provider_code", (object?)record.FallbackProviderCode ?? DBNull.Value);
+        command.Parameters.AddWithValue("dispatch_state", record.DispatchState);
         command.Parameters.AddWithValue("correlation_id", (object?)record.CorrelationId ?? DBNull.Value);
         command.Parameters.AddWithValue("created_by_service_identity_id", serviceIdentityId);
         command.Parameters.AddWithValue("updated_by_service_identity_id", serviceIdentityId);
@@ -345,6 +459,7 @@ public sealed class ProviderSessionRepository : IProviderSessionRepository
             select
                 ps.provider_session_id,
                 ps.payment_attempt_id,
+                ps.parking_session_id,
                 ps.provider_session_ref,
                 ps.provider_transaction_ref,
                 ps.idempotency_key,
@@ -353,10 +468,19 @@ public sealed class ProviderSessionRepository : IProviderSessionRepository
                 ps.amount,
                 ps.checkout_url,
                 ps.qr_payload,
+                ps.qr_image_url,
                 ps.expires_at,
                 ps.provider_expires_at,
                 ps.correlation_id,
                 ps.created_at,
+                ps.merchant_profile_code,
+                ps.provider_environment,
+                ps.merchant_order_reference,
+                ps.routing_policy_id,
+                ps.fallback_provider_code,
+                ps.dispatch_state,
+                ps.request_payload_json,
+                ps.response_payload_json,
                 pr.provider_code,
                 pr.rail_code
             from payments.provider_sessions ps
@@ -387,6 +511,77 @@ public sealed class ProviderSessionRepository : IProviderSessionRepository
     }
 
     /// <inheritdoc />
+    public async Task<ProviderSessionRecord?> FindByMerchantOrderReferenceAsync(
+        string providerCode,
+        string merchantOrderReference,
+        CancellationToken cancellationToken)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(providerCode);
+        ArgumentException.ThrowIfNullOrWhiteSpace(merchantOrderReference);
+
+        await using var connection = new NpgsqlConnection(_connectionString);
+        await connection.OpenAsync(cancellationToken);
+
+        const string sql = """
+            select
+                ps.provider_session_id,
+                ps.payment_attempt_id,
+                ps.parking_session_id,
+                ps.provider_session_ref,
+                ps.provider_transaction_ref,
+                ps.idempotency_key,
+                ps.session_status,
+                ps.currency_code,
+                ps.amount,
+                ps.checkout_url,
+                ps.qr_payload,
+                ps.qr_image_url,
+                ps.expires_at,
+                ps.provider_expires_at,
+                ps.correlation_id,
+                ps.created_at,
+                ps.merchant_profile_code,
+                ps.provider_environment,
+                ps.merchant_order_reference,
+                ps.routing_policy_id,
+                ps.fallback_provider_code,
+                ps.dispatch_state,
+                ps.request_payload_json,
+                ps.response_payload_json,
+                pr.provider_code,
+                pr.rail_code
+            from payments.provider_sessions ps
+            join payments.payment_rails pr on pr.payment_rail_id = ps.payment_rail_id
+            where upper(pr.provider_code) = upper(@provider_code)
+              and ps.merchant_order_reference = @merchant_order_reference
+            order by ps.created_at desc
+            limit 2;
+            """;
+
+        await using var command = new NpgsqlCommand(sql, connection);
+        command.Parameters.AddWithValue("provider_code", providerCode.Trim());
+        command.Parameters.AddWithValue("merchant_order_reference", merchantOrderReference.Trim());
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+
+        if (!await reader.ReadAsync(cancellationToken))
+        {
+            return null;
+        }
+
+        var record = ReadProviderSessionRecord(
+            reader,
+            reader.GetString(reader.GetOrdinal("provider_code")),
+            reader.GetString(reader.GetOrdinal("rail_code")));
+        if (await reader.ReadAsync(cancellationToken))
+        {
+            throw new InvalidOperationException(
+                "Multiple provider sessions matched one merchant order reference; notification binding is ambiguous.");
+        }
+
+        return record;
+    }
+
+    /// <inheritdoc />
     public async Task<ProviderSessionRecord?> FindLatestActiveByParkingSessionIdAsync(
         Guid parkingSessionId,
         CancellationToken cancellationToken)
@@ -398,6 +593,7 @@ public sealed class ProviderSessionRepository : IProviderSessionRepository
             select
                 ps.provider_session_id,
                 ps.payment_attempt_id,
+                ps.parking_session_id,
                 ps.provider_session_ref,
                 ps.provider_transaction_ref,
                 ps.idempotency_key,
@@ -406,17 +602,27 @@ public sealed class ProviderSessionRepository : IProviderSessionRepository
                 ps.amount,
                 ps.checkout_url,
                 ps.qr_payload,
+                ps.qr_image_url,
                 ps.expires_at,
                 ps.provider_expires_at,
                 ps.correlation_id,
                 ps.created_at,
+                ps.merchant_profile_code,
+                ps.provider_environment,
+                ps.merchant_order_reference,
+                ps.routing_policy_id,
+                ps.fallback_provider_code,
+                ps.dispatch_state,
+                ps.request_payload_json,
+                ps.response_payload_json,
                 pr.provider_code,
                 pr.rail_code
             from payments.provider_sessions ps
             join core.payment_attempts pa on pa.payment_attempt_id = ps.payment_attempt_id
             join payments.payment_rails pr on pr.payment_rail_id = ps.payment_rail_id
             where pa.parking_session_id = @parking_session_id
-              and ps.checkout_url is not null
+              and (ps.checkout_url is not null or ps.qr_payload is not null)
+              and ps.session_status in ('CREATED', 'ACTIVE', 'PENDING', 'PAID')
             order by ps.created_at desc
             limit 1;
             """;
@@ -438,6 +644,61 @@ public sealed class ProviderSessionRepository : IProviderSessionRepository
     }
 
     /// <inheritdoc />
+    public async Task<ProviderSessionRecord?> FindLatestByParkingSessionIdAsync(
+        Guid parkingSessionId,
+        CancellationToken cancellationToken)
+    {
+        await using var connection = new NpgsqlConnection(_connectionString);
+        await connection.OpenAsync(cancellationToken);
+
+        const string sql = """
+            select
+                ps.provider_session_id,
+                ps.payment_attempt_id,
+                ps.parking_session_id,
+                ps.provider_session_ref,
+                ps.provider_transaction_ref,
+                ps.idempotency_key,
+                ps.session_status,
+                ps.currency_code,
+                ps.amount,
+                ps.checkout_url,
+                ps.qr_payload,
+                ps.qr_image_url,
+                ps.expires_at,
+                ps.provider_expires_at,
+                ps.correlation_id,
+                ps.created_at,
+                ps.merchant_profile_code,
+                ps.provider_environment,
+                ps.merchant_order_reference,
+                ps.routing_policy_id,
+                ps.fallback_provider_code,
+                ps.dispatch_state,
+                ps.request_payload_json,
+                ps.response_payload_json,
+                pr.provider_code,
+                pr.rail_code
+            from payments.provider_sessions ps
+            join core.payment_attempts pa on pa.payment_attempt_id = ps.payment_attempt_id
+            join payments.payment_rails pr on pr.payment_rail_id = ps.payment_rail_id
+            where pa.parking_session_id = @parking_session_id
+            order by ps.created_at desc
+            limit 1;
+            """;
+
+        await using var command = new NpgsqlCommand(sql, connection);
+        command.Parameters.AddWithValue("parking_session_id", parkingSessionId);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        return await reader.ReadAsync(cancellationToken)
+            ? ReadProviderSessionRecord(
+                reader,
+                reader.GetString(reader.GetOrdinal("provider_code")),
+                reader.GetString(reader.GetOrdinal("rail_code")))
+            : null;
+    }
+
+    /// <inheritdoc />
     public async Task<ProviderSessionRecord?> FindLatestByPaymentAttemptIdAsync(
         Guid paymentAttemptId,
         CancellationToken cancellationToken)
@@ -449,6 +710,7 @@ public sealed class ProviderSessionRepository : IProviderSessionRepository
             select
                 ps.provider_session_id,
                 ps.payment_attempt_id,
+                ps.parking_session_id,
                 ps.provider_session_ref,
                 ps.provider_transaction_ref,
                 ps.idempotency_key,
@@ -457,10 +719,19 @@ public sealed class ProviderSessionRepository : IProviderSessionRepository
                 ps.amount,
                 ps.checkout_url,
                 ps.qr_payload,
+                ps.qr_image_url,
                 ps.expires_at,
                 ps.provider_expires_at,
                 ps.correlation_id,
                 ps.created_at,
+                ps.merchant_profile_code,
+                ps.provider_environment,
+                ps.merchant_order_reference,
+                ps.routing_policy_id,
+                ps.fallback_provider_code,
+                ps.dispatch_state,
+                ps.request_payload_json,
+                ps.response_payload_json,
                 pr.provider_code,
                 pr.rail_code
             from payments.provider_sessions ps
@@ -512,9 +783,64 @@ public sealed class ProviderSessionRepository : IProviderSessionRepository
             throw new UnknownProviderSessionException(providerSessionId);
         }
 
+        await UpdateVerifiedOutcomeAsync(
+            connection,
+            providerSessionRecordId.Value,
+            providerReference,
+            sessionStatus,
+            cancellationToken);
+
+        _logger.LogInformation(
+            "Updated provider session evidence from a verified provider outcome. ProviderCode {ProviderCode}, ProviderSessionRef {ProviderSessionRef}, SessionStatus {SessionStatus}",
+            providerCode,
+            providerSessionId,
+            sessionStatus);
+    }
+
+    /// <inheritdoc />
+    public async Task MarkVerifiedOutcomeByRecordIdAsync(
+        Guid providerSessionRecordId,
+        string? providerReference,
+        string sessionStatus,
+        CancellationToken cancellationToken)
+    {
+        if (providerSessionRecordId == Guid.Empty)
+        {
+            throw new ArgumentException("Provider session record id is required.", nameof(providerSessionRecordId));
+        }
+
+        ArgumentException.ThrowIfNullOrWhiteSpace(sessionStatus);
+        await using var connection = new NpgsqlConnection(_connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await UpdateVerifiedOutcomeAsync(
+            connection,
+            providerSessionRecordId,
+            providerReference,
+            sessionStatus,
+            cancellationToken);
+
+        _logger.LogInformation(
+            "Updated provider session evidence from verified record-scoped provider evidence. ProviderSessionRecordId {ProviderSessionRecordId}, SessionStatus {SessionStatus}",
+            providerSessionRecordId,
+            sessionStatus);
+    }
+
+    private static async Task UpdateVerifiedOutcomeAsync(
+        NpgsqlConnection connection,
+        Guid providerSessionRecordId,
+        string? providerReference,
+        string sessionStatus,
+        CancellationToken cancellationToken)
+    {
         var serviceIdentityId = await ResolvePaymentOrchestratorServiceIdentityIdAsync(
             connection,
             cancellationToken);
+
+        var normalizedStatus = NormalizeProviderSessionStatus(sessionStatus);
+        if (string.Equals(normalizedStatus, "UNKNOWN", StringComparison.Ordinal))
+        {
+            throw new ArgumentException("Provider session outcome status is not supported.", nameof(sessionStatus));
+        }
 
         const string sql = """
             update payments.provider_sessions
@@ -522,27 +848,32 @@ public sealed class ProviderSessionRepository : IProviderSessionRepository
                 provider_transaction_ref = coalesce(nullif(@provider_transaction_ref, ''), provider_transaction_ref),
                 session_status = cast(@session_status as payments.provider_session_status_enum),
                 updated_at = now(),
+                row_version = row_version + 1,
                 updated_by_service_identity_id = @updated_by_service_identity_id
-            where provider_session_id = @provider_session_id;
+            where provider_session_id = @provider_session_id
+              and (
+                    session_status not in ('PAID', 'FAILED', 'EXPIRED', 'CANCELLED')
+                    or session_status = cast(@session_status as payments.provider_session_status_enum)
+                  )
+              and (
+                    session_status not in ('PAID', 'FAILED', 'EXPIRED', 'CANCELLED')
+                    or provider_transaction_ref is null
+                    or nullif(@provider_transaction_ref, '') is null
+                    or provider_transaction_ref = @provider_transaction_ref
+                  );
             """;
 
         await using var command = new NpgsqlCommand(sql, connection);
         command.Parameters.AddWithValue("provider_transaction_ref", (object?)providerReference ?? string.Empty);
-        command.Parameters.AddWithValue("session_status", NormalizeProviderSessionStatus(sessionStatus));
+        command.Parameters.AddWithValue("session_status", normalizedStatus);
         command.Parameters.AddWithValue("updated_by_service_identity_id", serviceIdentityId);
-        command.Parameters.AddWithValue("provider_session_id", providerSessionRecordId.Value);
+        command.Parameters.AddWithValue("provider_session_id", providerSessionRecordId);
 
         var rows = await command.ExecuteNonQueryAsync(cancellationToken);
         if (rows == 0)
         {
-            throw new UnknownProviderSessionException(providerSessionId);
+            throw new ProviderSessionOutcomeConflictException(providerSessionRecordId.ToString("D"));
         }
-
-        _logger.LogInformation(
-            "Updated provider session evidence from verified webhook. ProviderCode {ProviderCode}, ProviderSessionRef {ProviderSessionRef}, SessionStatus {SessionStatus}",
-            providerCode,
-            providerSessionId,
-            sessionStatus);
     }
 
     private static string NormalizeProviderSessionStatus(string status)
@@ -646,13 +977,54 @@ public sealed class ProviderSessionRepository : IProviderSessionRepository
             CorrelationId: reader.IsDBNull(reader.GetOrdinal("correlation_id"))
                 ? null
                 : reader.GetGuid(reader.GetOrdinal("correlation_id")),
-            RequestPayloadJson: "{}",
-            ResponsePayloadJson: "{}",
+            RequestPayloadJson: reader.GetString(reader.GetOrdinal("request_payload_json")),
+            ResponsePayloadJson: reader.GetString(reader.GetOrdinal("response_payload_json")),
             CreatedAtUtc: reader.GetFieldValue<DateTimeOffset>(reader.GetOrdinal("created_at")),
             AmountMinorUnits: ReadAmountMinorUnits(reader),
             CurrencyCode: reader.IsDBNull(reader.GetOrdinal("currency_code"))
                 ? null
-                : reader.GetString(reader.GetOrdinal("currency_code")));
+                : reader.GetString(reader.GetOrdinal("currency_code")),
+            MerchantProfileCode: ReadNullableString(reader, "merchant_profile_code"),
+            ProviderEnvironment: ReadNullableString(reader, "provider_environment"),
+            MerchantOrderReference: ReadNullableString(reader, "merchant_order_reference"),
+            RoutingPolicyId: reader.IsDBNull(reader.GetOrdinal("routing_policy_id"))
+                ? null
+                : reader.GetGuid(reader.GetOrdinal("routing_policy_id")),
+            FallbackProviderCode: ReadNullableString(reader, "fallback_provider_code"),
+            DispatchState: reader.GetString(reader.GetOrdinal("dispatch_state")),
+            QrImageUrl: ReadNullableString(reader, "qr_image_url"),
+            ParkingSessionId: reader.IsDBNull(reader.GetOrdinal("parking_session_id"))
+                ? null
+                : reader.GetGuid(reader.GetOrdinal("parking_session_id")));
+    }
+
+    private static string? ReadNullableString(NpgsqlDataReader reader, string name) =>
+        reader.IsDBNull(reader.GetOrdinal(name)) ? null : reader.GetString(reader.GetOrdinal(name));
+
+    private static string ValidateEvidenceJson(string json, string parameterName)
+    {
+        if (string.IsNullOrWhiteSpace(json))
+        {
+            throw new ArgumentException("Provider evidence JSON is required.", parameterName);
+        }
+
+        if (Encoding.UTF8.GetByteCount(json) > MaxEvidencePayloadBytes)
+        {
+            throw new ArgumentException(
+                $"Provider evidence JSON exceeds the {MaxEvidencePayloadBytes}-byte persistence limit.",
+                parameterName);
+        }
+
+        try
+        {
+            using var _ = JsonDocument.Parse(json);
+        }
+        catch (JsonException exception)
+        {
+            throw new ArgumentException("Provider evidence must be valid JSON.", parameterName, exception);
+        }
+
+        return json;
     }
 
     private static long? ReadAmountMinorUnits(NpgsqlDataReader reader)

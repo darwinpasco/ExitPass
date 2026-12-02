@@ -40,4 +40,36 @@ public sealed class AubQrphCanonicalizerTests
             "future_provider_field=KeepCase+Value/One&result_code=0&status=0",
             AubQrphCanonicalizer.Canonicalize(fields));
     }
+
+    [Theory]
+    [InlineData("SIGN")]
+    [InlineData("Sign")]
+    public void Canonicalize_WithCaseAliasForSignatureField_RejectsAmbiguousUnsignedField(string alias)
+    {
+        var fields = new[]
+        {
+            new KeyValuePair<string, string?>("mch_id", "102560004800"),
+            new KeyValuePair<string, string?>(alias, "must-not-be-dropped")
+        };
+
+        var exception = Assert.Throws<AubQrphProtocolException>(() =>
+            AubQrphCanonicalizer.Canonicalize(fields));
+
+        Assert.Equal("AUB_QRPH_AMBIGUOUS_SIGN_FIELD", exception.Code);
+    }
+
+    [Fact]
+    public void Canonicalize_WithCaseVariantSemanticDuplicate_RejectsAmbiguousFields()
+    {
+        var fields = new[]
+        {
+            new KeyValuePair<string, string?>("mch_id", "102560004800"),
+            new KeyValuePair<string, string?>("MCH_ID", "different")
+        };
+
+        var exception = Assert.Throws<AubQrphProtocolException>(() =>
+            AubQrphCanonicalizer.Canonicalize(fields));
+
+        Assert.Equal("AUB_QRPH_DUPLICATE_SEMANTIC_FIELD", exception.Code);
+    }
 }

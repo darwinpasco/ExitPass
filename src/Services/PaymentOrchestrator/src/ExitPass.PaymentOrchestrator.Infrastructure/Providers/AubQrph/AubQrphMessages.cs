@@ -44,3 +44,26 @@ public sealed record AubQrphQueryResponse(
     string? Currency,
     DateTimeOffset? CompletedAtUtc,
     IReadOnlyDictionary<string, string> Fields);
+
+/// <summary>
+/// Provider-specific input for the documented generic merchant-order inquiry used when
+/// a create request may have been dispatched but its QR/invoice response was lost.
+/// </summary>
+public sealed record AubQrphMerchantOrderQueryRequest(
+    string OutTradeNo,
+    string? TransactionId = null,
+    string? Nonce = null);
+
+/// <summary>
+/// Authenticated generic inquiry evidence. This response never reconstructs a QR handoff;
+/// it is terminal only when the signed response explicitly proves a successful trade.
+/// </summary>
+public sealed record AubQrphMerchantOrderQueryResponse(
+    string OutTradeNo,
+    string? TransactionId,
+    string SourceStatus,
+    bool PaymentCompleted,
+    long? TotalFee,
+    string? Currency,
+    DateTimeOffset? CompletedAtUtc,
+    IReadOnlyDictionary<string, string> Fields);

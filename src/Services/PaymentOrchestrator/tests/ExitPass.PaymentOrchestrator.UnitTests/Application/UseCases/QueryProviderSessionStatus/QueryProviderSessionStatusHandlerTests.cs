@@ -100,6 +100,61 @@ public sealed class QueryProviderSessionStatusHandlerTests
     }
 
     [Theory]
+    [InlineData(CanonicalPaymentOutcomeStatus.Succeeded, "PAID")]
+    [InlineData(CanonicalPaymentOutcomeStatus.Failed, "FAILED")]
+    [InlineData(CanonicalPaymentOutcomeStatus.Expired, "EXPIRED")]
+    [InlineData(CanonicalPaymentOutcomeStatus.Cancelled, "CANCELLED")]
+    public async Task HandleAsync_WhenTerminalEvidenceMatchesPersistedBinding_PersistsProviderSessionStatus(
+        CanonicalPaymentOutcomeStatus status,
+        string expectedSessionStatus)
+    {
+        var repository = Substitute.For<IProviderSessionRepository>();
+        var adapter = CreateAdapterReturning(CreateStatusResult(
+            status,
+            isTerminal: true,
+            isSuccess: status == CanonicalPaymentOutcomeStatus.Succeeded,
+            retryable: false,
+            reportable: true));
+        repository
+            .FindByProviderSessionIdAsync("PAYMONGO", "cs_status_001", Arg.Any<CancellationToken>())
+            .Returns(CreateProviderSessionRecord());
+
+        var handler = CreateHandler(repository, adapter);
+
+        await handler.HandleAsync(DefaultCommand(), CancellationToken.None);
+
+        await repository.Received(1).MarkWebhookOutcomeAsync(
+            "PAYMONGO",
+            "cs_status_001",
+            "pay_status_001",
+            expectedSessionStatus,
+            Arg.Any<CancellationToken>());
+    }
+
+    [Fact]
+    public async Task HandleAsync_WhenTerminalEvidenceAmountDoesNotMatch_DoesNotPersistProviderSessionStatus()
+    {
+        var repository = Substitute.For<IProviderSessionRepository>();
+        var mismatched = CreateStatusResult(
+            CanonicalPaymentOutcomeStatus.Failed,
+            isTerminal: true,
+            isSuccess: false,
+            retryable: false,
+            reportable: true) with { AmountMinor = 9999 };
+        var adapter = CreateAdapterReturning(mismatched);
+        repository
+            .FindByProviderSessionIdAsync("PAYMONGO", "cs_status_001", Arg.Any<CancellationToken>())
+            .Returns(CreateProviderSessionRecord());
+
+        var handler = CreateHandler(repository, adapter);
+
+        await handler.HandleAsync(DefaultCommand(), CancellationToken.None);
+
+        await repository.DidNotReceiveWithAnyArgs().MarkWebhookOutcomeAsync(
+            default!, default!, default, default!, default);
+    }
+
+    [Theory]
     [InlineData(CanonicalPaymentOutcomeStatus.PendingProvider, false, false, true, false)]
     [InlineData(CanonicalPaymentOutcomeStatus.PendingProvider, false, false, false, false)]
     public async Task HandleAsync_WhenProviderEvidenceIsNonFinal_ReturnsNonReportableResult(
@@ -320,6 +375,110 @@ public sealed class QueryProviderSessionStatusHandlerTests
         Assert.DoesNotContain("sk_test", diagnostics);
         Assert.DoesNotContain("whsec", diagnostics);
         Assert.DoesNotContain("secret", diagnostics, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public async Task HandleAsync_WhenAubLostCreateReservationIsDispatching_QueriesByPersistedMerchantOrderAndPersistsByRecordId()
+    {
+        var repository = Substitute.For<IProviderSessionRepository>();
+        var providerSessionRecordId = Guid.Parse("30000000-0000-0000-0000-000000000003");
+        var paymentAttemptId = Guid.Parse("40000000-0000-0000-0000-000000000004");
+        var session = new ProviderSessionRecord(
+            providerSessionRecordId,
+            paymentAttemptId,
+            "AUB",
+            "AUB_QRPH_DEV",
+            string.Empty,
+            "EP_ORDER_0001",
+            "PENDING",
+            null,
+            null,
+            null,
+            "aub-recovery",
+            CorrelationId,
+            "{}",
+            "{}",
+            DateTimeOffset.Parse("2026-12-02T10:00:00Z"),
+            5000,
+            "PHP",
+            MerchantProfileCode: "AUB_DEV",
+            ProviderEnvironment: "TEST",
+            MerchantOrderReference: "EP_ORDER_0001",
+            DispatchState: "DISPATCHING");
+        repository.FindLatestByPaymentAttemptIdAsync(paymentAttemptId, Arg.Any<CancellationToken>()).Returns(session);
+        var adapter = Substitute.For<IProviderStatusQueryAdapter>();
+        adapter.ProviderCode.Returns("AUB");
+        adapter.ProviderProduct.Returns("AUB_QRPH_DEV");
+        adapter.QueryProviderSessionStatusAsync(Arg.Any<ProviderStatusQueryCommand>(), Arg.Any<CancellationToken>())
+            .Returns(new ProviderStatusQueryResult(
+                "AUB",
+                "AUB_QRPH_DEV",
+                string.Empty,
+                "AUB-TXN-1",
+                "SUCCESS",
+                CanonicalPaymentOutcomeStatus.Succeeded,
+                IsTerminal: true,
+                IsSuccess: true,
+                Retryable: false,
+                ReportableToCentralPms: true,
+                AmountMinor: 5000,
+                CurrencyCode: "PHP",
+                ProviderObservedAtUtc: DateTimeOffset.Parse("2026-12-02T12:45:30Z"),
+                CorrelationId,
+                ErrorCode: null,
+                ErrorMessage: null,
+                Diagnostics: new Dictionary<string, string>()));
+        var handler = CreateHandler(repository, adapter);
+
+        var result = await handler.HandleAsync(
+            new QueryProviderSessionStatusCommand(
+                "AUB",
+                "AUB_QRPH_DEV",
+                string.Empty,
+                CorrelationId,
+                paymentAttemptId),
+            CancellationToken.None);
+
+        Assert.True(result.IsSuccess);
+        await adapter.Received(1).QueryProviderSessionStatusAsync(
+            Arg.Is<ProviderStatusQueryCommand>(query =>
+                query.ProviderSessionId == string.Empty &&
+                query.ProviderReference == "EP_ORDER_0001" &&
+                query.ExpectedAmountMinor == 5000 &&
+                query.ExpectedCurrencyCode == "PHP"),
+            Arg.Any<CancellationToken>());
+        await repository.Received(1).MarkVerifiedOutcomeByRecordIdAsync(
+            providerSessionRecordId,
+            "AUB-TXN-1",
+            "PAID",
+            Arg.Any<CancellationToken>());
+        await repository.DidNotReceiveWithAnyArgs().MarkWebhookOutcomeAsync(
+            default!, default!, default, default!, default);
+    }
+
+    [Fact]
+    public async Task HandleAsync_WhenNonAubSessionIdIsMissing_DoesNotUseAttemptScopedRecovery()
+    {
+        var repository = Substitute.For<IProviderSessionRepository>();
+        var adapter = CreateAdapterReturning(CreateStatusResult(
+            CanonicalPaymentOutcomeStatus.PendingProvider,
+            isTerminal: false,
+            isSuccess: false,
+            retryable: true,
+            reportable: false));
+        var handler = CreateHandler(repository, adapter);
+
+        var result = await handler.HandleAsync(
+            DefaultCommand() with
+            {
+                ProviderSessionId = string.Empty,
+                PaymentAttemptId = Guid.NewGuid()
+            },
+            CancellationToken.None);
+
+        Assert.Equal("PROVIDER_STATUS_QUERY_INVALID_SCOPE", result.ErrorCode);
+        await repository.DidNotReceiveWithAnyArgs().FindLatestByPaymentAttemptIdAsync(default, default);
+        await adapter.DidNotReceiveWithAnyArgs().QueryProviderSessionStatusAsync(default!, default);
     }
 
     private static QueryProviderSessionStatusHandler CreateHandler(

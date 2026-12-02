@@ -22,6 +22,7 @@ public sealed class AubQrphPaymentAdapterTests
         Assert.Equal("AUB_QRPH_DEV", adapter.ProviderProduct);
         Assert.Equal("1234567890123456", result.ProviderSessionId);
         Assert.Equal("EP_ORDER_0001", result.ProviderReference);
+        Assert.Equal("PENDING_PROVIDER", result.SessionStatus);
         Assert.Equal(ProviderHandoffType.QrDisplay, result.Handoff.Type);
         Assert.Equal("000201010212qr-payload", result.Handoff.QrPayload);
         Assert.Equal("https://aub.test/qr/123", result.Handoff.QrImageUrl);
@@ -40,11 +41,12 @@ public sealed class AubQrphPaymentAdapterTests
             fixture.SignatureService);
         var command = CreateCommand() with { Metadata = new Dictionary<string, string>() };
 
-        var exception = await Assert.ThrowsAsync<AubQrphProtocolException>(() =>
+        var exception = await Assert.ThrowsAsync<ProviderPaymentInitiationException>(() =>
             adapter.CreatePaymentSessionAsync(command, CancellationToken.None));
 
-        Assert.Equal("AUB_QRPH_MERCHANT_ORDER_NOT_RESERVED", exception.Code);
-        Assert.Equal(AubQrphFailureClassification.SecurityOrConfiguration, exception.Classification);
+        Assert.Equal("AUB_QRPH_INITIATION_FAILED", exception.ErrorCode);
+        Assert.Equal(ProviderPaymentInitiationFailureClassification.SecurityOrConfiguration, exception.Classification);
+        Assert.DoesNotContain("merchant_order_reference", exception.Message, StringComparison.OrdinalIgnoreCase);
         Assert.Equal(0, transport.CallCount);
     }
 
@@ -64,11 +66,29 @@ public sealed class AubQrphPaymentAdapterTests
         };
         var command = CreateCommand() with { Metadata = metadata };
 
-        var exception = await Assert.ThrowsAsync<AubQrphProtocolException>(() =>
+        var exception = await Assert.ThrowsAsync<ProviderPaymentInitiationException>(() =>
             adapter.CreatePaymentSessionAsync(command, CancellationToken.None));
 
-        Assert.Equal("AUB_QRPH_PERSISTED_BINDING_MISMATCH", exception.Code);
+        Assert.Equal("AUB_QRPH_INITIATION_FAILED", exception.ErrorCode);
+        Assert.Equal(ProviderPaymentInitiationFailureClassification.SecurityOrConfiguration, exception.Classification);
         Assert.Equal(0, transport.CallCount);
+    }
+
+    [Fact]
+    public async Task CreatePaymentSessionAsync_WhenTransportResponseIsLost_TranslatesDispatchUncertainWithoutRawDetail()
+    {
+        using var fixture = new AubQrphTestFixture();
+        const string sensitiveTransportDetail = "private-key-path-or-provider-payload";
+        var adapter = CreateAdapter(
+            fixture,
+            (_, _) => throw new HttpRequestException(sensitiveTransportDetail));
+
+        var exception = await Assert.ThrowsAsync<ProviderPaymentInitiationException>(() =>
+            adapter.CreatePaymentSessionAsync(CreateCommand(), CancellationToken.None));
+
+        Assert.Equal(ProviderPaymentInitiationFailureClassification.DispatchUncertain, exception.Classification);
+        Assert.Equal("AUB_QRPH_INITIATION_FAILED", exception.ErrorCode);
+        Assert.DoesNotContain(sensitiveTransportDetail, exception.Message, StringComparison.Ordinal);
     }
 
     [Theory]
@@ -115,6 +135,42 @@ public sealed class AubQrphPaymentAdapterTests
     }
 
     [Fact]
+    public async Task QueryProviderSessionStatusAsync_WithLostCreateReservation_UsesMerchantOrderQuery()
+    {
+        using var fixture = new AubQrphTestFixture();
+        var fields = new Dictionary<string, string?>
+        {
+            ["status"] = "0",
+            ["result_code"] = "0",
+            ["mch_id"] = fixture.Options.MerchantId,
+            ["trade_type"] = AubQrphClient.CreateService,
+            ["trade_state"] = "SUCCESS",
+            ["out_trade_no"] = "EP_ORDER_0001",
+            ["transaction_id"] = "AUB-TXN-1",
+            ["total_fee"] = "5000",
+            ["fee_type"] = "PHP",
+            ["time_end"] = "20261202204530"
+        };
+        var transport = new CapturingHandler((_, _) =>
+            CapturingHandler.Xml(fixture.SignProviderFields(fields)));
+        var adapter = new AubQrphPaymentAdapter(
+            fixture.CreateClient(transport),
+            Options.Create(fixture.Options),
+            fixture.Codec,
+            fixture.SignatureService);
+
+        var result = await adapter.QueryProviderSessionStatusAsync(
+            new ProviderStatusQueryCommand(string.Empty, "EP_ORDER_0001", 5000, "PHP", Guid.NewGuid()),
+            CancellationToken.None);
+
+        Assert.True(result.ReportableToCentralPms);
+        Assert.True(result.IsSuccess);
+        Assert.Equal(string.Empty, result.ProviderSessionId);
+        Assert.Equal("AUB-TXN-1", result.ProviderReference);
+        Assert.Equal(AubQrphClient.MerchantOrderQueryService, fixture.Codec.Parse(transport.LastRequestBody!).Fields["service"]);
+    }
+
+    [Fact]
     public async Task VerifyWebhookAsync_WithInvalidSignatureOrMerchant_FailsClosed()
     {
         using var fixture = new AubQrphTestFixture();
@@ -156,7 +212,69 @@ public sealed class AubQrphPaymentAdapterTests
         Assert.Equal("AUB-TXN-1", result.ProviderReference);
         Assert.Equal(5000, result.AmountMinor);
         Assert.Equal("EP_ORDER_0001", result.RawAttributes["provider_order_reference"]);
+        Assert.Equal("0", result.RawAttributes["status"]);
+        Assert.Equal("SUCCESS", result.RawAttributes["provider_status"]);
+        Assert.Equal(DateTimeOffset.Parse("2026-12-02T12:45:30Z"), result.OccurredAtUtc);
         Assert.DoesNotContain("sign", result.RawAttributes.Keys);
+    }
+
+    [Theory]
+    [InlineData(null, "AUB_QRPH_NOTIFICATION_MISSING_FIELD")]
+    [InlineData("not-a-time", "AUB_QRPH_NOTIFICATION_INVALID_TIME_END")]
+    public async Task VerifyWebhookAsync_WithMissingOrInvalidSignedTimeEnd_RejectsEvidence(
+        string? timeEnd,
+        string expectedCode)
+    {
+        using var fixture = new AubQrphTestFixture();
+        var adapter = CreateAdapter(fixture, (_, _) => CapturingHandler.Xml(string.Empty));
+        var fields = NotificationFields(fixture);
+        if (timeEnd is null) fields.Remove("time_end"); else fields["time_end"] = timeEnd;
+
+        var result = await adapter.VerifyWebhookAsync(
+            new ProviderWebhookRequest(new Dictionary<string, string>(), fixture.SignProviderFields(fields)),
+            CancellationToken.None);
+
+        Assert.False(result.IsAuthentic);
+        Assert.Equal(expectedCode, result.EventId);
+    }
+
+    [Fact]
+    public async Task VerifyWebhookAsync_WithWrongSignedSignType_RejectsProtocolIdentity()
+    {
+        using var fixture = new AubQrphTestFixture();
+        var adapter = CreateAdapter(fixture, (_, _) => CapturingHandler.Xml(string.Empty));
+        var fields = NotificationFields(fixture);
+        fields["sign_type"] = "MD5";
+
+        var result = await adapter.VerifyWebhookAsync(
+            new ProviderWebhookRequest(new Dictionary<string, string>(), fixture.SignProviderFields(fields)),
+            CancellationToken.None);
+
+        Assert.False(result.IsAuthentic);
+        Assert.Equal("AUB_QRPH_NOTIFICATION_PROTOCOL_IDENTITY_MISMATCH", result.EventId);
+    }
+
+    [Fact]
+    public async Task VerifyWebhookAsync_WhenOptionalSignTypeAndAttachAreAbsent_PreservesSignedOrderForDurableBinding()
+    {
+        using var fixture = new AubQrphTestFixture();
+        var adapter = CreateAdapter(fixture, (_, _) => CapturingHandler.Xml(string.Empty));
+        var fields = NotificationFields(fixture);
+        fields.Remove("attach");
+        fields["version"] = "2.0";
+        fields["charset"] = "UTF-8";
+        fields["nonce_str"] = "ProviderNonce001";
+
+        var result = await adapter.VerifyWebhookAsync(
+            new ProviderWebhookRequest(
+                new Dictionary<string, string>(),
+                fixture.SignProviderFields(fields, includeProtocolIdentity: false)),
+            CancellationToken.None);
+
+        Assert.True(result.IsAuthentic);
+        Assert.Equal(Guid.Empty, result.PaymentAttemptId);
+        Assert.Equal("EP_ORDER_0001", result.RawAttributes["provider_order_reference"]);
+        Assert.False(result.RawAttributes.ContainsKey("attach"));
     }
 
     [Fact]

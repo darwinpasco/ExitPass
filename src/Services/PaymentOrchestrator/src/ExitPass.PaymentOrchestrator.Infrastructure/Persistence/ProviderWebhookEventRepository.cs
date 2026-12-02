@@ -99,7 +99,6 @@ public sealed class ProviderWebhookEventRepository :
                 pc.provider_transaction_ref,
                 pc.payment_attempt_id,
                 ps.provider_session_ref,
-                pc.headers_hash,
                 pc.payload_hash,
                 pc.signature_valid
             from payments.provider_callbacks pc
@@ -128,9 +127,8 @@ public sealed class ProviderWebhookEventRepository :
             reader.IsDBNull(3) ? string.Empty : reader.GetString(3),
             reader.IsDBNull(5) ? string.Empty : reader.GetString(5),
             reader.GetGuid(4),
-            reader.IsDBNull(6) ? string.Empty : reader.GetString(6),
-            reader.GetString(7),
-            !reader.IsDBNull(8) && reader.GetBoolean(8));
+            reader.GetString(6),
+            !reader.IsDBNull(7) && reader.GetBoolean(7));
 
         var matches = ProviderWebhookOutcomeRules.IsExactDuplicateEvidence(record, persisted);
 
@@ -523,7 +521,6 @@ public sealed class ProviderWebhookEventRepository :
                 pc.provider_transaction_ref,
                 pc.payment_attempt_id,
                 ps.provider_session_ref,
-                pc.headers_hash,
                 pc.payload_hash,
                 pc.signature_valid
             from payments.provider_callbacks pc
@@ -552,9 +549,8 @@ public sealed class ProviderWebhookEventRepository :
             reader.IsDBNull(3) ? string.Empty : reader.GetString(3),
             reader.IsDBNull(5) ? string.Empty : reader.GetString(5),
             reader.GetGuid(4),
-            reader.IsDBNull(6) ? string.Empty : reader.GetString(6),
-            reader.GetString(7),
-            !reader.IsDBNull(8) && reader.GetBoolean(8));
+            reader.GetString(6),
+            !reader.IsDBNull(7) && reader.GetBoolean(7));
 
         if (await reader.ReadAsync(cancellationToken))
         {

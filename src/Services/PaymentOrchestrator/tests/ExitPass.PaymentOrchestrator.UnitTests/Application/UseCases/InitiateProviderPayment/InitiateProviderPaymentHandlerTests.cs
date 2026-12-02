@@ -283,6 +283,62 @@ public sealed class InitiateProviderPaymentHandlerTests
         Assert.Single(repository.Records);
     }
 
+    [Fact]
+    public async Task HandleAsync_WhenProviderDispatchIsUncertain_ReturnsControlledReconciliationAndPreservesBinding()
+    {
+        var adapter = new CapturingPaymentProviderAdapter
+        {
+            InitiationFailure = new ProviderPaymentInitiationException(
+                "PROVIDER_CREATE_UNCERTAIN",
+                "safe provider message",
+                ProviderPaymentInitiationFailureClassification.DispatchUncertain)
+        };
+        var repository = new InMemoryProviderSessionRepository();
+        var handler = new InitiateProviderPaymentHandler(
+            NullLogger<InitiateProviderPaymentHandler>.Instance,
+            new FakePaymentProviderRegistry(adapter),
+            repository);
+
+        var exception = await Assert.ThrowsAsync<ProviderSessionInitiationPendingException>(
+            () => handler.HandleAsync(DefaultRequest(), CancellationToken.None));
+
+        Assert.Equal("PAYMENT_PROVIDER_HANDOFF_RECONCILIATION_REQUIRED", exception.ErrorCode);
+        Assert.True(exception.Retryable);
+        Assert.Equal("DISPATCHING", exception.Status);
+        Assert.Single(repository.Records);
+        Assert.Equal("DISPATCHING", repository.Records[0].DispatchState);
+        Assert.Equal(0, repository.CompleteCallCount);
+        Assert.Equal(1, adapter.CreateCallCount);
+    }
+
+    [Fact]
+    public async Task HandleAsync_WhenProviderRejectsSecureConfiguration_ReturnsControlledNonOutageErrorAndPreservesBinding()
+    {
+        var adapter = new CapturingPaymentProviderAdapter
+        {
+            InitiationFailure = new ProviderPaymentInitiationException(
+                "PROVIDER_CONFIGURATION_REJECTED",
+                "safe provider message",
+                ProviderPaymentInitiationFailureClassification.SecurityOrConfiguration)
+        };
+        var repository = new InMemoryProviderSessionRepository();
+        var handler = new InitiateProviderPaymentHandler(
+            NullLogger<InitiateProviderPaymentHandler>.Instance,
+            new FakePaymentProviderRegistry(adapter),
+            repository);
+
+        var exception = await Assert.ThrowsAsync<ProviderSessionInitiationPendingException>(
+            () => handler.HandleAsync(DefaultRequest(), CancellationToken.None));
+
+        Assert.Equal("PAYMENT_PROVIDER_HANDOFF_REJECTED", exception.ErrorCode);
+        Assert.False(exception.Retryable);
+        Assert.Equal("DISPATCHING", exception.Status);
+        Assert.DoesNotContain("provider message", exception.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Single(repository.Records);
+        Assert.Equal("DISPATCHING", repository.Records[0].DispatchState);
+        Assert.Equal(0, repository.CompleteCallCount);
+    }
+
     /// <summary>
     /// Verifies a crash-window reservation without provider handoff fails closed without calling the provider.
     /// </summary>
@@ -461,12 +517,19 @@ public sealed class InitiateProviderPaymentHandlerTests
 
         public int CreateCallCount => _createCallCount;
 
+        public ProviderPaymentInitiationException? InitiationFailure { get; init; }
+
         public async Task<CreateProviderPaymentSessionResult> CreatePaymentSessionAsync(
             CreateProviderPaymentSessionCommand command,
             CancellationToken cancellationToken)
         {
             Interlocked.Increment(ref _createCallCount);
             await Task.Delay(50, cancellationToken);
+            if (InitiationFailure is not null)
+            {
+                throw InitiationFailure;
+            }
+
             return new CreateProviderPaymentSessionResult(
                 "cs_test_created_001",
                 "pi_test_created_001",
@@ -562,6 +625,27 @@ public sealed class InitiateProviderPaymentHandlerTests
 
                 CompleteCallCount++;
                 _records[index] = record with { ProviderSessionRecordId = providerSessionRecordId };
+            }
+
+            return Task.CompletedTask;
+        }
+
+        public Task MarkInitiationDispatchStartedAsync(
+            Guid providerSessionRecordId,
+            Guid paymentAttemptId,
+            CancellationToken cancellationToken)
+        {
+            lock (_gate)
+            {
+                var index = _records.FindIndex(record =>
+                    record.ProviderSessionRecordId == providerSessionRecordId &&
+                    record.PaymentAttemptId == paymentAttemptId);
+                if (index < 0)
+                {
+                    throw new InvalidOperationException("Reservation not found.");
+                }
+
+                _records[index] = _records[index] with { DispatchState = "DISPATCHING" };
             }
 
             return Task.CompletedTask;

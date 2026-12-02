@@ -3,6 +3,7 @@ using ExitPass.PaymentOrchestrator.Infrastructure.Persistence;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging.Abstractions;
 using Npgsql;
+using System.Text.Json;
 using System.Text.RegularExpressions;
 using Xunit;
 
@@ -401,7 +402,7 @@ public sealed class ProviderSessionRepositorySqlContractTests
                     "provider-initiation-idempotency",
                     correlationId,
                     "{\"AmountMinor\":12500,\"Currency\":\"PHP\"}",
-                    "{\"data\":{\"id\":\"cs_test_reserved_001\"}}",
+                    "{\"status\":\"0\",\"sign\":\"public-signature\",\"provider_extension\":\"retained\",\"data\":{\"id\":\"cs_test_reserved_001\"}}",
                     DateTimeOffset.UtcNow,
                     12500,
                     "PHP"),
@@ -414,6 +415,19 @@ public sealed class ProviderSessionRepositorySqlContractTests
             Assert.Equal("cs_test_reserved_001", persisted.ProviderSessionId);
             Assert.Equal("https://checkout.paymongo.test/session/cs_test_reserved_001", persisted.RedirectUrl);
             Assert.Equal("PENDING", persisted.SessionStatus);
+            using (var requestEvidence = JsonDocument.Parse(persisted.RequestPayloadJson))
+            {
+                Assert.Equal(12500, requestEvidence.RootElement.GetProperty("AmountMinor").GetInt64());
+                Assert.Equal("PHP", requestEvidence.RootElement.GetProperty("Currency").GetString());
+            }
+            using (var responseEvidence = JsonDocument.Parse(persisted.ResponsePayloadJson))
+            {
+                Assert.Equal("public-signature", responseEvidence.RootElement.GetProperty("sign").GetString());
+                Assert.Equal("retained", responseEvidence.RootElement.GetProperty("provider_extension").GetString());
+                Assert.Equal(
+                    "cs_test_reserved_001",
+                    responseEvidence.RootElement.GetProperty("data").GetProperty("id").GetString());
+            }
             Assert.Equal(1, await CountProviderSessionsAsync(paymentAttemptId));
         }
         finally

@@ -15,18 +15,21 @@ internal sealed class AubQrphTestFixture : IDisposable
         Directory.CreateDirectory(_directory);
         MerchantKey = RSA.Create(2048);
         PlatformKey = RSA.Create(2048);
-        var merchantPath = Path.Combine(_directory, "merchant.pk8.pem");
-        var platformPath = Path.Combine(_directory, "platform.txt");
-        File.WriteAllText(merchantPath, MerchantKey.ExportPkcs8PrivateKeyPem());
-        File.WriteAllText(platformPath, Convert.ToBase64String(PlatformKey.ExportSubjectPublicKeyInfo()));
+        MerchantKeyPath = Path.Combine(_directory, "merchant.pk8.pem");
+        PlatformKeyPath = Path.Combine(_directory, "platform.txt");
+        File.WriteAllText(MerchantKeyPath, MerchantKey.ExportPkcs8PrivateKeyPem());
+        File.WriteAllText(PlatformKeyPath, Convert.ToBase64String(PlatformKey.ExportSubjectPublicKeyInfo()));
         Options = new AubQrphOptions
         {
+            Enabled = true,
             GatewayUrl = "https://aub.test/pay/gateway",
             MerchantId = "102560004800",
             MerchantProfile = "AUB_DEV",
             Environment = "TEST",
-            SigningPrivateKeyPath = merchantPath,
-            PlatformVerificationKeyPath = platformPath,
+            SigningPrivateKeyPath = MerchantKeyPath,
+            SigningPublicKeySpkiSha256 = Convert.ToHexString(SHA256.HashData(MerchantKey.ExportSubjectPublicKeyInfo())),
+            PlatformVerificationKeyPath = PlatformKeyPath,
+            PlatformVerificationKeySpkiSha256 = Convert.ToHexString(SHA256.HashData(PlatformKey.ExportSubjectPublicKeyInfo())),
             NotificationUrl = "https://webpay.test/v1/provider/aub/qrph/notifications",
             MerchantCreateIp = "127.0.0.1",
             ProviderProductCode = "AUB_QRPH_DEV",
@@ -41,14 +44,28 @@ internal sealed class AubQrphTestFixture : IDisposable
 
     public RSA PlatformKey { get; }
 
+    public string MerchantKeyPath { get; }
+
+    public string PlatformKeyPath { get; }
+
     public AubQrphOptions Options { get; }
 
     public AubQrphXmlCodec Codec { get; }
 
     public AubQrphRsaSignatureService SignatureService { get; }
 
-    public string SignProviderFields(IDictionary<string, string?> fields)
+    public string SignProviderFields(
+        IDictionary<string, string?> fields,
+        bool includeProtocolIdentity = true)
     {
+        if (includeProtocolIdentity)
+        {
+            if (!fields.ContainsKey("version")) fields["version"] = "2.0";
+            if (!fields.ContainsKey("charset")) fields["charset"] = "UTF-8";
+            if (!fields.ContainsKey("sign_type")) fields["sign_type"] = AubQrphClient.SignType;
+            if (!fields.ContainsKey("nonce_str")) fields["nonce_str"] = "ProviderNonce001";
+        }
+
         var signature = Convert.ToBase64String(PlatformKey.SignData(
             Encoding.UTF8.GetBytes(AubQrphCanonicalizer.Canonicalize(fields)),
             HashAlgorithmName.SHA256,

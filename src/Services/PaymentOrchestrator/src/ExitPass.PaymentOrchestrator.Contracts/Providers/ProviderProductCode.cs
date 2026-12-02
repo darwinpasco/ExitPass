@@ -28,4 +28,9 @@ public static class ProviderProductCode
     /// AUB Card Cashier product code.
     /// </summary>
     public const string AubCardCashier = "AUB_CARD_CASHIER";
+
+    /// <summary>
+    /// AUB merchant-presented QRPh product and canonical development payment-rail code.
+    /// </summary>
+    public const string AubQrPh = "AUB_QRPH_DEV";
 }

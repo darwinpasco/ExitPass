@@ -14,6 +14,8 @@ namespace ExitPass.PaymentOrchestrator.Api.Endpoints;
 /// </remarks>
 public static class AubQrphNotificationEndpoints
 {
+    private static readonly TimeSpan OverallAcknowledgementDeadline = TimeSpan.FromSeconds(4);
+
     /// <summary>
     /// Maps the AUB QRPh provider notification route. The composition root must opt in explicitly.
     /// </summary>
@@ -33,7 +35,19 @@ public static class AubQrphNotificationEndpoints
                     statusCode: StatusCodes.Status413PayloadTooLarge);
             }
 
-            var rawBody = await ReadBoundedAsync(request.Body, cancellationToken);
+            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            deadline.CancelAfter(OverallAcknowledgementDeadline);
+            string? rawBody;
+            try
+            {
+                rawBody = await ReadBoundedAsync(request.Body, deadline.Token);
+            }
+            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+            {
+                return Results.Json(
+                    new { error_code = "AUB_QRPH_NOTIFICATION_DURABILITY_TIMEOUT", retryable = true },
+                    statusCode: StatusCodes.Status503ServiceUnavailable);
+            }
             if (rawBody is null)
             {
                 return Results.Json(
@@ -45,9 +59,19 @@ public static class AubQrphNotificationEndpoints
                 header => header.Key,
                 header => header.Value.ToString(),
                 StringComparer.OrdinalIgnoreCase);
-            var result = await processor.ProcessAsync(
-                new ProviderWebhookRequest(headers, rawBody),
-                cancellationToken);
+            AubQrphNotificationProcessResult result;
+            try
+            {
+                result = await processor.ProcessAsync(
+                    new ProviderWebhookRequest(headers, rawBody),
+                    deadline.Token);
+            }
+            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+            {
+                return Results.Json(
+                    new { error_code = "AUB_QRPH_NOTIFICATION_DURABILITY_TIMEOUT", retryable = true },
+                    statusCode: StatusCodes.Status503ServiceUnavailable);
+            }
 
             if (result.Acknowledged)
             {

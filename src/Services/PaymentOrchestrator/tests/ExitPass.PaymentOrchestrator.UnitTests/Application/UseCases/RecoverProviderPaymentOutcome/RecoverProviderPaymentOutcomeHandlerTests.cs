@@ -92,6 +92,51 @@ public sealed class RecoverProviderPaymentOutcomeHandlerTests
         Assert.Equal(2, providerHandler.RequestCount);
     }
 
+    [Fact]
+    public async Task HandleAsync_WhenAubCreateResponseWasLost_UsesPersistedAttemptReservationWithoutInventingInvoice()
+    {
+        var repository = Substitute.For<IProviderSessionRepository>();
+        var session = CreateAubLostCreateReservation();
+        repository.FindLatestByPaymentAttemptIdAsync(PaymentAttemptId, Arg.Any<CancellationToken>()).Returns(session);
+        var adapter = Substitute.For<IProviderStatusQueryAdapter>();
+        adapter.ProviderCode.Returns("AUB");
+        adapter.ProviderProduct.Returns("AUB_QRPH_DEV");
+        adapter.QueryProviderSessionStatusAsync(Arg.Any<ProviderStatusQueryCommand>(), Arg.Any<CancellationToken>())
+            .Returns(new ProviderStatusQueryResult(
+                "AUB",
+                "AUB_QRPH_DEV",
+                string.Empty,
+                "AUB-TXN-1",
+                "SUCCESS",
+                CanonicalPaymentOutcomeStatus.Succeeded,
+                IsTerminal: true,
+                IsSuccess: true,
+                Retryable: false,
+                ReportableToCentralPms: true,
+                AmountMinor: 5000,
+                CurrencyCode: "PHP",
+                ProviderObservedAtUtc: DateTimeOffset.Parse("2026-12-02T12:45:30Z"),
+                CorrelationId,
+                ErrorCode: null,
+                ErrorMessage: null,
+                Diagnostics: new Dictionary<string, string>()));
+        var reporter = new DeduplicatingOutcomeReporter();
+        var handler = CreateHandler(repository, adapter, reporter);
+
+        var result = await handler.HandleAsync(CreateCommand(), CancellationToken.None);
+
+        Assert.True(result.Queried);
+        Assert.True(result.Reported);
+        var report = Assert.Single(reporter.UniqueReports);
+        Assert.Equal(string.Empty, report.ProviderSessionId);
+        Assert.Equal("AUB-TXN-1", report.ProviderReference);
+        await adapter.Received(1).QueryProviderSessionStatusAsync(
+            Arg.Is<ProviderStatusQueryCommand>(query =>
+                query.ProviderSessionId == string.Empty &&
+                query.ProviderReference == "EP_ORDER_0001"),
+            Arg.Any<CancellationToken>());
+    }
+
     private static PayMongoCheckoutAdapter CreatePayMongoAdapter(HttpMessageHandler handler)
     {
         var options = Options.Create(new PayMongoOptions
@@ -148,6 +193,31 @@ public sealed class RecoverProviderPaymentOutcomeHandlerTests
             DateTimeOffset.Parse("2026-11-07T05:10:37Z"),
             5000,
             "PHP");
+
+    private static ProviderSessionRecord CreateAubLostCreateReservation() =>
+        new(
+            Guid.Parse("ee7e9805-c355-49b5-a775-bcded171c6af"),
+            PaymentAttemptId,
+            "AUB",
+            "AUB_QRPH_DEV",
+            string.Empty,
+            "EP_ORDER_0001",
+            "PENDING",
+            null,
+            null,
+            null,
+            "webpay:test:aub-recovery",
+            CorrelationId,
+            "{}",
+            "{}",
+            DateTimeOffset.Parse("2026-12-02T10:00:00Z"),
+            5000,
+            "PHP",
+            MerchantProfileCode: "AUB_DEV",
+            ProviderEnvironment: "TEST",
+            MerchantOrderReference: "EP_ORDER_0001",
+            DispatchState: "DISPATCHING",
+            ParkingSessionId: ParkingSessionId);
 
     private static string PaidCheckoutStatusResponse() =>
         $$"""

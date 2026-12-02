@@ -17,6 +17,8 @@ public sealed class AubQrphClientTests
         {
             ["status"] = "0",
             ["result_code"] = "0",
+            ["sign_type"] = AubQrphClient.SignType,
+            ["nonce_str"] = "ProviderNonce001",
             ["mch_id"] = fixture.Options.MerchantId,
             ["out_trade_no"] = "EP_ORDER_0001",
             ["invoiceId"] = "1234567890123456",
@@ -50,6 +52,68 @@ public sealed class AubQrphClientTests
         Assert.Equal(fixture.Options.NotificationUrl, requestFields["notify_url"]);
         Assert.Equal("20261202210000", requestFields["expiration_date"]);
         Assert.True(VerifyMerchantSignature(fixture, requestFields));
+    }
+
+    [Fact]
+    public async Task CreateAsync_WhenDocumentedResponseOmitsMerchantOrder_UsesPersistedRequestOrder()
+    {
+        using var fixture = new AubQrphTestFixture();
+        var responseFields = new Dictionary<string, string?>
+        {
+            ["status"] = "0",
+            ["result_code"] = "0",
+            ["mch_id"] = fixture.Options.MerchantId,
+            ["invoiceId"] = "1234567890123456",
+            ["code_url"] = "000201010212qr-payload",
+            ["code_img_url"] = "https://aub.test/qr/123",
+            ["expiration_date"] = "20261202210000"
+        };
+        var handler = new CapturingHandler((_, _) => CapturingHandler.Xml(fixture.SignProviderFields(responseFields)));
+
+        var result = await fixture.CreateClient(handler).CreateAsync(
+            new AubQrphCreateRequest(
+                "EP_ORDER_0001",
+                "ExitPass parking payment",
+                5000,
+                Guid.NewGuid().ToString("D"),
+                new DateTimeOffset(2026, 12, 2, 13, 0, 0, TimeSpan.Zero)),
+            CancellationToken.None);
+
+        Assert.Equal("EP_ORDER_0001", result.OutTradeNo);
+    }
+
+    [Theory]
+    [InlineData(null, "20261202210000", "AUB_QRPH_MISSING_FIELD")]
+    [InlineData("https://aub.test/qr/123", "not-a-timestamp", "AUB_QRPH_INVALID_EXPIRATION")]
+    public async Task CreateAsync_WhenRequiredQrEvidenceIsMissingOrInvalid_ClassifiesDispatchAsUncertain(
+        string? qrImageUrl,
+        string expiration,
+        string expectedCode)
+    {
+        using var fixture = new AubQrphTestFixture();
+        var responseFields = new Dictionary<string, string?>
+        {
+            ["status"] = "0",
+            ["result_code"] = "0",
+            ["mch_id"] = fixture.Options.MerchantId,
+            ["invoiceId"] = "1234567890123456",
+            ["code_url"] = "000201010212qr-payload",
+            ["code_img_url"] = qrImageUrl,
+            ["expiration_date"] = expiration
+        };
+        var handler = new CapturingHandler((_, _) => CapturingHandler.Xml(fixture.SignProviderFields(responseFields)));
+
+        var exception = await Assert.ThrowsAsync<AubQrphProtocolException>(() => fixture.CreateClient(handler).CreateAsync(
+            new AubQrphCreateRequest(
+                "EP_ORDER_0001",
+                "ExitPass parking payment",
+                5000,
+                Guid.NewGuid().ToString("D"),
+                DateTimeOffset.UtcNow.AddMinutes(15)),
+            CancellationToken.None));
+
+        Assert.Equal(expectedCode, exception.Code);
+        Assert.Equal(AubQrphFailureClassification.DispatchUncertain, exception.Classification);
     }
 
     [Fact]
@@ -101,6 +165,44 @@ public sealed class AubQrphClientTests
 
         Assert.Equal("AUB_QRPH_HTTP_CONFIGURATION_REJECTED", exception.Code);
         Assert.Equal(AubQrphFailureClassification.SecurityOrConfiguration, exception.Classification);
+    }
+
+    [Theory]
+    [InlineData(null, "AUB_QRPH_MISSING_FIELD")]
+    [InlineData("MD5", "AUB_QRPH_PROTOCOL_IDENTITY_MISMATCH")]
+    public async Task CreateAsync_WhenSignedResponseSignTypeIsMissingOrWrong_RejectsProtocolIdentity(
+        string? signType,
+        string expectedCode)
+    {
+        using var fixture = new AubQrphTestFixture();
+        var fields = new Dictionary<string, string?>
+        {
+            ["version"] = "2.0",
+            ["charset"] = "UTF-8",
+            ["nonce_str"] = "ProviderNonce001",
+            ["status"] = "0",
+            ["result_code"] = "0",
+            ["mch_id"] = fixture.Options.MerchantId,
+            ["invoiceId"] = "1234567890123456",
+            ["code_url"] = "payload",
+            ["code_img_url"] = "https://aub.test/qr/123",
+            ["expiration_date"] = "20261202210000"
+        };
+        if (signType is not null) fields["sign_type"] = signType;
+        var handler = new CapturingHandler((_, _) =>
+            CapturingHandler.Xml(fixture.SignProviderFields(fields, includeProtocolIdentity: false)));
+
+        var exception = await Assert.ThrowsAsync<AubQrphProtocolException>(() =>
+            fixture.CreateClient(handler).CreateAsync(
+                new AubQrphCreateRequest(
+                    "EP_ORDER_0001",
+                    "Parking",
+                    5000,
+                    Guid.NewGuid().ToString("D"),
+                    DateTimeOffset.UtcNow.AddMinutes(15)),
+                CancellationToken.None));
+
+        Assert.Equal(expectedCode, exception.Code);
     }
 
     [Fact]
@@ -158,6 +260,96 @@ public sealed class AubQrphClientTests
         var request = fixture.Codec.Parse(handler.LastRequestBody!).Fields;
         Assert.Equal(AubQrphClient.QueryService, request["service"]);
         Assert.True(VerifyMerchantSignature(fixture, request));
+    }
+
+    [Fact]
+    public async Task QueryByMerchantOrderAsync_WithSignedSuccessfulTrade_MapsPaidEvidenceWithoutInventingInvoice()
+    {
+        using var fixture = new AubQrphTestFixture();
+        var responseFields = new Dictionary<string, string?>
+        {
+            ["status"] = "0",
+            ["result_code"] = "0",
+            ["sign_type"] = AubQrphClient.SignType,
+            ["nonce_str"] = "ProviderNonce001",
+            ["mch_id"] = fixture.Options.MerchantId,
+            ["trade_type"] = AubQrphClient.CreateService,
+            ["trade_state"] = "SUCCESS",
+            ["out_trade_no"] = "EP_ORDER_0001",
+            ["transaction_id"] = "AUB-TXN-1",
+            ["total_fee"] = "5000",
+            ["fee_type"] = "PHP",
+            ["time_end"] = "20261202204530"
+        };
+        var handler = new CapturingHandler((_, _) =>
+            CapturingHandler.Xml(fixture.SignProviderFields(responseFields, includeProtocolIdentity: false)));
+
+        var result = await fixture.CreateClient(handler).QueryByMerchantOrderAsync(
+            new AubQrphMerchantOrderQueryRequest("EP_ORDER_0001", Nonce: "NonceGeneric001"),
+            CancellationToken.None);
+
+        Assert.True(result.PaymentCompleted);
+        Assert.Equal("AUB-TXN-1", result.TransactionId);
+        Assert.Equal(5000, result.TotalFee);
+        Assert.Equal("PHP", result.Currency);
+        var request = fixture.Codec.Parse(handler.LastRequestBody!).Fields;
+        Assert.Equal(AubQrphClient.MerchantOrderQueryService, request["service"]);
+        Assert.DoesNotContain("invoice_id", request.Keys);
+    }
+
+    [Fact]
+    public async Task QueryByMerchantOrderAsync_WhenSignedPaidEvidenceHasWrongTradeType_RejectsProductMismatch()
+    {
+        using var fixture = new AubQrphTestFixture();
+        var responseFields = new Dictionary<string, string?>
+        {
+            ["status"] = "0",
+            ["result_code"] = "0",
+            ["mch_id"] = fixture.Options.MerchantId,
+            ["trade_type"] = "pay.card.cashier",
+            ["trade_state"] = "SUCCESS",
+            ["out_trade_no"] = "EP_ORDER_0001",
+            ["transaction_id"] = "AUB-TXN-1",
+            ["total_fee"] = "5000",
+            ["fee_type"] = "PHP",
+            ["time_end"] = "20261202204530"
+        };
+        var handler = new CapturingHandler((_, _) =>
+            CapturingHandler.Xml(fixture.SignProviderFields(responseFields)));
+
+        var exception = await Assert.ThrowsAsync<AubQrphProtocolException>(() =>
+            fixture.CreateClient(handler).QueryByMerchantOrderAsync(
+                new AubQrphMerchantOrderQueryRequest("EP_ORDER_0001"),
+                CancellationToken.None));
+
+        Assert.Equal("AUB_QRPH_PRODUCT_MISMATCH", exception.Code);
+    }
+
+    [Fact]
+    public async Task QueryByMerchantOrderAsync_WhenSignedResultLacksSuccessfulTradeState_RemainsReconciliationRequired()
+    {
+        using var fixture = new AubQrphTestFixture();
+        var responseFields = new Dictionary<string, string?>
+        {
+            ["status"] = "0",
+            ["result_code"] = "0",
+            ["mch_id"] = fixture.Options.MerchantId,
+            ["out_trade_no"] = "EP_ORDER_0001",
+            ["transaction_id"] = "AUB-TXN-1",
+            ["total_fee"] = "5000",
+            ["fee_type"] = "PHP",
+            ["time_end"] = "20261202204530"
+        };
+        var handler = new CapturingHandler((_, _) =>
+            CapturingHandler.Xml(fixture.SignProviderFields(responseFields)));
+
+        var result = await fixture.CreateClient(handler).QueryByMerchantOrderAsync(
+            new AubQrphMerchantOrderQueryRequest("EP_ORDER_0001"),
+            CancellationToken.None);
+
+        Assert.False(result.PaymentCompleted);
+        Assert.Equal("RECONCILIATION_REQUIRED", result.SourceStatus);
+        Assert.Null(result.TransactionId);
     }
 
     private static bool VerifyMerchantSignature(

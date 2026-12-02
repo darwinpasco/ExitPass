@@ -75,9 +75,15 @@ public sealed class QueryProviderSessionStatusHandler
         activity?.SetTag("provider_session.id", command.ProviderSessionId);
         activity?.SetTag("correlation_id", command.CorrelationId?.ToString());
 
+        var hasProviderSessionId = !string.IsNullOrWhiteSpace(command.ProviderSessionId);
+        var isAubLostCreateScope =
+            !hasProviderSessionId &&
+            string.Equals(command.ProviderCode, "AUB", StringComparison.OrdinalIgnoreCase) &&
+            command.PaymentAttemptId is Guid paymentAttemptId &&
+            paymentAttemptId != Guid.Empty;
         if (string.IsNullOrWhiteSpace(command.ProviderCode) ||
             string.IsNullOrWhiteSpace(command.ProviderProduct) ||
-            string.IsNullOrWhiteSpace(command.ProviderSessionId))
+            (!hasProviderSessionId && !isAubLostCreateScope))
         {
             return CreateFailureResult(
                 command.ProviderCode,
@@ -86,7 +92,7 @@ public sealed class QueryProviderSessionStatusHandler
                 command.CorrelationId,
                 retryable: false,
                 errorCode: "PROVIDER_STATUS_QUERY_INVALID_SCOPE",
-                errorMessage: "Provider code, product, and session id are required.");
+                errorMessage: "Provider code, product, and either a provider session or authorized AUB lost-create scope are required.");
         }
 
         var providerCode = command.ProviderCode.Trim();
@@ -112,10 +118,14 @@ public sealed class QueryProviderSessionStatusHandler
                 errorMessage: "Provider status query is not supported for the requested provider/product.");
         }
 
-        var providerSession = await _providerSessionRepository.FindByProviderSessionIdAsync(
-            providerCode,
-            providerSessionId,
-            cancellationToken);
+        var providerSession = isAubLostCreateScope
+            ? await _providerSessionRepository.FindLatestByPaymentAttemptIdAsync(
+                command.PaymentAttemptId!.Value,
+                cancellationToken)
+            : await _providerSessionRepository.FindByProviderSessionIdAsync(
+                providerCode,
+                providerSessionId,
+                cancellationToken);
 
         if (providerSession is null)
         {
@@ -154,10 +164,28 @@ public sealed class QueryProviderSessionStatusHandler
                 errorMessage: "Provider product did not match the persisted provider session.");
         }
 
+        if (isAubLostCreateScope &&
+            (!string.Equals(providerSession.ProviderCode, providerCode, StringComparison.OrdinalIgnoreCase) ||
+             !string.IsNullOrWhiteSpace(providerSession.ProviderSessionId) ||
+             string.IsNullOrWhiteSpace(providerSession.MerchantOrderReference) ||
+             !string.Equals(providerSession.DispatchState, "DISPATCHING", StringComparison.Ordinal)))
+        {
+            return CreateFailureResult(
+                providerCode,
+                providerProduct,
+                providerSessionId,
+                command.CorrelationId,
+                retryable: false,
+                errorCode: "PROVIDER_STATUS_QUERY_INVALID_LOST_CREATE_RESERVATION",
+                errorMessage: "The persisted AUB reservation is not eligible for merchant-order reconciliation.");
+        }
+
         var correlationId = command.CorrelationId ?? providerSession.CorrelationId;
         var providerCommand = new ProviderStatusQueryCommand(
             providerSession.ProviderSessionId,
-            providerSession.ProviderReference,
+            isAubLostCreateScope
+                ? providerSession.MerchantOrderReference
+                : providerSession.ProviderReference,
             providerSession.AmountMinorUnits,
             providerSession.CurrencyCode,
             correlationId);
@@ -169,6 +197,27 @@ public sealed class QueryProviderSessionStatusHandler
             providerSessionId);
 
         var result = await adapter.QueryProviderSessionStatusAsync(providerCommand, cancellationToken);
+
+        if (CanPersistTerminalOutcome(result, providerSession))
+        {
+            if (isAubLostCreateScope)
+            {
+                await _providerSessionRepository.MarkVerifiedOutcomeByRecordIdAsync(
+                    providerSession.ProviderSessionRecordId,
+                    result.ProviderReference,
+                    MapTerminalSessionStatus(result.NormalizedStatus),
+                    cancellationToken);
+            }
+            else
+            {
+                await _providerSessionRepository.MarkWebhookOutcomeAsync(
+                    providerSession.ProviderCode,
+                    providerSession.ProviderSessionId,
+                    result.ProviderReference,
+                    MapTerminalSessionStatus(result.NormalizedStatus),
+                    cancellationToken);
+            }
+        }
 
         activity?.SetTag("provider_status_query.terminal", result.IsTerminal);
         activity?.SetTag("provider_status_query.success", result.IsSuccess);
@@ -189,6 +238,31 @@ public sealed class QueryProviderSessionStatusHandler
 
         return result;
     }
+
+    private static bool CanPersistTerminalOutcome(
+        ProviderStatusQueryResult result,
+        ProviderSessionRecord providerSession) =>
+        result.IsTerminal &&
+        result.NormalizedStatus is
+            CanonicalPaymentOutcomeStatus.Succeeded or
+            CanonicalPaymentOutcomeStatus.Failed or
+            CanonicalPaymentOutcomeStatus.Expired or
+            CanonicalPaymentOutcomeStatus.Cancelled &&
+        string.Equals(result.ProviderCode, providerSession.ProviderCode, StringComparison.OrdinalIgnoreCase) &&
+        string.Equals(result.ProviderProduct, providerSession.ProviderProduct, StringComparison.OrdinalIgnoreCase) &&
+        string.Equals(result.ProviderSessionId, providerSession.ProviderSessionId, StringComparison.Ordinal) &&
+        (providerSession.AmountMinorUnits is null || result.AmountMinor == providerSession.AmountMinorUnits) &&
+        (string.IsNullOrWhiteSpace(providerSession.CurrencyCode) ||
+         string.Equals(result.CurrencyCode, providerSession.CurrencyCode, StringComparison.OrdinalIgnoreCase));
+
+    private static string MapTerminalSessionStatus(CanonicalPaymentOutcomeStatus status) => status switch
+    {
+        CanonicalPaymentOutcomeStatus.Succeeded => "PAID",
+        CanonicalPaymentOutcomeStatus.Failed => "FAILED",
+        CanonicalPaymentOutcomeStatus.Expired => "EXPIRED",
+        CanonicalPaymentOutcomeStatus.Cancelled => "CANCELLED",
+        _ => throw new InvalidOperationException("Only terminal provider outcomes may be persisted.")
+    };
 
     private static ProviderStatusQueryResult CreateFailureResult(
         string? providerCode,

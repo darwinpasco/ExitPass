@@ -55,9 +55,27 @@ public sealed class AubQrphNotificationProcessorTests
         Assert.Equal(0, handler.CallCount);
     }
 
+    [Fact]
+    public async Task ProcessAsync_WhenDurableHandlingExceedsDeadline_ReturnsRetryableWithoutAcknowledgement()
+    {
+        using var fixture = new AubQrphTestFixture();
+        var handler = new FakeDurableHandler(durablyHandled: true, waitForCancellation: true);
+        var processor = CreateProcessor(fixture, handler, TimeSpan.FromMilliseconds(20));
+
+        var result = await processor.ProcessAsync(ValidRequest(fixture), CancellationToken.None);
+
+        Assert.False(result.Acknowledged);
+        Assert.Null(result.ResponseBody);
+        Assert.Equal(503, result.StatusCode);
+        Assert.True(result.Retryable);
+        Assert.Equal("AUB_QRPH_NOTIFICATION_DURABILITY_TIMEOUT", result.Code);
+        Assert.Equal(1, handler.CallCount);
+    }
+
     private static AubQrphNotificationProcessor CreateProcessor(
         AubQrphTestFixture fixture,
-        FakeDurableHandler handler)
+        FakeDurableHandler handler,
+        TimeSpan? deadline = null)
     {
         var adapter = new AubQrphPaymentAdapter(
             fixture.CreateClient(new CapturingHandler((_, _) => CapturingHandler.Xml(string.Empty))),
@@ -67,7 +85,8 @@ public sealed class AubQrphNotificationProcessorTests
         return new AubQrphNotificationProcessor(
             adapter,
             handler,
-            NullLogger<AubQrphNotificationProcessor>.Instance);
+            NullLogger<AubQrphNotificationProcessor>.Instance,
+            deadline);
     }
 
     private static ProviderWebhookRequest ValidRequest(AubQrphTestFixture fixture) => new(
@@ -78,16 +97,28 @@ public sealed class AubQrphNotificationProcessorTests
     {
         private readonly bool _durablyHandled;
 
-        public FakeDurableHandler(bool durablyHandled) => _durablyHandled = durablyHandled;
+        private readonly bool _waitForCancellation;
+
+        public FakeDurableHandler(bool durablyHandled, bool waitForCancellation = false)
+        {
+            _durablyHandled = durablyHandled;
+            _waitForCancellation = waitForCancellation;
+        }
 
         public int CallCount { get; private set; }
 
-        public Task<AubQrphVerifiedNotificationHandlingResult> HandleVerifiedAsync(
+        public async Task<AubQrphVerifiedNotificationHandlingResult> HandleVerifiedAsync(
             ProviderWebhookVerificationResult verification,
+            ProviderWebhookRequest request,
             CancellationToken cancellationToken)
         {
             CallCount++;
-            return Task.FromResult(new AubQrphVerifiedNotificationHandlingResult(_durablyHandled, "TEST_RESULT"));
+            if (_waitForCancellation)
+            {
+                await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
+            }
+
+            return new AubQrphVerifiedNotificationHandlingResult(_durablyHandled, "TEST_RESULT");
         }
     }
 }

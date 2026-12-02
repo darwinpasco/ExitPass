@@ -19,11 +19,38 @@ public static class AubQrphCanonicalizer
     {
         ArgumentNullException.ThrowIfNull(fields);
 
+        var materialized = fields.ToArray();
+        if (materialized.Any(pair => string.IsNullOrWhiteSpace(pair.Key)))
+        {
+            throw new AubQrphProtocolException(
+                "AUB_QRPH_INVALID_FIELD_NAME",
+                "AUB QRPh parameter names must not be blank.");
+        }
+
+        if (materialized.Any(pair =>
+                string.Equals(pair.Key, "sign", StringComparison.OrdinalIgnoreCase) &&
+                !string.Equals(pair.Key, "sign", StringComparison.Ordinal)))
+        {
+            throw new AubQrphProtocolException(
+                "AUB_QRPH_AMBIGUOUS_SIGN_FIELD",
+                "AUB QRPh parameters may contain only the exact lowercase 'sign' signature field.");
+        }
+
+        var duplicate = materialized
+            .GroupBy(pair => pair.Key, StringComparer.OrdinalIgnoreCase)
+            .FirstOrDefault(group => group.Count() > 1);
+        if (duplicate is not null)
+        {
+            throw new AubQrphProtocolException(
+                "AUB_QRPH_DUPLICATE_SEMANTIC_FIELD",
+                $"AUB QRPh parameters contain duplicate semantic field '{duplicate.Key}'.");
+        }
+
         return string.Join(
             "&",
-            fields
+            materialized
                 .Where(pair =>
-                    !string.Equals(pair.Key, "sign", StringComparison.OrdinalIgnoreCase) &&
+                    !string.Equals(pair.Key, "sign", StringComparison.Ordinal) &&
                     !string.IsNullOrEmpty(pair.Value))
                 .OrderBy(pair => pair.Key, StringComparer.Ordinal)
                 .Select(pair => $"{pair.Key}={pair.Value}"));

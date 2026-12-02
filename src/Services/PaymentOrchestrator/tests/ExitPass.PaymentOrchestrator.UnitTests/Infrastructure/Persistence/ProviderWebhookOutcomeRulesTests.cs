@@ -27,6 +27,19 @@ public sealed class ProviderWebhookOutcomeRulesTests
     }
 
     [Fact]
+    public void IsExactDuplicateEvidence_WhenOnlyVolatileTransportHeadersChange_ReturnsTrue()
+    {
+        var incoming = CreateEvent();
+        var persisted = ProviderWebhookPersistedEvidence.FromRecord(incoming);
+        var replay = incoming with
+        {
+            RawHeadersJson = "{\"date\":\"Wed, 02 Dec 2026 12:01:00 GMT\",\"traceparent\":\"00-new-trace\",\"x-forwarded-for\":\"10.0.0.2\"}"
+        };
+
+        Assert.True(ProviderWebhookOutcomeRules.IsExactDuplicateEvidence(replay, persisted));
+    }
+
+    [Fact]
     public void ResolveSessionTransition_WhenTerminalStatusRegresses_ThrowsConflict()
     {
         Assert.Throws<ProviderSessionOutcomeConflictException>(() =>

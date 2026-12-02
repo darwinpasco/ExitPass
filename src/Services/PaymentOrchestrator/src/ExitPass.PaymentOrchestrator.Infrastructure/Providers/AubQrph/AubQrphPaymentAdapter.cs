@@ -53,47 +53,57 @@ public sealed class AubQrphPaymentAdapter : IPaymentProviderAdapter, IProviderSt
         CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(command);
-        if (!string.Equals(command.PaymentMethod, PaymentMethodCode.QrPh, StringComparison.OrdinalIgnoreCase))
+        try
         {
-            throw new AubQrphProtocolException("AUB_QRPH_UNSUPPORTED_PAYMENT_METHOD", "AUB QRPh supports only the QRPH payment method.");
-        }
+            if (!string.Equals(command.PaymentMethod, PaymentMethodCode.QrPh, StringComparison.OrdinalIgnoreCase))
+            {
+                throw new AubQrphProtocolException("AUB_QRPH_UNSUPPORTED_PAYMENT_METHOD", "AUB QRPh supports only the QRPH payment method.");
+            }
 
-        if (!string.Equals(command.Currency, "PHP", StringComparison.OrdinalIgnoreCase))
+            if (!string.Equals(command.Currency, "PHP", StringComparison.OrdinalIgnoreCase))
+            {
+                throw new AubQrphProtocolException("AUB_QRPH_UNSUPPORTED_CURRENCY", "AUB QRPh requires PHP currency.");
+            }
+
+            var merchantOrderReference = ResolveMerchantOrderReference(command);
+            RequireMetadataMatch(command.Metadata, MerchantProfileCodeMetadataKey, _options.MerchantProfile);
+            RequireMetadataMatch(command.Metadata, ProviderEnvironmentMetadataKey, _options.Environment);
+            var response = await _client.CreateAsync(
+                new AubQrphCreateRequest(
+                    merchantOrderReference,
+                    command.Description,
+                    command.AmountMinor,
+                    command.PaymentAttemptId.ToString("D"),
+                    _timeProvider.GetUtcNow().AddMinutes(_options.QrExpiryMinutes)),
+                cancellationToken);
+
+            var handoff = new ProviderHandoffDto(
+                Type: ProviderHandoffType.QrDisplay,
+                RedirectUrl: null,
+                HttpMethod: null,
+                FormFields: null,
+                QrPayload: response.QrPayload,
+                QrImageBase64: null,
+                ExpiresAtUtc: response.ExpiresAtUtc,
+                QrImageUrl: response.QrImageUrl);
+
+            return new CreateProviderPaymentSessionResult(
+                response.InvoiceId,
+                string.IsNullOrWhiteSpace(response.TransactionId)
+                    ? merchantOrderReference
+                    : response.TransactionId,
+                "PENDING_PROVIDER",
+                handoff,
+                response.ExpiresAtUtc,
+                JsonSerializer.Serialize(response.Fields));
+        }
+        catch (AubQrphProtocolException exception)
         {
-            throw new AubQrphProtocolException("AUB_QRPH_UNSUPPORTED_CURRENCY", "AUB QRPh requires PHP currency.");
+            throw new ProviderPaymentInitiationException(
+                "AUB_QRPH_INITIATION_FAILED",
+                SafeInitiationFailureMessage(exception.Classification),
+                MapInitiationFailureClassification(exception.Classification));
         }
-
-        var merchantOrderReference = ResolveMerchantOrderReference(command);
-        RequireMetadataMatch(command.Metadata, MerchantProfileCodeMetadataKey, _options.MerchantProfile);
-        RequireMetadataMatch(command.Metadata, ProviderEnvironmentMetadataKey, _options.Environment);
-        var response = await _client.CreateAsync(
-            new AubQrphCreateRequest(
-                merchantOrderReference,
-                command.Description,
-                command.AmountMinor,
-                command.PaymentAttemptId.ToString("D"),
-                _timeProvider.GetUtcNow().AddMinutes(_options.QrExpiryMinutes)),
-            cancellationToken);
-
-        var handoff = new ProviderHandoffDto(
-            Type: ProviderHandoffType.QrDisplay,
-            RedirectUrl: null,
-            HttpMethod: null,
-            FormFields: null,
-            QrPayload: response.QrPayload,
-            QrImageBase64: null,
-            ExpiresAtUtc: response.ExpiresAtUtc,
-            QrImageUrl: response.QrImageUrl);
-
-        return new CreateProviderPaymentSessionResult(
-            response.InvoiceId,
-            string.IsNullOrWhiteSpace(response.TransactionId)
-                ? merchantOrderReference
-                : response.TransactionId,
-            "AWAITING_CUSTOMER_ACTION",
-            handoff,
-            response.ExpiresAtUtc,
-            JsonSerializer.Serialize(response.Fields));
     }
 
     public async Task<ProviderStatusQueryResult> QueryProviderSessionStatusAsync(
@@ -101,22 +111,44 @@ public sealed class AubQrphPaymentAdapter : IPaymentProviderAdapter, IProviderSt
         CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(command);
-        if (string.IsNullOrWhiteSpace(command.ProviderSessionId))
-        {
-            return StatusFailure(command, "AUB_QRPH_STATUS_MISSING_INVOICE", "AUB QRPh invoice id is required.", retryable: false);
-        }
-
         if (string.IsNullOrWhiteSpace(command.ProviderReference))
         {
             return StatusFailure(command, "AUB_QRPH_STATUS_MISSING_ORDER", "AUB QRPh persisted merchant order reference is required.", retryable: false);
         }
 
-        AubQrphQueryResponse response;
+        AubQrphStatusEvidence response;
         try
         {
-            response = await _client.QueryAsync(
-                new AubQrphQueryRequest(command.ProviderSessionId, command.ProviderReference, null),
-                cancellationToken);
+            if (string.IsNullOrWhiteSpace(command.ProviderSessionId))
+            {
+                var generic = await _client.QueryByMerchantOrderAsync(
+                    new AubQrphMerchantOrderQueryRequest(command.ProviderReference),
+                    cancellationToken);
+                response = new AubQrphStatusEvidence(
+                    ProviderSessionId: string.Empty,
+                    generic.OutTradeNo,
+                    generic.TransactionId,
+                    generic.SourceStatus,
+                    generic.PaymentCompleted,
+                    generic.TotalFee,
+                    generic.Currency,
+                    generic.CompletedAtUtc);
+            }
+            else
+            {
+                var specific = await _client.QueryAsync(
+                    new AubQrphQueryRequest(command.ProviderSessionId, command.ProviderReference, null),
+                    cancellationToken);
+                response = new AubQrphStatusEvidence(
+                    specific.InvoiceId,
+                    specific.OutTradeNo,
+                    specific.TransactionId,
+                    specific.PaymentCompleted ? "SUCCESS" : "PENDING",
+                    specific.PaymentCompleted,
+                    specific.TotalFee,
+                    specific.Currency,
+                    specific.CompletedAtUtc);
+            }
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
@@ -131,12 +163,15 @@ public sealed class AubQrphPaymentAdapter : IPaymentProviderAdapter, IProviderSt
                 retryable: ex.Classification == AubQrphFailureClassification.DispatchUncertain);
         }
 
-        if (command.ExpectedAmountMinor is not null && response.TotalFee != command.ExpectedAmountMinor)
+        if (response.PaymentCompleted &&
+            command.ExpectedAmountMinor is not null &&
+            response.TotalFee != command.ExpectedAmountMinor)
         {
             return StatusFailure(command, "AUB_QRPH_STATUS_AMOUNT_MISMATCH", "AUB QRPh amount did not match the expected amount.", retryable: false);
         }
 
-        if (!string.IsNullOrWhiteSpace(command.ExpectedCurrencyCode) &&
+        if (response.PaymentCompleted &&
+            !string.IsNullOrWhiteSpace(command.ExpectedCurrencyCode) &&
             !string.Equals(command.ExpectedCurrencyCode, response.Currency, StringComparison.OrdinalIgnoreCase))
         {
             return StatusFailure(command, "AUB_QRPH_STATUS_CURRENCY_MISMATCH", "AUB QRPh currency did not match the expected currency.", retryable: false);
@@ -151,9 +186,9 @@ public sealed class AubQrphPaymentAdapter : IPaymentProviderAdapter, IProviderSt
         return new ProviderStatusQueryResult(
             ProviderCode,
             ProviderProduct,
-            response.InvoiceId,
+            response.ProviderSessionId,
             response.TransactionId,
-            paid ? "SUCCESS" : "PENDING",
+            response.SourceStatus,
             paid ? CanonicalPaymentOutcomeStatus.Succeeded : CanonicalPaymentOutcomeStatus.PendingProvider,
             IsTerminal: paid,
             IsSuccess: paid,
@@ -193,6 +228,17 @@ public sealed class AubQrphPaymentAdapter : IPaymentProviderAdapter, IProviderSt
                 return Task.FromResult(Rejected("AUB_QRPH_NOTIFICATION_INVALID_SIGNATURE"));
             }
 
+            if ((fields.TryGetValue("sign_type", out var signType) &&
+                 !string.Equals(signType, AubQrphClient.SignType, StringComparison.Ordinal)) ||
+                string.IsNullOrWhiteSpace(Required(fields, "nonce_str")) ||
+                (fields.TryGetValue("version", out var version) &&
+                 !string.Equals(version, "2.0", StringComparison.Ordinal)) ||
+                (fields.TryGetValue("charset", out var charset) &&
+                 !string.Equals(charset, "UTF-8", StringComparison.Ordinal)))
+            {
+                return Task.FromResult(Rejected("AUB_QRPH_NOTIFICATION_PROTOCOL_IDENTITY_MISMATCH"));
+            }
+
             if (!Matches(fields, "mch_id", _options.MerchantId)) return Task.FromResult(Rejected("AUB_QRPH_NOTIFICATION_MERCHANT_MISMATCH"));
             if (!Matches(fields, "status", "0") || !Matches(fields, "result_code", "0")) return Task.FromResult(Rejected("AUB_QRPH_NOTIFICATION_PROTOCOL_REJECTED"));
             if (!Matches(fields, "trade_type", AubQrphClient.CreateService)) return Task.FromResult(Rejected("AUB_QRPH_NOTIFICATION_PRODUCT_MISMATCH"));
@@ -205,7 +251,9 @@ public sealed class AubQrphPaymentAdapter : IPaymentProviderAdapter, IProviderSt
                 return Task.FromResult(Rejected("AUB_QRPH_NOTIFICATION_INVALID_ORDER"));
             }
 
-            var attach = Required(fields, "attach");
+            var attach = fields.TryGetValue("attach", out var suppliedAttach)
+                ? suppliedAttach
+                : null;
             var amount = ParseRequiredAmount(fields, "total_fee");
             var currency = Required(fields, "fee_type");
             if (!string.Equals(currency, "PHP", StringComparison.Ordinal))
@@ -213,7 +261,9 @@ public sealed class AubQrphPaymentAdapter : IPaymentProviderAdapter, IProviderSt
                 return Task.FromResult(Rejected("AUB_QRPH_NOTIFICATION_INVALID_CURRENCY"));
             }
 
-            if (!Guid.TryParse(attach, out var paymentAttemptId) || paymentAttemptId == Guid.Empty)
+            var paymentAttemptId = Guid.Empty;
+            if (!string.IsNullOrWhiteSpace(attach) &&
+                (!Guid.TryParse(attach, out paymentAttemptId) || paymentAttemptId == Guid.Empty))
             {
                 return Task.FromResult(Rejected("AUB_QRPH_NOTIFICATION_INVALID_ATTEMPT"));
             }
@@ -225,9 +275,13 @@ public sealed class AubQrphPaymentAdapter : IPaymentProviderAdapter, IProviderSt
             }
 
             var paid = parsedPayResult == 0;
+            var occurredAtUtc = ParseRequiredProviderTime(fields);
             var attributes = fields
-                .Where(pair => !string.Equals(pair.Key, "sign", StringComparison.OrdinalIgnoreCase))
+                .Where(pair => !string.Equals(pair.Key, "sign", StringComparison.Ordinal))
                 .ToDictionary(pair => pair.Key, pair => pair.Value, StringComparer.Ordinal);
+            // Preserve AUB's raw communication status while exposing the canonical provider
+            // outcome consumed by the provider-neutral Central PMS reporting boundary.
+            attributes["provider_status"] = paid ? "SUCCESS" : "FAILED";
             attributes["merchant_profile"] = _options.MerchantProfile;
             attributes["provider_environment"] = _options.Environment;
             attributes["provider_order_reference"] = outTradeNo;
@@ -243,7 +297,7 @@ public sealed class AubQrphPaymentAdapter : IPaymentProviderAdapter, IProviderSt
                 ProviderReference: transactionId,
                 ProviderSessionId: invoiceId,
                 CanonicalStatus: paid ? CanonicalPaymentOutcomeStatus.Succeeded : CanonicalPaymentOutcomeStatus.Failed,
-                OccurredAtUtc: ParseProviderTime(fields) ?? _timeProvider.GetUtcNow(),
+                OccurredAtUtc: occurredAtUtc,
                 AmountMinor: amount,
                 Currency: currency,
                 IsTerminal: true,
@@ -294,6 +348,30 @@ public sealed class AubQrphPaymentAdapter : IPaymentProviderAdapter, IProviderSt
         }
     }
 
+    private static ProviderPaymentInitiationFailureClassification MapInitiationFailureClassification(
+        AubQrphFailureClassification classification) => classification switch
+        {
+            AubQrphFailureClassification.ConclusivePreDispatchUnavailable =>
+                ProviderPaymentInitiationFailureClassification.ConclusivePreDispatchUnavailable,
+            AubQrphFailureClassification.DispatchUncertain =>
+                ProviderPaymentInitiationFailureClassification.DispatchUncertain,
+            AubQrphFailureClassification.VerifiedTerminalNonCollectible =>
+                ProviderPaymentInitiationFailureClassification.VerifiedTerminalNonCollectible,
+            _ => ProviderPaymentInitiationFailureClassification.SecurityOrConfiguration
+        };
+
+    private static string SafeInitiationFailureMessage(AubQrphFailureClassification classification) =>
+        classification switch
+        {
+            AubQrphFailureClassification.DispatchUncertain =>
+                "The AUB QRPh create result is uncertain and must be reconciled before another provider order is created.",
+            AubQrphFailureClassification.ConclusivePreDispatchUnavailable =>
+                "AUB QRPh was unavailable before a provider order could be dispatched.",
+            AubQrphFailureClassification.VerifiedTerminalNonCollectible =>
+                "AUB QRPh verified that the provider order cannot collect payment.",
+            _ => "AUB QRPh rejected the create request or its configuration could not be verified."
+        };
+
     private ProviderStatusQueryResult StatusFailure(
         ProviderStatusQueryCommand command,
         string code,
@@ -317,12 +395,10 @@ public sealed class AubQrphPaymentAdapter : IPaymentProviderAdapter, IProviderSt
             message,
             new Dictionary<string, string>());
 
-    private static IReadOnlyDictionary<string, string> CreateSafeDiagnostics(AubQrphQueryResponse response)
+    private static IReadOnlyDictionary<string, string> CreateSafeDiagnostics(AubQrphStatusEvidence response)
     {
-        var result = new Dictionary<string, string>(StringComparer.Ordinal)
-        {
-            ["invoice_id"] = response.InvoiceId
-        };
+        var result = new Dictionary<string, string>(StringComparer.Ordinal);
+        if (!string.IsNullOrWhiteSpace(response.ProviderSessionId)) result["invoice_id"] = response.ProviderSessionId;
         if (!string.IsNullOrWhiteSpace(response.OutTradeNo)) result["out_trade_no"] = response.OutTradeNo;
         if (!string.IsNullOrWhiteSpace(response.TransactionId)) result["transaction_id"] = response.TransactionId;
         return result;
@@ -371,14 +447,26 @@ public sealed class AubQrphPaymentAdapter : IPaymentProviderAdapter, IProviderSt
         value.Length is >= 5 and <= 32 &&
         value.All(character => char.IsAsciiLetterOrDigit(character) || character == '_');
 
-    private static DateTimeOffset? ParseProviderTime(IReadOnlyDictionary<string, string> fields)
+    private static DateTimeOffset ParseRequiredProviderTime(IReadOnlyDictionary<string, string> fields)
     {
-        if (!fields.TryGetValue("time_end", out var value) ||
-            !DateTime.TryParseExact(value, "yyyyMMddHHmmss", CultureInfo.InvariantCulture, DateTimeStyles.None, out var parsed))
+        var value = Required(fields, "time_end");
+        if (!DateTime.TryParseExact(value, "yyyyMMddHHmmss", CultureInfo.InvariantCulture, DateTimeStyles.None, out var parsed))
         {
-            return null;
+            throw new AubQrphProtocolException(
+                "AUB_QRPH_NOTIFICATION_INVALID_TIME_END",
+                "AUB QRPh notification time_end is invalid.");
         }
 
         return new DateTimeOffset(DateTime.SpecifyKind(parsed, DateTimeKind.Unspecified), TimeSpan.FromHours(8)).ToUniversalTime();
     }
+
+    private sealed record AubQrphStatusEvidence(
+        string ProviderSessionId,
+        string? OutTradeNo,
+        string? TransactionId,
+        string SourceStatus,
+        bool PaymentCompleted,
+        long? TotalFee,
+        string? Currency,
+        DateTimeOffset? CompletedAtUtc);
 }
