@@ -9,7 +9,8 @@ using Xunit;
 namespace ExitPass.PaymentOrchestrator.IntegrationTests.Persistence;
 
 /// <summary>
-/// Contract tests for provider session persistence SQL against the v1.2 database DDL.
+/// Contract tests for provider session persistence SQL against the locked v1.2 database DDL
+/// plus the authorized v1.3 WebPay AUB QRPh additive patch.
 /// </summary>
 public sealed class ProviderSessionRepositorySqlContractTests
 {
@@ -35,6 +36,11 @@ public sealed class ProviderSessionRepositorySqlContractTests
             "Persistence",
             "ProviderSessionRepository.cs")));
         var ddl = await File.ReadAllTextAsync(ResolveRepoPath("ExitPass_Full_Database_Creation_DDL_v1.2.sql"));
+        var aubQrphPatch = await File.ReadAllTextAsync(ResolveRepoPath(Path.Combine(
+            "infra",
+            "db",
+            "patches",
+            "ExitPass_WebPayAubQrphProviderFallback_v1.3.sql")));
         var payMongoRailPatch = await File.ReadAllTextAsync(ResolveRepoPath(Path.Combine(
             "infra",
             "db",
@@ -53,7 +59,7 @@ public sealed class ProviderSessionRepositorySqlContractTests
         Assert.DoesNotContain("payment_rail_code", repositorySource, StringComparison.Ordinal);
         Assert.Contains("provider_session_ref", repositorySource, StringComparison.Ordinal);
         Assert.DoesNotContain("provider_payment_ref", repositorySource, StringComparison.Ordinal);
-        AssertInsertColumnsExistInProviderSessionsDdl(repositorySource, providerSessionsDdl);
+        AssertInsertColumnsExistInProviderSessionsSchema(repositorySource, providerSessionsDdl, aubQrphPatch);
 
         Assert.Contains("UPDATE payments.payment_rails", payMongoRailPatch, StringComparison.Ordinal);
         Assert.DoesNotContain("SET\r\n    payment_rail_id", payMongoRailPatch, StringComparison.Ordinal);
@@ -109,6 +115,7 @@ public sealed class ProviderSessionRepositorySqlContractTests
     {
         await ApplySqlFileAsync(Path.Combine("infra", "db", "seed", "ExitPass_Reference_Data_v1.2.sql"));
         await ApplySqlFileAsync(Path.Combine("infra", "db", "patches", "ExitPass_PayMongoPaymentRailReferenceData_v1.2.sql"));
+        await ApplySqlFileAsync(Path.Combine("infra", "db", "patches", "ExitPass_WebPayAubQrphProviderFallback_v1.3.sql"));
 
         var serviceIdentityId = await QueryGuidAsync(
             "select service_identity_id from identity.service_identities where service_identity_code = 'payment-orchestrator';");
@@ -213,6 +220,7 @@ public sealed class ProviderSessionRepositorySqlContractTests
     {
         await ApplySqlFileAsync(Path.Combine("infra", "db", "seed", "ExitPass_Reference_Data_v1.2.sql"));
         await ApplySqlFileAsync(Path.Combine("infra", "db", "patches", "ExitPass_PayMongoPaymentRailReferenceData_v1.2.sql"));
+        await ApplySqlFileAsync(Path.Combine("infra", "db", "patches", "ExitPass_WebPayAubQrphProviderFallback_v1.3.sql"));
 
         var serviceIdentityId = await QueryGuidAsync(
             "select service_identity_id from identity.service_identities where service_identity_code = 'payment-orchestrator';");
@@ -322,6 +330,7 @@ public sealed class ProviderSessionRepositorySqlContractTests
     {
         await ApplySqlFileAsync(Path.Combine("infra", "db", "seed", "ExitPass_Reference_Data_v1.2.sql"));
         await ApplySqlFileAsync(Path.Combine("infra", "db", "patches", "ExitPass_PayMongoPaymentRailReferenceData_v1.2.sql"));
+        await ApplySqlFileAsync(Path.Combine("infra", "db", "patches", "ExitPass_WebPayAubQrphProviderFallback_v1.3.sql"));
 
         var serviceIdentityId = await QueryGuidAsync(
             "select service_identity_id from identity.service_identities where service_identity_code = 'payment-orchestrator';");
@@ -421,6 +430,7 @@ public sealed class ProviderSessionRepositorySqlContractTests
     {
         await ApplySqlFileAsync(Path.Combine("infra", "db", "seed", "ExitPass_Reference_Data_v1.2.sql"));
         await ApplySqlFileAsync(Path.Combine("infra", "db", "patches", "ExitPass_PayMongoPaymentRailReferenceData_v1.2.sql"));
+        await ApplySqlFileAsync(Path.Combine("infra", "db", "patches", "ExitPass_WebPayAubQrphProviderFallback_v1.3.sql"));
 
         var serviceIdentityId = await QueryGuidAsync(
             "select service_identity_id from identity.service_identities where service_identity_code = 'payment-orchestrator';");
@@ -486,9 +496,10 @@ public sealed class ProviderSessionRepositorySqlContractTests
         }
     }
 
-    private static void AssertInsertColumnsExistInProviderSessionsDdl(
+    private static void AssertInsertColumnsExistInProviderSessionsSchema(
         string repositorySource,
-        string providerSessionsDdl)
+        string providerSessionsDdl,
+        string aubQrphPatch)
     {
         var match = Regex.Match(
             repositorySource,
@@ -504,7 +515,11 @@ public sealed class ProviderSessionRepositorySqlContractTests
 
         foreach (var column in insertColumns)
         {
-            Assert.Contains($"{column} ", providerSessionsDdl, StringComparison.Ordinal);
+            var inBaseline = providerSessionsDdl.Contains($"{column} ", StringComparison.Ordinal);
+            var inV13Patch = aubQrphPatch.Contains($"ADD COLUMN IF NOT EXISTS {column} ", StringComparison.Ordinal);
+            Assert.True(
+                inBaseline || inV13Patch,
+                $"Provider session column '{column}' was absent from both the locked v1.2 table and the authorized v1.3 patch.");
         }
     }
 

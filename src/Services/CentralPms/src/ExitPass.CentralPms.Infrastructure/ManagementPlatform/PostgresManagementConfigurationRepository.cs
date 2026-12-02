@@ -8,6 +8,195 @@ namespace ExitPass.CentralPms.Infrastructure.ManagementPlatform;
 
 public sealed class PostgresManagementConfigurationRepository(string connectionString) : IManagementConfigurationRepository
 {
+    public async Task<ManagementWebPayQrphProviderOrder> GetWebPayQrphProviderOrderAsync(CancellationToken ct)
+    {
+        const string sql = """
+            SELECT
+                policy.primary_provider_code,
+                policy.fallback_provider_code,
+                policy.row_version,
+                policy.updated_at,
+                latest_audit.actor_user_id
+            FROM payments.payment_provider_routing_policies policy
+            LEFT JOIN LATERAL (
+                SELECT audit.actor_user_id
+                FROM audit.audit_events audit
+                WHERE audit.target_entity_type = 'PAYMENT_PROVIDER_ROUTING_POLICY'
+                  AND audit.target_entity_id = policy.payment_routing_policy_id
+                  AND audit.event_type = 'WEBPAY_QRPH_PROVIDER_ORDER_CHANGED'
+                  AND audit.event_result = 'SUCCESS'
+                ORDER BY audit.recorded_at DESC, audit.created_at DESC
+                LIMIT 1
+            ) latest_audit ON TRUE
+            WHERE policy.site_id IS NULL
+              AND policy.site_group_id IS NULL
+              AND policy.payment_method_code = 'QRPH'
+              AND policy.currency_code = 'PHP'
+              AND policy.min_amount_minor_units IS NULL
+              AND policy.max_amount_minor_units IS NULL
+              AND policy.is_enabled = TRUE
+              AND policy.primary_provider_enabled = TRUE
+              AND policy.fallback_provider_enabled = TRUE
+              AND policy.effective_from <= now()
+              AND (policy.effective_until IS NULL OR policy.effective_until > now())
+            LIMIT 1;
+            """;
+
+        await using var connection = await OpenAsync(ct);
+        await using var command = new NpgsqlCommand(sql, connection);
+        await using var reader = await command.ExecuteReaderAsync(ct);
+        if (!await reader.ReadAsync(ct) || reader.IsDBNull(1))
+        {
+            throw new ManagementConfigurationException("WEBPAY_QRPH_PROVIDER_ORDER_NOT_CONFIGURED");
+        }
+
+        return ReadWebPayQrphProviderOrder(reader);
+    }
+
+    public async Task<ManagementWebPayQrphProviderOrder> UpdateWebPayQrphProviderOrderAsync(
+        string primaryProviderCode,
+        string secondaryProviderCode,
+        long expectedRowVersion,
+        Guid actorUserId,
+        CancellationToken ct)
+    {
+        await using var connection = await OpenAsync(ct);
+        await using var tx = await connection.BeginTransactionAsync(ct);
+
+        const string selectSql = """
+            SELECT
+                payment_routing_policy_id,
+                primary_provider_code,
+                fallback_provider_code,
+                row_version
+            FROM payments.payment_provider_routing_policies
+            WHERE site_id IS NULL
+              AND site_group_id IS NULL
+              AND payment_method_code = 'QRPH'
+              AND currency_code = 'PHP'
+              AND min_amount_minor_units IS NULL
+              AND max_amount_minor_units IS NULL
+              AND is_enabled = TRUE
+              AND primary_provider_enabled = TRUE
+              AND fallback_provider_enabled = TRUE
+              AND effective_from <= now()
+              AND (effective_until IS NULL OR effective_until > now())
+            FOR UPDATE;
+            """;
+
+        Guid policyId;
+        string previousPrimary;
+        string previousSecondary;
+        long currentRowVersion;
+        await using (var select = new NpgsqlCommand(selectSql, connection, tx))
+        await using (var reader = await select.ExecuteReaderAsync(ct))
+        {
+            if (!await reader.ReadAsync(ct) || reader.IsDBNull(2))
+            {
+                throw new ManagementConfigurationException("WEBPAY_QRPH_PROVIDER_ORDER_NOT_CONFIGURED");
+            }
+
+            policyId = reader.GetGuid(0);
+            previousPrimary = reader.GetString(1);
+            previousSecondary = reader.GetString(2);
+            currentRowVersion = reader.GetInt64(3);
+        }
+
+        if (currentRowVersion != expectedRowVersion)
+        {
+            throw new ManagementConfigurationException("WEBPAY_QRPH_PROVIDER_ORDER_CONFLICT");
+        }
+
+        const string updateSql = """
+            UPDATE payments.payment_provider_routing_policies
+            SET primary_provider_code = @primary,
+                fallback_provider_code = @secondary,
+                updated_at = now(),
+                row_version = row_version + 1
+            WHERE payment_routing_policy_id = @id
+              AND row_version = @expected_row_version
+            RETURNING primary_provider_code,
+                      fallback_provider_code,
+                      row_version,
+                      updated_at;
+            """;
+
+        ManagementWebPayQrphProviderOrder result;
+        await using (var update = new NpgsqlCommand(updateSql, connection, tx))
+        {
+            Add(update, "primary", primaryProviderCode);
+            Add(update, "secondary", secondaryProviderCode);
+            Add(update, "id", policyId);
+            Add(update, "expected_row_version", expectedRowVersion);
+            await using var reader = await update.ExecuteReaderAsync(ct);
+            if (!await reader.ReadAsync(ct))
+            {
+                throw new ManagementConfigurationException("WEBPAY_QRPH_PROVIDER_ORDER_CONFLICT");
+            }
+
+            result = new ManagementWebPayQrphProviderOrder(
+                "WEBPAY_QRPH",
+                "WEBPAY",
+                "QRPH",
+                "PHP",
+                reader.GetString(0),
+                reader.GetString(1),
+                reader.GetInt64(2),
+                reader.GetFieldValue<DateTimeOffset>(3),
+                actorUserId);
+        }
+
+        const string auditSql = """
+            INSERT INTO audit.audit_events (
+                audit_event_id,
+                event_type,
+                event_category,
+                event_result,
+                event_reason_code,
+                target_entity_type,
+                target_entity_id,
+                source_schema,
+                source_service_name,
+                source_channel,
+                actor_user_id,
+                summary,
+                occurred_at,
+                recorded_at,
+                created_at
+            )
+            VALUES (
+                gen_random_uuid(),
+                'WEBPAY_QRPH_PROVIDER_ORDER_CHANGED',
+                'SECURITY_RELEVANT',
+                'SUCCESS'::audit.audit_event_result_enum,
+                'PLATFORM_CONFIGURATION_CHANGED',
+                'PAYMENT_PROVIDER_ROUTING_POLICY',
+                @target_id,
+                'payments',
+                'central-pms',
+                'MANAGEMENT_PLATFORM',
+                @actor,
+                @summary,
+                now(),
+                now(),
+                now()
+            );
+            """;
+        await using (var audit = new NpgsqlCommand(auditSql, connection, tx))
+        {
+            Add(audit, "target_id", policyId);
+            Add(audit, "actor", actorUserId);
+            Add(
+                audit,
+                "summary",
+                $"WebPay QRPh provider order changed from {previousPrimary}/{previousSecondary} to {result.PrimaryProviderCode}/{result.SecondaryProviderCode}.");
+            await audit.ExecuteNonQueryAsync(ct);
+        }
+
+        await tx.CommitAsync(ct);
+        return result;
+    }
+
     public async Task<IReadOnlyList<ManagementSiteGroup>> ListSiteGroupsAsync(CancellationToken ct)
     {
         const string sql = """
@@ -379,6 +568,17 @@ public sealed class PostgresManagementConfigurationRepository(string connectionS
     private async Task<NpgsqlConnection> OpenAsync(CancellationToken ct) { var c = new NpgsqlConnection(connectionString); await c.OpenAsync(ct); return c; }
     private static ManagementSite ReadSite(NpgsqlDataReader r) => new(r.GetGuid(0), r.GetGuid(1), r.GetString(2), r.GetString(3), r.GetString(4), r.GetString(5), r.IsDBNull(6) ? null : r.GetString(6), r.IsDBNull(7) ? null : r.GetString(7), r.IsDBNull(8) ? null : r.GetString(8), r.IsDBNull(9) ? null : r.GetString(9), r.GetString(10), r.IsDBNull(11) ? null : r.GetGuid(11), r.GetString(12), r.GetBoolean(13), r.GetBoolean(14), r.GetFieldValue<DateTimeOffset>(15), r.IsDBNull(16) ? null : r.GetFieldValue<DateTimeOffset>(16), r.GetInt64(17));
     private static ManagementJurisdiction ReadJurisdiction(NpgsqlDataReader r) => new(r.GetGuid(0), r.GetString(1), r.GetString(2), r.GetString(3), r.IsDBNull(4) ? null : r.GetString(4), r.IsDBNull(5) ? null : r.GetString(5), r.IsDBNull(6) ? null : r.GetString(6), r.GetString(7), r.GetString(8), r.IsDBNull(9) ? null : r.GetFieldValue<DateTimeOffset>(9), r.IsDBNull(10) ? null : r.GetFieldValue<DateTimeOffset>(10), r.GetInt64(11));
+    private static ManagementWebPayQrphProviderOrder ReadWebPayQrphProviderOrder(NpgsqlDataReader r) =>
+        new(
+            "WEBPAY_QRPH",
+            "WEBPAY",
+            "QRPH",
+            "PHP",
+            r.GetString(0),
+            r.GetString(1),
+            r.GetInt64(2),
+            r.GetFieldValue<DateTimeOffset>(3),
+            r.IsDBNull(4) ? null : r.GetGuid(4));
     private static void Add(NpgsqlCommand c, string n, object v) => c.Parameters.AddWithValue(n, v);
     private static void AddNullable(NpgsqlCommand c, string n, object? v, NpgsqlDbType type) => c.Parameters.Add(n, type).Value = v ?? DBNull.Value;
 }
