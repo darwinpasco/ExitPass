@@ -17,6 +17,10 @@ ALTER TABLE payments.provider_sessions
     ADD COLUMN IF NOT EXISTS response_payload_json jsonb NOT NULL DEFAULT '{}'::jsonb,
     ADD COLUMN IF NOT EXISTS dispatch_state varchar(32) NOT NULL DEFAULT 'NOT_DISPATCHED';
 
+ALTER TABLE payments.provider_callbacks
+    ADD COLUMN IF NOT EXISTS payload_body text,
+    ADD COLUMN IF NOT EXISTS headers_json jsonb;
+
 DO $$
 BEGIN
     IF NOT EXISTS (
@@ -73,6 +77,10 @@ COMMENT ON COLUMN payments.provider_sessions.response_payload_json IS
     'Bounded signed provider response evidence retained with all returned signed fields.';
 COMMENT ON COLUMN payments.provider_sessions.parking_session_id IS
     'Parking session bound before provider dispatch for durable callback finality.';
+COMMENT ON COLUMN payments.provider_callbacks.payload_body IS
+    'Exact bounded provider callback body retained for signature re-verification and audit.';
+COMMENT ON COLUMN payments.provider_callbacks.headers_json IS
+    'Exact bounded serialized provider callback headers retained for audit and re-verification.';
 
 INSERT INTO payments.payment_rails (
     payment_rail_id,

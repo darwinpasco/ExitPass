@@ -4,6 +4,7 @@ using ExitPass.PaymentOrchestrator.Application.Abstractions.Providers;
 using ExitPass.PaymentOrchestrator.Application.Observability;
 using ExitPass.PaymentOrchestrator.Application.UseCases.VerifyProviderWebhook;
 using Microsoft.Extensions.Logging;
+using System.Text.Json;
 
 namespace ExitPass.PaymentOrchestrator.Infrastructure.Providers.AubQrph;
 
@@ -104,9 +105,40 @@ public sealed class AubQrphVerifiedNotificationHandler : IAubQrphVerifiedNotific
             return "AUB_QRPH_NOTIFICATION_ORDER_MISMATCH";
         if (!MatchesAttribute(verification, "merchant_profile", persisted.MerchantProfileCode))
             return "AUB_QRPH_NOTIFICATION_PROFILE_MISMATCH";
+        if (!TryReadPersistedMerchantId(persisted.RequestPayloadJson, out var persistedMerchantId) ||
+            !MatchesAttribute(verification, "mch_id", persistedMerchantId))
+            return "AUB_QRPH_NOTIFICATION_MERCHANT_MISMATCH";
         if (!MatchesAttribute(verification, "provider_environment", persisted.ProviderEnvironment))
             return "AUB_QRPH_NOTIFICATION_ENVIRONMENT_MISMATCH";
         return null;
+    }
+
+    private static bool TryReadPersistedMerchantId(string requestPayloadJson, out string merchantId)
+    {
+        merchantId = string.Empty;
+        if (string.IsNullOrWhiteSpace(requestPayloadJson))
+        {
+            return false;
+        }
+
+        try
+        {
+            using var document = JsonDocument.Parse(requestPayloadJson);
+            if (!document.RootElement.TryGetProperty("Metadata", out var metadata) ||
+                metadata.ValueKind != JsonValueKind.Object ||
+                !metadata.TryGetProperty(AubQrphPaymentAdapter.MerchantIdMetadataKey, out var value) ||
+                value.ValueKind != JsonValueKind.String)
+            {
+                return false;
+            }
+
+            merchantId = value.GetString() ?? string.Empty;
+            return !string.IsNullOrWhiteSpace(merchantId);
+        }
+        catch (JsonException)
+        {
+            return false;
+        }
     }
 
     private static ProviderWebhookVerificationResult EnrichWithPersistedCorrelation(

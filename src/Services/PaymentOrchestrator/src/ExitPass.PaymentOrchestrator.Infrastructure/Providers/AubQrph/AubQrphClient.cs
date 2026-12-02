@@ -202,7 +202,7 @@ public sealed class AubQrphClient
         }
 
         var responseFields = await SendSignedAsync(fields, cancellationToken);
-        RequireResponseIdentity(responseFields, requireVersionAndCharset: false);
+        RequireResponseIdentity(responseFields);
         var communicationStatus = RequireOne(responseFields, "status");
         if (!string.Equals(communicationStatus, "0", StringComparison.Ordinal))
         {
@@ -269,7 +269,11 @@ public sealed class AubQrphClient
         }
 
         var totalFee = ParseInt64(RequireOne(responseFields, "total_fee"));
-        var currency = RequireOne(responseFields, "fee_type");
+        // AUB documents fee_type as optional on the generic-query response. QRPh for
+        // this integration is PHP-only, so an omitted signed field uses the product's
+        // configured currency instead of turning otherwise valid paid evidence into an
+        // unrecoverable protocol failure.
+        var currency = GetOptional(responseFields, "fee_type") ?? "PHP";
         var completedAt = ParseManilaTimestamp(RequireOne(responseFields, "time_end"));
         if (totalFee is null || totalFee <= 0 || completedAt is null)
         {
@@ -281,7 +285,7 @@ public sealed class AubQrphClient
         return new AubQrphMerchantOrderQueryResponse(
             outTradeNo,
             transactionId,
-            tradeState,
+            tradeState!,
             PaymentCompleted: true,
             totalFee,
             currency,

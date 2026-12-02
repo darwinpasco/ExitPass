@@ -75,6 +75,28 @@ public sealed class AubQrphPaymentAdapterTests
     }
 
     [Fact]
+    public async Task CreatePaymentSessionAsync_WithMismatchedPersistedMerchantId_RefusesBeforeDispatch()
+    {
+        using var fixture = new AubQrphTestFixture();
+        var transport = new CapturingHandler((_, _) => CapturingHandler.Xml(SignedCreateResponse(fixture)));
+        var adapter = new AubQrphPaymentAdapter(
+            fixture.CreateClient(transport),
+            Options.Create(fixture.Options),
+            fixture.Codec,
+            fixture.SignatureService);
+        var metadata = new Dictionary<string, string>(CreateCommand().Metadata)
+        {
+            [AubQrphPaymentAdapter.MerchantIdMetadataKey] = "OTHER-MERCHANT"
+        };
+
+        var exception = await Assert.ThrowsAsync<ProviderPaymentInitiationException>(() =>
+            adapter.CreatePaymentSessionAsync(CreateCommand() with { Metadata = metadata }, CancellationToken.None));
+
+        Assert.Equal(ProviderPaymentInitiationFailureClassification.SecurityOrConfiguration, exception.Classification);
+        Assert.Equal(0, transport.CallCount);
+    }
+
+    [Fact]
     public async Task CreatePaymentSessionAsync_WhenTransportResponseIsLost_TranslatesDispatchUncertainWithoutRawDetail()
     {
         using var fixture = new AubQrphTestFixture();
@@ -343,6 +365,7 @@ public sealed class AubQrphPaymentAdapterTests
         {
             [AubQrphPaymentAdapter.MerchantOrderReferenceMetadataKey] = "EP_ORDER_0001",
             [AubQrphPaymentAdapter.MerchantProfileCodeMetadataKey] = "AUB_DEV",
+            [AubQrphPaymentAdapter.MerchantIdMetadataKey] = "102560004800",
             [AubQrphPaymentAdapter.ProviderEnvironmentMetadataKey] = "TEST"
         });
 

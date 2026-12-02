@@ -109,6 +109,36 @@ public sealed class ProviderSessionRepositorySqlContractTests
     }
 
     /// <summary>
+    /// Verifies provider callback persistence retains the exact bounded body and headers,
+    /// rather than only hashes that cannot support later signature re-verification.
+    /// </summary>
+    [Fact]
+    public async Task ProviderWebhookEventRepository_RetainsExactCallbackEvidence()
+    {
+        var repositorySource = await File.ReadAllTextAsync(ResolveRepoPath(Path.Combine(
+            "src",
+            "Services",
+            "PaymentOrchestrator",
+            "src",
+            "ExitPass.PaymentOrchestrator.Infrastructure",
+            "Persistence",
+            "ProviderWebhookEventRepository.cs")));
+        var aubQrphPatch = await File.ReadAllTextAsync(ResolveRepoPath(Path.Combine(
+            "infra",
+            "db",
+            "patches",
+            "ExitPass_WebPayAubQrphProviderFallback_v1.3.sql")));
+
+        Assert.Contains("ADD COLUMN IF NOT EXISTS payload_body text", aubQrphPatch, StringComparison.Ordinal);
+        Assert.Contains("ADD COLUMN IF NOT EXISTS headers_json jsonb", aubQrphPatch, StringComparison.Ordinal);
+        Assert.Contains("@payload_body", repositorySource, StringComparison.Ordinal);
+        Assert.Contains("@headers_json", repositorySource, StringComparison.Ordinal);
+        Assert.Contains("record.RawBodyJson", repositorySource, StringComparison.Ordinal);
+        Assert.Contains("record.RawHeadersJson", repositorySource, StringComparison.Ordinal);
+        Assert.DoesNotContain("AddWithValue(\"payload_storage_ref\", DBNull.Value)", repositorySource, StringComparison.Ordinal);
+    }
+
+    /// <summary>
     /// Verifies PayMongo hosted checkout provider sessions persist against the v1.2 provider_sessions table.
     /// </summary>
     [Fact]
@@ -116,6 +146,7 @@ public sealed class ProviderSessionRepositorySqlContractTests
     {
         await ApplySqlFileAsync(Path.Combine("infra", "db", "seed", "ExitPass_Reference_Data_v1.2.sql"));
         await ApplySqlFileAsync(Path.Combine("infra", "db", "patches", "ExitPass_PayMongoPaymentRailReferenceData_v1.2.sql"));
+        await ApplySqlFileAsync(Path.Combine("infra", "db", "patches", "ExitPass_PaymentProviderRoutingPolicy_v1.2.sql"));
         await ApplySqlFileAsync(Path.Combine("infra", "db", "patches", "ExitPass_WebPayAubQrphProviderFallback_v1.3.sql"));
 
         var serviceIdentityId = await QueryGuidAsync(
@@ -221,6 +252,7 @@ public sealed class ProviderSessionRepositorySqlContractTests
     {
         await ApplySqlFileAsync(Path.Combine("infra", "db", "seed", "ExitPass_Reference_Data_v1.2.sql"));
         await ApplySqlFileAsync(Path.Combine("infra", "db", "patches", "ExitPass_PayMongoPaymentRailReferenceData_v1.2.sql"));
+        await ApplySqlFileAsync(Path.Combine("infra", "db", "patches", "ExitPass_PaymentProviderRoutingPolicy_v1.2.sql"));
         await ApplySqlFileAsync(Path.Combine("infra", "db", "patches", "ExitPass_WebPayAubQrphProviderFallback_v1.3.sql"));
 
         var serviceIdentityId = await QueryGuidAsync(
@@ -331,6 +363,7 @@ public sealed class ProviderSessionRepositorySqlContractTests
     {
         await ApplySqlFileAsync(Path.Combine("infra", "db", "seed", "ExitPass_Reference_Data_v1.2.sql"));
         await ApplySqlFileAsync(Path.Combine("infra", "db", "patches", "ExitPass_PayMongoPaymentRailReferenceData_v1.2.sql"));
+        await ApplySqlFileAsync(Path.Combine("infra", "db", "patches", "ExitPass_PaymentProviderRoutingPolicy_v1.2.sql"));
         await ApplySqlFileAsync(Path.Combine("infra", "db", "patches", "ExitPass_WebPayAubQrphProviderFallback_v1.3.sql"));
 
         var serviceIdentityId = await QueryGuidAsync(
@@ -385,6 +418,11 @@ public sealed class ProviderSessionRepositorySqlContractTests
             Assert.Equal(providerSessionRecordId, reservation.ProviderSession.ProviderSessionRecordId);
             Assert.Equal(string.Empty, reservation.ProviderSession.ProviderSessionId);
             Assert.Equal("CREATED", reservation.ProviderSession.SessionStatus);
+
+            await repository.MarkInitiationDispatchStartedAsync(
+                providerSessionRecordId,
+                paymentAttemptId,
+                CancellationToken.None);
 
             await repository.CompleteInitiationAsync(
                 providerSessionRecordId,
@@ -444,6 +482,7 @@ public sealed class ProviderSessionRepositorySqlContractTests
     {
         await ApplySqlFileAsync(Path.Combine("infra", "db", "seed", "ExitPass_Reference_Data_v1.2.sql"));
         await ApplySqlFileAsync(Path.Combine("infra", "db", "patches", "ExitPass_PayMongoPaymentRailReferenceData_v1.2.sql"));
+        await ApplySqlFileAsync(Path.Combine("infra", "db", "patches", "ExitPass_PaymentProviderRoutingPolicy_v1.2.sql"));
         await ApplySqlFileAsync(Path.Combine("infra", "db", "patches", "ExitPass_WebPayAubQrphProviderFallback_v1.3.sql"));
 
         var serviceIdentityId = await QueryGuidAsync(

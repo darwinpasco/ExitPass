@@ -30,6 +30,8 @@ public sealed class WebPayProviderBindingOptions
 
     public string AubMerchantProfileCode { get; init; } = "AUB_DEV";
 
+    public string AubMerchantId { get; set; } = "102560004800";
+
     public string AubEnvironment { get; init; } = "TEST";
 
     public string PayMongoMerchantProfileCode { get; init; } = "PAYMONGO_CONFIGURED";

@@ -1753,6 +1753,10 @@ public sealed class WebPayPaymentIntentHandler
         metadata["provider_environment"] = isAub
             ? _providerBindingOptions.AubEnvironment
             : _providerBindingOptions.PayMongoEnvironment;
+        if (isAub)
+        {
+            AddMetadata(metadata, "merchant_id", _providerBindingOptions.AubMerchantId);
+        }
 
         AddMetadata(metadata, "site_name", WebPayDisplayNameSanitizer.ResolveSiteName(parking.SiteName));
         return metadata;

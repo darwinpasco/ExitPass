@@ -6,6 +6,7 @@ using ExitPass.PaymentOrchestrator.Application.Abstractions.Persistence;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging;
 using Npgsql;
+using NpgsqlTypes;
 
 namespace ExitPass.PaymentOrchestrator.Infrastructure.Persistence;
 
@@ -300,7 +301,9 @@ public sealed class ProviderWebhookEventRepository :
                 callback_type,
                 payload_hash,
                 payload_storage_ref,
+                payload_body,
                 headers_hash,
+                headers_json,
                 signature_valid,
                 timestamp_valid,
                 source_valid,
@@ -324,7 +327,9 @@ public sealed class ProviderWebhookEventRepository :
                 @callback_type,
                 @payload_hash,
                 @payload_storage_ref,
+                @payload_body,
                 @headers_hash,
+                @headers_json,
                 @signature_valid,
                 @timestamp_valid,
                 @source_valid,
@@ -348,8 +353,12 @@ public sealed class ProviderWebhookEventRepository :
         command.Parameters.AddWithValue("provider_transaction_ref", record.ProviderReference);
         command.Parameters.AddWithValue("callback_type", record.ProviderEventType);
         command.Parameters.AddWithValue("payload_hash", payloadHash);
-        command.Parameters.AddWithValue("payload_storage_ref", DBNull.Value);
+        command.Parameters.AddWithValue(
+            "payload_storage_ref",
+            $"database:payments.provider_callbacks:{record.ProviderWebhookEventRecordId:D}:payload_body");
+        command.Parameters.AddWithValue("payload_body", record.RawBodyJson);
         command.Parameters.AddWithValue("headers_hash", headersHash);
+        command.Parameters.AddWithValue("headers_json", NpgsqlDbType.Jsonb, record.RawHeadersJson);
         command.Parameters.AddWithValue("signature_valid", record.IsAuthentic);
         command.Parameters.AddWithValue("timestamp_valid", DBNull.Value);
         command.Parameters.AddWithValue("source_valid", sourceIp is null ? DBNull.Value : true);
@@ -580,7 +589,9 @@ public sealed class ProviderWebhookEventRepository :
                 callback_type,
                 payload_hash,
                 payload_storage_ref,
+                payload_body,
                 headers_hash,
+                headers_json,
                 signature_valid,
                 timestamp_valid,
                 source_valid,
@@ -604,7 +615,9 @@ public sealed class ProviderWebhookEventRepository :
                 @callback_type,
                 @payload_hash,
                 @payload_storage_ref,
+                @payload_body,
                 @headers_hash,
+                @headers_json,
                 @signature_valid,
                 @timestamp_valid,
                 @source_valid,
@@ -629,8 +642,12 @@ public sealed class ProviderWebhookEventRepository :
         command.Parameters.AddWithValue("provider_transaction_ref", (object?)record.ProviderReference ?? DBNull.Value);
         command.Parameters.AddWithValue("callback_type", record.ProviderEventType);
         command.Parameters.AddWithValue("payload_hash", ComputeSha256(record.RawBodyJson));
-        command.Parameters.AddWithValue("payload_storage_ref", DBNull.Value);
+        command.Parameters.AddWithValue(
+            "payload_storage_ref",
+            $"database:payments.provider_callbacks:{record.ProviderWebhookEventRecordId:D}:payload_body");
+        command.Parameters.AddWithValue("payload_body", record.RawBodyJson);
         command.Parameters.AddWithValue("headers_hash", ComputeSha256(record.RawHeadersJson));
+        command.Parameters.AddWithValue("headers_json", NpgsqlDbType.Jsonb, record.RawHeadersJson);
         command.Parameters.AddWithValue("signature_valid", record.IsAuthentic);
         command.Parameters.AddWithValue("timestamp_valid", DBNull.Value);
         command.Parameters.AddWithValue("source_valid", sourceIp is null ? DBNull.Value : true);

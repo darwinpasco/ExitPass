@@ -19,6 +19,8 @@ public sealed class AubQrphClientTests
             ["result_code"] = "0",
             ["sign_type"] = AubQrphClient.SignType,
             ["nonce_str"] = "ProviderNonce001",
+            ["version"] = "2.0",
+            ["charset"] = "UTF-8",
             ["mch_id"] = fixture.Options.MerchantId,
             ["out_trade_no"] = "EP_ORDER_0001",
             ["invoiceId"] = "1234567890123456",
@@ -272,6 +274,8 @@ public sealed class AubQrphClientTests
             ["result_code"] = "0",
             ["sign_type"] = AubQrphClient.SignType,
             ["nonce_str"] = "ProviderNonce001",
+            ["version"] = "2.0",
+            ["charset"] = "UTF-8",
             ["mch_id"] = fixture.Options.MerchantId,
             ["trade_type"] = AubQrphClient.CreateService,
             ["trade_state"] = "SUCCESS",
@@ -295,6 +299,68 @@ public sealed class AubQrphClientTests
         var request = fixture.Codec.Parse(handler.LastRequestBody!).Fields;
         Assert.Equal(AubQrphClient.MerchantOrderQueryService, request["service"]);
         Assert.DoesNotContain("invoice_id", request.Keys);
+    }
+
+    [Theory]
+    [InlineData("version")]
+    [InlineData("charset")]
+    public async Task QueryByMerchantOrderAsync_WhenRequiredProtocolIdentityIsMissing_RejectsResponse(
+        string missingField)
+    {
+        using var fixture = new AubQrphTestFixture();
+        var responseFields = new Dictionary<string, string?>
+        {
+            ["status"] = "0",
+            ["result_code"] = "0",
+            ["sign_type"] = AubQrphClient.SignType,
+            ["nonce_str"] = "ProviderNonce001",
+            ["version"] = "2.0",
+            ["charset"] = "UTF-8",
+            ["mch_id"] = fixture.Options.MerchantId,
+            ["trade_type"] = AubQrphClient.CreateService,
+            ["trade_state"] = "SUCCESS",
+            ["out_trade_no"] = "EP_ORDER_0001",
+            ["transaction_id"] = "AUB-TXN-1",
+            ["total_fee"] = "5000",
+            ["time_end"] = "20261202204530"
+        };
+        responseFields.Remove(missingField);
+        var handler = new CapturingHandler((_, _) =>
+            CapturingHandler.Xml(fixture.SignProviderFields(responseFields, includeProtocolIdentity: false)));
+
+        var exception = await Assert.ThrowsAsync<AubQrphProtocolException>(() =>
+            fixture.CreateClient(handler).QueryByMerchantOrderAsync(
+                new AubQrphMerchantOrderQueryRequest("EP_ORDER_0001"),
+                CancellationToken.None));
+
+        Assert.Equal("AUB_QRPH_MISSING_FIELD", exception.Code);
+    }
+
+    [Fact]
+    public async Task QueryByMerchantOrderAsync_WhenOptionalFeeTypeIsAbsent_UsesQrphCurrency()
+    {
+        using var fixture = new AubQrphTestFixture();
+        var responseFields = new Dictionary<string, string?>
+        {
+            ["status"] = "0",
+            ["result_code"] = "0",
+            ["mch_id"] = fixture.Options.MerchantId,
+            ["trade_type"] = AubQrphClient.CreateService,
+            ["trade_state"] = "SUCCESS",
+            ["out_trade_no"] = "EP_ORDER_0001",
+            ["transaction_id"] = "AUB-TXN-1",
+            ["total_fee"] = "5000",
+            ["time_end"] = "20261202204530"
+        };
+        var handler = new CapturingHandler((_, _) =>
+            CapturingHandler.Xml(fixture.SignProviderFields(responseFields)));
+
+        var result = await fixture.CreateClient(handler).QueryByMerchantOrderAsync(
+            new AubQrphMerchantOrderQueryRequest("EP_ORDER_0001"),
+            CancellationToken.None);
+
+        Assert.True(result.PaymentCompleted);
+        Assert.Equal("PHP", result.Currency);
     }
 
     [Fact]

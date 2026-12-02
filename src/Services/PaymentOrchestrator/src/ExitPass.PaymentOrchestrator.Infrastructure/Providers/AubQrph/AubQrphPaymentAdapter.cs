@@ -22,6 +22,8 @@ public sealed class AubQrphPaymentAdapter : IPaymentProviderAdapter, IProviderSt
 
     public const string MerchantProfileCodeMetadataKey = "merchant_profile_code";
 
+    public const string MerchantIdMetadataKey = "merchant_id";
+
     public const string ProviderEnvironmentMetadataKey = "provider_environment";
 
     private readonly AubQrphClient _client;
@@ -67,6 +69,7 @@ public sealed class AubQrphPaymentAdapter : IPaymentProviderAdapter, IProviderSt
 
             var merchantOrderReference = ResolveMerchantOrderReference(command);
             RequireMetadataMatch(command.Metadata, MerchantProfileCodeMetadataKey, _options.MerchantProfile);
+            RequireMetadataMatch(command.Metadata, MerchantIdMetadataKey, _options.MerchantId);
             RequireMetadataMatch(command.Metadata, ProviderEnvironmentMetadataKey, _options.Environment);
             var response = await _client.CreateAsync(
                 new AubQrphCreateRequest(

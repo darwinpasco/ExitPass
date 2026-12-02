@@ -83,6 +83,25 @@ public sealed class AubQrphVerifiedNotificationHandlerTests
             It.IsAny<VerifiedPaymentOutcomeReport>(), It.IsAny<CancellationToken>()), Times.Never);
     }
 
+    [Fact]
+    public async Task ProcessAsync_WhenPersistedMerchantIdDiffers_RejectsBeforeEvidencePersistence()
+    {
+        using var fixture = new AubQrphTestFixture();
+        var persisted = PersistedSession() with
+        {
+            RequestPayloadJson = "{\"Metadata\":{\"merchant_id\":\"OTHER-MERCHANT\"}}"
+        };
+        var dependencies = CreateDependencies(fixture, persisted);
+        var processor = CreateProcessor(fixture, dependencies);
+
+        var result = await processor.ProcessAsync(ValidRequest(fixture), CancellationToken.None);
+
+        Assert.False(result.Acknowledged);
+        Assert.Equal("AUB_QRPH_NOTIFICATION_MERCHANT_MISMATCH", result.Code);
+        dependencies.WebhookEvents.Verify(repository => repository.AddAsync(
+            It.IsAny<ProviderWebhookEventRecord>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
     [Theory]
     [InlineData("OTHER_ORDER", "AUB_DEV", "TEST", 5000, "PHP", "AUB_QRPH_NOTIFICATION_ORDER_MISMATCH")]
     [InlineData("EP_ORDER_0001", "OTHER", "TEST", 5000, "PHP", "AUB_QRPH_NOTIFICATION_PROFILE_MISMATCH")]
@@ -185,7 +204,7 @@ public sealed class AubQrphVerifiedNotificationHandlerTests
         DateTimeOffset.Parse("2026-12-02T13:00:00Z"),
         "aub-test",
         CorrelationId,
-        "{}",
+        "{\"Metadata\":{\"merchant_id\":\"102560004800\"}}",
         "{}",
         DateTimeOffset.Parse("2026-12-02T12:00:00Z"),
         5000,

@@ -219,13 +219,27 @@ static void ConfigureWebPayReturnUrls(IServiceCollection services, IConfiguratio
 
     services.AddOptions<WebPayProviderBindingOptions>()
         .Bind(configuration.GetSection(WebPayProviderBindingOptions.SectionName))
+        .PostConfigure(options =>
+        {
+            var configuredMerchantId = configuration[$"{AubQrphOptions.SectionName}:MerchantId"];
+            if (!string.IsNullOrWhiteSpace(configuredMerchantId))
+            {
+                options.AubMerchantId = configuredMerchantId;
+            }
+        })
         .Validate(
-            static options =>
+            options =>
                 !string.IsNullOrWhiteSpace(options.AubMerchantProfileCode) &&
                 !string.IsNullOrWhiteSpace(options.AubEnvironment) &&
+                (!configuration.GetValue<bool>($"{AubQrphOptions.SectionName}:Enabled") ||
+                 (!string.IsNullOrWhiteSpace(options.AubMerchantId) &&
+                  string.Equals(
+                      options.AubMerchantId,
+                      configuration[$"{AubQrphOptions.SectionName}:MerchantId"],
+                      StringComparison.Ordinal))) &&
                 !string.IsNullOrWhiteSpace(options.PayMongoMerchantProfileCode) &&
                 !string.IsNullOrWhiteSpace(options.PayMongoEnvironment),
-            "WebPay provider binding labels are required for durable provider-order evidence.")
+            "WebPay provider binding labels and the enabled AUB merchant identity are required for durable provider-order evidence.")
         .ValidateOnStart();
 }
 
