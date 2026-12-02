@@ -31,6 +31,7 @@ public sealed class WebPayPaymentIntentHandler
     private readonly IProviderProductResolver _providerProductResolver;
     private readonly IProviderPaymentHandoffInitiator _handoffInitiator;
     private readonly IProviderSessionRepository _providerSessionRepository;
+    private readonly IProviderPreDispatchAvailabilityResolver? _preDispatchAvailabilityResolver;
     private readonly WebPayReturnUrlOptions _returnUrlOptions;
     private readonly WebPayProviderBindingOptions _providerBindingOptions;
     private readonly ILogger<WebPayPaymentIntentHandler> _logger;
@@ -55,13 +56,15 @@ public sealed class WebPayPaymentIntentHandler
         IOptions<WebPayReturnUrlOptions> returnUrlOptions,
         ILogger<WebPayPaymentIntentHandler> logger,
         PaymentOrchestratorMetrics? metrics = null,
-        IOptions<WebPayProviderBindingOptions>? providerBindingOptions = null)
+        IOptions<WebPayProviderBindingOptions>? providerBindingOptions = null,
+        IProviderPreDispatchAvailabilityResolver? preDispatchAvailabilityResolver = null)
     {
         _centralPmsClient = centralPmsClient ?? throw new ArgumentNullException(nameof(centralPmsClient));
         _routingPolicyResolver = routingPolicyResolver ?? throw new ArgumentNullException(nameof(routingPolicyResolver));
         _providerProductResolver = providerProductResolver ?? throw new ArgumentNullException(nameof(providerProductResolver));
         _handoffInitiator = handoffInitiator ?? throw new ArgumentNullException(nameof(handoffInitiator));
         _providerSessionRepository = providerSessionRepository ?? throw new ArgumentNullException(nameof(providerSessionRepository));
+        _preDispatchAvailabilityResolver = preDispatchAvailabilityResolver;
         _returnUrlOptions = returnUrlOptions?.Value ?? throw new ArgumentNullException(nameof(returnUrlOptions));
         _providerBindingOptions = providerBindingOptions?.Value ?? new WebPayProviderBindingOptions();
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
@@ -187,6 +190,21 @@ public sealed class WebPayPaymentIntentHandler
 
         route = durableRoute.Route
             ?? throw new InvalidOperationException("Durable provider routing returned no route and no error.");
+
+        var availableRoute = ApplyConclusivePreDispatchFallback(
+            route,
+            parking.Value,
+            paymentMethod,
+            payableBasis.NetPayableMinorUnits!.Value,
+            payableBasis.Currency!,
+            correlationId);
+        if (availableRoute.Error is not null)
+        {
+            return WebPayPaymentIntentResult.Failure(availableRoute.Error);
+        }
+
+        route = availableRoute.Route
+            ?? throw new InvalidOperationException("Provider availability routing returned no route and no error.");
         var selectedProviderCode = route.SelectedProviderCode!;
 
         if (IsUnsupportedWebPayRoute(selectedProviderCode, paymentMethod))
@@ -301,6 +319,22 @@ public sealed class WebPayPaymentIntentHandler
         if (replayResult is not null)
         {
             return replayResult;
+        }
+
+        var conflictingProviderSession = await _providerSessionRepository.FindLatestByParkingSessionIdAsync(
+            resolvedParking.ParkingSessionId!.Value,
+            cancellationToken);
+        if (conflictingProviderSession is not null &&
+            conflictingProviderSession.PaymentAttemptId != attempt.PaymentAttemptId &&
+            !IsVerifiedTerminalNonCollectible(conflictingProviderSession))
+        {
+            return WebPayPaymentIntentResult.Failure(BuildProviderReconciliationError(
+                conflictingProviderSession,
+                resolvedParking,
+                paymentMethod,
+                resolvedParking.NetPayableMinorUnits!.Value,
+                resolvedParking.Currency!,
+                correlationId));
         }
 
         var customerDisplayName = BuildCustomerDisplayName();
@@ -1424,6 +1458,14 @@ public sealed class WebPayPaymentIntentHandler
 
         if (!IsVerifiedTerminalNonCollectible(previous))
         {
+            if (IsReusableProviderSession(previous))
+            {
+                // Let Central PMS identify whether this is the same active attempt so the established
+                // resume path can return the persisted handoff. A post-attempt guard below still blocks
+                // dispatch if Central PMS were to create a different attempt while this path is collectible.
+                return ProviderRouteResolution.Success(route);
+            }
+
             return ProviderRouteResolution.Failure(BuildProviderReconciliationError(
                 previous,
                 parking,
@@ -1480,6 +1522,93 @@ public sealed class WebPayPaymentIntentHandler
             RoutingReason = "FALLBACK_PROVIDER_SELECTED_VERIFIED_NONCOLLECTIBLE",
             IsFallbackEligible = false
         });
+    }
+
+    private ProviderRouteResolution ApplyConclusivePreDispatchFallback(
+        ResolvePaymentProviderRouteResponse route,
+        CentralPmsResolvedParking parking,
+        string paymentMethod,
+        long amountMinorUnits,
+        string currency,
+        Guid correlationId)
+    {
+        if (_preDispatchAvailabilityResolver is null || string.IsNullOrWhiteSpace(route.SelectedProviderCode))
+        {
+            return ProviderRouteResolution.Success(route);
+        }
+
+        var selectedAvailability = _preDispatchAvailabilityResolver.Resolve(
+            route.SelectedProviderCode,
+            paymentMethod);
+        if (selectedAvailability.IsAvailable)
+        {
+            return ProviderRouteResolution.Success(route);
+        }
+
+        var hasConfiguredFallback = route.IsFallbackEligible &&
+            !string.IsNullOrWhiteSpace(route.FallbackProviderCode) &&
+            !string.Equals(route.SelectedProviderCode, route.FallbackProviderCode, StringComparison.OrdinalIgnoreCase);
+        if (hasConfiguredFallback)
+        {
+            var fallbackAvailability = _preDispatchAvailabilityResolver.Resolve(
+                route.FallbackProviderCode!,
+                paymentMethod);
+            if (fallbackAvailability.IsAvailable)
+            {
+                _logger.LogWarning(
+                    "Selecting the configured secondary provider because the primary is conclusively unavailable before dispatch. PaymentMethod {PaymentMethod}, PrimaryProviderCode {PrimaryProviderCode}, SecondaryProviderCode {SecondaryProviderCode}, AvailabilityEvidenceCode {AvailabilityEvidenceCode}, RoutingPolicyId {RoutingPolicyId}, CorrelationId {CorrelationId}",
+                    paymentMethod,
+                    route.SelectedProviderCode,
+                    route.FallbackProviderCode,
+                    selectedAvailability.EvidenceCode,
+                    route.RoutingPolicyId,
+                    correlationId);
+
+                return ProviderRouteResolution.Success(route with
+                {
+                    SelectedProviderCode = route.FallbackProviderCode,
+                    FallbackProviderCode = null,
+                    RoutingReason = "FALLBACK_PROVIDER_SELECTED_PRE_DISPATCH_UNAVAILABLE",
+                    IsFallbackEligible = false
+                });
+            }
+
+            _logger.LogWarning(
+                "Both configured WebPay providers are conclusively unavailable before dispatch. PaymentMethod {PaymentMethod}, PrimaryProviderCode {PrimaryProviderCode}, PrimaryEvidenceCode {PrimaryEvidenceCode}, SecondaryProviderCode {SecondaryProviderCode}, SecondaryEvidenceCode {SecondaryEvidenceCode}, RoutingPolicyId {RoutingPolicyId}, CorrelationId {CorrelationId}",
+                paymentMethod,
+                route.SelectedProviderCode,
+                selectedAvailability.EvidenceCode,
+                route.FallbackProviderCode,
+                fallbackAvailability.EvidenceCode,
+                route.RoutingPolicyId,
+                correlationId);
+        }
+        else
+        {
+            _logger.LogWarning(
+                "The selected WebPay provider is conclusively unavailable before dispatch and no configured secondary is eligible. PaymentMethod {PaymentMethod}, ProviderCode {ProviderCode}, AvailabilityEvidenceCode {AvailabilityEvidenceCode}, RoutingPolicyId {RoutingPolicyId}, CorrelationId {CorrelationId}",
+                paymentMethod,
+                route.SelectedProviderCode,
+                selectedAvailability.EvidenceCode,
+                route.RoutingPolicyId,
+                correlationId);
+        }
+
+        return ProviderRouteResolution.Failure(new WebPayPaymentIntentError(
+            503,
+            "PAYMENT_PROVIDER_UNAVAILABLE_BEFORE_DISPATCH",
+            "No configured WebPay provider is currently available to accept a new payment order.",
+            true,
+            correlationId,
+            parking.ParkingSessionId,
+            PaymentMethod: paymentMethod,
+            AmountMinorUnits: amountMinorUnits,
+            Currency: currency,
+            SiteName: WebPayDisplayNameSanitizer.ResolveSiteName(parking.SiteName),
+            TicketReference: BlankToNull(parking.TicketReference),
+            PlateNumber: BlankToNull(parking.PlateNumber),
+            SelectedProviderCode: route.SelectedProviderCode,
+            FallbackProviderCode: route.FallbackProviderCode));
     }
 
     private static WebPayPaymentIntentError BuildProviderReconciliationError(

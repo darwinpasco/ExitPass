@@ -20,3 +20,19 @@ public sealed class WebPayReturnUrlOptions
     /// </summary>
     public string PaymentCancelPath { get; set; } = "/webpay/payment-cancelled";
 }
+
+/// <summary>
+/// Non-secret provider binding labels persisted with each new WebPay provider order.
+/// </summary>
+public sealed class WebPayProviderBindingOptions
+{
+    public const string SectionName = "WebPay:ProviderBindings";
+
+    public string AubMerchantProfileCode { get; init; } = "AUB_DEV";
+
+    public string AubEnvironment { get; init; } = "TEST";
+
+    public string PayMongoMerchantProfileCode { get; init; } = "PAYMONGO_CONFIGURED";
+
+    public string PayMongoEnvironment { get; init; } = "TEST";
+}

@@ -22,6 +22,7 @@ namespace ExitPass.PaymentOrchestrator.Contracts.Payments;
 /// <param name="QrPayload">The raw QR payload, when applicable.</param>
 /// <param name="QrImageBase64">The QR image encoded as Base64, when applicable.</param>
 /// <param name="ExpiresAtUtc">The provider handoff expiry timestamp, when applicable.</param>
+/// <param name="QrImageUrl">The provider-hosted QR image URL, when applicable.</param>
 public sealed record ProviderHandoffDto(
     ProviderHandoffType Type,
     string? RedirectUrl,

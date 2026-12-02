@@ -1,4 +1,5 @@
 using ExitPass.PaymentOrchestrator.Contracts.Providers;
+using ExitPass.PaymentOrchestrator.Contracts.Routing;
 
 namespace ExitPass.PaymentOrchestrator.Application.Abstractions.Providers;
 
@@ -16,6 +17,10 @@ public sealed class ProviderProductResolver : IProviderProductResolver
         return providerCode.Trim().ToUpperInvariant() switch
         {
             ProviderCode.PayMongo => ProviderProductCode.PayMongoCheckoutSession,
+            ProviderCode.Aub when string.Equals(
+                paymentMethod.Trim(),
+                PaymentMethodCode.QrPh,
+                StringComparison.OrdinalIgnoreCase) => ProviderProductCode.AubQrPh,
             _ => throw new InvalidOperationException(
                 $"No provider product is configured for provider '{providerCode}'.")
         };

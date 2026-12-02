@@ -13,6 +13,8 @@ ALTER TABLE payments.provider_sessions
     ADD COLUMN IF NOT EXISTS routing_policy_id uuid,
     ADD COLUMN IF NOT EXISTS fallback_provider_code varchar(64),
     ADD COLUMN IF NOT EXISTS qr_image_url text,
+    ADD COLUMN IF NOT EXISTS request_payload_json jsonb NOT NULL DEFAULT '{}'::jsonb,
+    ADD COLUMN IF NOT EXISTS response_payload_json jsonb NOT NULL DEFAULT '{}'::jsonb,
     ADD COLUMN IF NOT EXISTS dispatch_state varchar(32) NOT NULL DEFAULT 'NOT_DISPATCHED';
 
 DO $$
@@ -65,6 +67,10 @@ COMMENT ON COLUMN payments.provider_sessions.dispatch_state IS
     'Durable dispatch certainty boundary used to prevent duplicate collectible orders.';
 COMMENT ON COLUMN payments.provider_sessions.qr_image_url IS
     'Provider-issued HTTPS QR image URL where available.';
+COMMENT ON COLUMN payments.provider_sessions.request_payload_json IS
+    'Bounded provider request evidence retained for reconciliation; private key material is never stored.';
+COMMENT ON COLUMN payments.provider_sessions.response_payload_json IS
+    'Bounded signed provider response evidence retained with all returned signed fields.';
 COMMENT ON COLUMN payments.provider_sessions.parking_session_id IS
     'Parking session bound before provider dispatch for durable callback finality.';
 

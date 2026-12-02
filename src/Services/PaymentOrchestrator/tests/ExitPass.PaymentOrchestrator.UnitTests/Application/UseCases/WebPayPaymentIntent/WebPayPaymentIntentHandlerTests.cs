@@ -124,6 +124,56 @@ public sealed class WebPayPaymentIntentHandlerTests
     }
 
     [Theory]
+    [InlineData("PAYMONGO", "AUB", "PAYMONGO", "AUB", "AUB_QRPH_DEV")]
+    [InlineData("AUB", "PAYMONGO", "AUB", "PAYMONGO", "PAYMONGO_CHECKOUT_SESSION")]
+    public async Task WebPayPaymentIntent_WhenPrimaryIsConclusiveUnavailableBeforeDispatch_SelectsConfiguredSecondary(
+        string primary,
+        string secondary,
+        string unavailableProvider,
+        string expectedSelected,
+        string expectedProduct)
+    {
+        var availability = new FakePreDispatchAvailabilityResolver();
+        availability.SetUnavailable(unavailableProvider, "PROVIDER_DISABLED_FOR_TEST");
+        var fixture = CreateFixture(
+            "QRPH",
+            primary,
+            secondary,
+            preDispatchAvailabilityResolver: availability);
+
+        var result = await fixture.Sut.HandleAsync(DefaultRequest("QRPH"), CancellationToken.None);
+
+        Assert.True(result.Succeeded);
+        Assert.Equal(expectedSelected, result.Response!.SelectedProviderCode);
+        Assert.Null(result.Response.FallbackProviderCode);
+        Assert.Equal("FALLBACK_PROVIDER_SELECTED_PRE_DISPATCH_UNAVAILABLE", result.Response.RoutingReason);
+        Assert.Equal(expectedProduct, fixture.CapturedInitiateRequest!.ProviderProduct);
+        Assert.Equal(1, fixture.CentralPms.CreatePaymentAttemptCallCount);
+        Assert.Equal(1, fixture.Handoff.InitiateCallCount);
+    }
+
+    [Fact]
+    public async Task WebPayPaymentIntent_WhenBothProvidersAreConclusiveUnavailableBeforeDispatch_CreatesNoAttemptOrProviderOrder()
+    {
+        var availability = new FakePreDispatchAvailabilityResolver();
+        availability.SetUnavailable("PAYMONGO", "PAYMONGO_DISABLED_FOR_TEST");
+        availability.SetUnavailable("AUB", "AUB_DISABLED_FOR_TEST");
+        var fixture = CreateFixture(
+            "QRPH",
+            "PAYMONGO",
+            "AUB",
+            preDispatchAvailabilityResolver: availability);
+
+        var result = await fixture.Sut.HandleAsync(DefaultRequest("QRPH"), CancellationToken.None);
+
+        Assert.False(result.Succeeded);
+        Assert.Equal(503, result.Error!.StatusCode);
+        Assert.Equal("PAYMENT_PROVIDER_UNAVAILABLE_BEFORE_DISPATCH", result.Error.ErrorCode);
+        Assert.False(fixture.CreatePaymentAttemptWasCalled);
+        Assert.Equal(0, fixture.Handoff.InitiateCallCount);
+    }
+
+    [Theory]
     [InlineData("PAYMONGO", "AUB", "AUB", "AUB_QRPH_DEV")]
     [InlineData("AUB", "PAYMONGO", "PAYMONGO", "PAYMONGO_CHECKOUT_SESSION")]
     public async Task WebPayPaymentIntent_WhenPreviousPrimaryIsVerifiedNonCollectible_SelectsSecondaryForNewAttempt(
@@ -160,6 +210,30 @@ public sealed class WebPayPaymentIntentHandlerTests
         Assert.Equal("PAYMENT_PROVIDER_HANDOFF_RECONCILIATION_REQUIRED", result.Error.ErrorCode);
         Assert.Equal("PAYMONGO", result.Error.SelectedProviderCode);
         Assert.False(fixture.CreatePaymentAttemptWasCalled);
+        Assert.Null(fixture.CapturedInitiateRequest);
+    }
+
+    [Fact]
+    public async Task WebPayPaymentIntent_WhenCentralCreatesDifferentAttemptWhilePreviousHandoffIsCollectible_BlocksProviderDispatch()
+    {
+        var fixture = CreateFixture("QRPH", "PAYMONGO", "AUB");
+        fixture.ProviderSessions.LatestProviderSessionByParking = TerminalProviderSession(
+            "PAYMONGO",
+            "AUB") with
+        {
+            PaymentAttemptId = Guid.Parse("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"),
+            SessionStatus = "PENDING",
+            DispatchState = "DISPATCH_CONFIRMED",
+            RedirectUrl = "https://payments.test/existing-collectible-handoff"
+        };
+
+        var result = await fixture.Sut.HandleAsync(DefaultRequest("QRPH"), CancellationToken.None);
+
+        Assert.False(result.Succeeded);
+        Assert.Equal(409, result.Error!.StatusCode);
+        Assert.Equal("PAYMENT_PROVIDER_HANDOFF_RECONCILIATION_REQUIRED", result.Error.ErrorCode);
+        Assert.True(fixture.CreatePaymentAttemptWasCalled);
+        Assert.Equal(0, fixture.Handoff.InitiateCallCount);
         Assert.Null(fixture.CapturedInitiateRequest);
     }
 
@@ -1431,7 +1505,8 @@ public sealed class WebPayPaymentIntentHandlerTests
         bool isRouted = true,
         string routingReason = "PRIMARY_PROVIDER",
         string? errorCode = null,
-        WebPayReturnUrlOptions? returnUrlOptions = null)
+        WebPayReturnUrlOptions? returnUrlOptions = null,
+        IProviderPreDispatchAvailabilityResolver? preDispatchAvailabilityResolver = null)
     {
         var centralPms = new FakeCentralPmsWebPayClient();
         var routing = new CapturingRoutingPolicyResolver(
@@ -1460,7 +1535,8 @@ public sealed class WebPayPaymentIntentHandlerTests
                 PaymentSuccessPath = "/webpay/payment-return",
                 PaymentCancelPath = "/webpay/payment-cancelled"
             }),
-            NullLogger<WebPayPaymentIntentHandler>.Instance);
+            NullLogger<WebPayPaymentIntentHandler>.Instance,
+            preDispatchAvailabilityResolver: preDispatchAvailabilityResolver);
 
         return new Fixture(sut, centralPms, routing, handoff, providerSessions);
     }
@@ -2027,6 +2103,24 @@ public sealed class WebPayPaymentIntentHandlerTests
                     null,
                     DateTimeOffset.UtcNow.AddMinutes(15)),
                 DateTimeOffset.UtcNow.AddMinutes(15)));
+        }
+    }
+
+    private sealed class FakePreDispatchAvailabilityResolver : IProviderPreDispatchAvailabilityResolver
+    {
+        private readonly Dictionary<string, ProviderPreDispatchAvailability> _results =
+            new(StringComparer.OrdinalIgnoreCase);
+
+        public void SetUnavailable(string providerCode, string evidenceCode)
+        {
+            _results[providerCode] = ProviderPreDispatchAvailability.Unavailable(evidenceCode);
+        }
+
+        public ProviderPreDispatchAvailability Resolve(string providerCode, string paymentMethod)
+        {
+            return _results.TryGetValue(providerCode, out var result)
+                ? result
+                : ProviderPreDispatchAvailability.Available();
         }
     }
 }

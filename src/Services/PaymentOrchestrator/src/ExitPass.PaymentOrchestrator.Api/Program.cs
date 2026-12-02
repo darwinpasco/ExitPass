@@ -10,9 +10,11 @@ using ExitPass.PaymentOrchestrator.Application.UseCases.QueryProviderSessionStat
 using ExitPass.PaymentOrchestrator.Application.UseCases.RecoverProviderPaymentOutcome;
 using ExitPass.PaymentOrchestrator.Application.UseCases.VerifyProviderWebhook;
 using ExitPass.PaymentOrchestrator.Application.UseCases.WebPayPaymentIntents;
+using ExitPass.PaymentOrchestrator.Contracts.Providers;
 using ExitPass.PaymentOrchestrator.Infrastructure.Integrations;
 using ExitPass.PaymentOrchestrator.Infrastructure.Persistence;
 using ExitPass.PaymentOrchestrator.Infrastructure.Providers;
+using ExitPass.PaymentOrchestrator.Infrastructure.Providers.AubQrph;
 using ExitPass.PaymentOrchestrator.Infrastructure.Providers.PayMongo;
 using ExitPass.PaymentOrchestrator.Infrastructure.Routing;
 using Microsoft.AspNetCore.Diagnostics.HealthChecks;
@@ -214,6 +216,17 @@ static void ConfigureWebPayReturnUrls(IServiceCollection services, IConfiguratio
             configuration["WebPay:PaymentCancelPath"] ??
             "/webpay/payment-cancelled";
     });
+
+    services.AddOptions<WebPayProviderBindingOptions>()
+        .Bind(configuration.GetSection(WebPayProviderBindingOptions.SectionName))
+        .Validate(
+            static options =>
+                !string.IsNullOrWhiteSpace(options.AubMerchantProfileCode) &&
+                !string.IsNullOrWhiteSpace(options.AubEnvironment) &&
+                !string.IsNullOrWhiteSpace(options.PayMongoMerchantProfileCode) &&
+                !string.IsNullOrWhiteSpace(options.PayMongoEnvironment),
+            "WebPay provider binding labels are required for durable provider-order evidence.")
+        .ValidateOnStart();
 }
 
 static void RegisterApplicationServices(IServiceCollection services)
@@ -263,9 +276,15 @@ static void RegisterInfrastructureServices(IServiceCollection services, IConfigu
             serviceProvider.GetRequiredService<IOptions<CentralPmsStatutoryServicePrincipalOptions>>().Value));
 
     services.AddHttpClient<PayMongoClient>();
+    services.AddHttpClient<AubQrphClient>((serviceProvider, client) =>
+    {
+        var options = serviceProvider.GetRequiredService<IOptions<AubQrphOptions>>().Value;
+        client.Timeout = TimeSpan.FromSeconds(options.TimeoutSeconds);
+    });
     services.AddScoped<IProviderSessionRepository, ProviderSessionRepository>();
     services.AddScoped<IProviderWebhookEventRepository, ProviderWebhookEventRepository>();
     services.AddScoped<IPaymentProviderRoutingPolicyResolver, PaymentProviderRoutingPolicyResolver>();
+    services.AddSingleton<IProviderPreDispatchAvailabilityResolver, PaymentProviderPreDispatchAvailabilityResolver>();
 
     services.AddScoped<PayMongoCheckoutAdapter>();
     services.AddScoped<IPaymentProviderAdapter, PayMongoCheckoutAdapter>();
@@ -274,6 +293,18 @@ static void RegisterInfrastructureServices(IServiceCollection services, IConfigu
         ProviderCode: "PAYMONGO",
         ProviderProduct: "PAYMONGO_CHECKOUT_SESSION",
         CreateAdapter: static serviceProvider => serviceProvider.GetRequiredService<PayMongoCheckoutAdapter>()));
+
+    services.AddSingleton<AubQrphXmlCodec>();
+    services.AddSingleton<AubQrphRsaSignatureService>();
+    services.AddScoped<AubQrphPaymentAdapter>();
+    services.AddScoped<IProviderStatusQueryAdapter>(static serviceProvider =>
+        serviceProvider.GetRequiredService<AubQrphPaymentAdapter>());
+    services.AddScoped<IAubQrphVerifiedNotificationHandler, AubQrphVerifiedNotificationHandler>();
+    services.AddScoped<AubQrphNotificationProcessor>();
+    services.AddSingleton(new PaymentProviderAdapterRegistration(
+        ProviderCode: "AUB",
+        ProviderProduct: ProviderProductCode.AubQrPh,
+        CreateAdapter: static serviceProvider => serviceProvider.GetRequiredService<AubQrphPaymentAdapter>()));
     services.AddScoped<IPaymentProviderRegistry, PaymentProviderRegistry>();
 
     services.AddOptions<PayMongoOptions>()
@@ -281,6 +312,32 @@ static void RegisterInfrastructureServices(IServiceCollection services, IConfigu
         .Validate(
             static options => options.Validate().Count == 0,
             "Payments:Providers:PayMongo contains invalid production settings.")
+        .ValidateOnStart();
+
+    services.AddOptions<AubQrphOptions>()
+        .Bind(configuration.GetSection(AubQrphOptions.SectionName))
+        .Validate(
+            static options => !options.Enabled || options.Validate().Count == 0,
+            "Payments:Providers:AubQrph contains invalid TEST settings.")
+        .Validate(
+            static options =>
+            {
+                if (!options.Enabled)
+                {
+                    return true;
+                }
+
+                try
+                {
+                    new AubQrphRsaSignatureService(Options.Create(options)).ValidateKeyMaterial();
+                    return true;
+                }
+                catch (AubQrphProtocolException)
+                {
+                    return false;
+                }
+            },
+            "Payments:Providers:AubQrph key files are unreadable, invalid, or not RSA-2048 material.")
         .ValidateOnStart();
 }
 
@@ -299,19 +356,20 @@ static void ValidateCriticalConfiguration(IConfiguration configuration)
     var payMongoPublicKey = configuration["Payments:Providers:PayMongo:PublicKey"];
     var payMongoBaseUrl = configuration["Payments:Providers:PayMongo:BaseUrl"];
 
-    if (string.IsNullOrWhiteSpace(payMongoSecretKey))
+    var payMongoEnabled = configuration.GetValue("Payments:Providers:PayMongo:Enabled", true);
+    if (payMongoEnabled && string.IsNullOrWhiteSpace(payMongoSecretKey))
     {
         throw new InvalidOperationException(
             "Missing required configuration value 'Payments:Providers:PayMongo:SecretKey'. Supply it through environment variables or another external configuration provider.");
     }
 
-    if (string.IsNullOrWhiteSpace(payMongoPublicKey))
+    if (payMongoEnabled && string.IsNullOrWhiteSpace(payMongoPublicKey))
     {
         throw new InvalidOperationException(
             "Missing required configuration value 'Payments:Providers:PayMongo:PublicKey'. Supply it through environment variables or another external configuration provider.");
     }
 
-    if (string.IsNullOrWhiteSpace(payMongoBaseUrl))
+    if (payMongoEnabled && string.IsNullOrWhiteSpace(payMongoBaseUrl))
     {
         throw new InvalidOperationException(
             "Missing required configuration value 'Payments:Providers:PayMongo:BaseUrl'. Supply it through environment variables or another external configuration provider.");
@@ -351,6 +409,7 @@ static void ConfigureEndpoints(WebApplication app)
     });
 
     app.MapProviderWebhookEndpoints();
+    app.MapAubQrphNotificationEndpoints();
     app.MapInternalPaymentEndpoints();
     app.MapWebPayPaymentIntentEndpoints();
     app.MapWebPayStatutoryEvidenceEndpoints();

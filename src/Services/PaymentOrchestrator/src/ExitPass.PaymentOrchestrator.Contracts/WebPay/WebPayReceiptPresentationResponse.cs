@@ -47,4 +47,8 @@ public sealed record WebPayPaymentAttemptStatusResponse(
     Guid? ExitAuthorizationId,
     string? ExitAuthorizationStatus,
     DateTimeOffset? ExitAuthorizationExpiresAt,
-    Guid CorrelationId);
+    Guid CorrelationId,
+    string? SelectedProviderCode = null,
+    string RecoveryState = "NONE",
+    bool ReplacementAllowed = false,
+    WebPayPaymentHandoffDto? Handoff = null);
