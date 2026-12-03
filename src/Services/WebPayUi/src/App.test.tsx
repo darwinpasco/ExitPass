@@ -3214,6 +3214,7 @@ describe("ExitPass WebPay UI", () => {
   });
 
   it("WebPay_WhenInlineAubPaymentIsConfirmed_ReusesReceiptAndExitJourneyWithoutCreatingAnotherAttempt", async () => {
+    const paymentIntentCorrelationId = "11111111-1111-4111-8111-111111111111";
     const qrHandoff = {
       type: "QrDisplay",
       qrPayload: "00020101021226760016AUB.TEST.INLINE",
@@ -3221,17 +3222,20 @@ describe("ExitPass WebPay UI", () => {
     };
     const intentPayload = {
       ...successResponse,
+      correlationId: paymentIntentCorrelationId,
       selectedProviderCode: "AUB",
       handoff: qrHandoff
     };
     const pendingStatus = {
       ...intentPayload,
+      correlationId: "22222222-2222-4222-8222-222222222222",
       paymentStatus: "PENDING_PROVIDER",
       recoveryState: "NONE",
       replacementAllowed: false
     };
     const paidStatus = {
       ...intentPayload,
+      correlationId: "33333333-3333-4333-8333-333333333333",
       paymentStatus: "Paid",
       status: "SUCCEEDED",
       recoveryState: "NONE",
@@ -3274,7 +3278,7 @@ describe("ExitPass WebPay UI", () => {
     expect(routeCalls(fetchMock, "/receipt-presentation")).toHaveLength(2);
     expect(routeCalls(fetchMock, "/v1/webpay/payment-intents")).toHaveLength(1);
     const receiptHeaders = (routeCalls(fetchMock, "/receipt-presentation")[1][1] as RequestInit).headers as Record<string, string>;
-    expect(receiptHeaders["X-Correlation-Id"]).toBe(successResponse.correlationId);
+    expect(receiptHeaders["X-Correlation-Id"]).toBe(paymentIntentCorrelationId);
   });
 
   it("WebPay_WhenQrAttemptIsReloaded_ResumesFromReadOnlyStatusWithoutCreatingAnotherOrder", async () => {

@@ -1834,7 +1834,7 @@ export function App() {
         <ConfirmedPaymentCompletion
           summary={resolvedSession}
           paymentAttemptId={qrPaymentPresentation.paymentAttemptId}
-          correlationId={resolvedSession.correlationId || qrPaymentPresentation.correlationId || ""}
+          correlationId={qrPaymentPresentation.correlationId || resolvedSession.correlationId}
         />
       )}
 
