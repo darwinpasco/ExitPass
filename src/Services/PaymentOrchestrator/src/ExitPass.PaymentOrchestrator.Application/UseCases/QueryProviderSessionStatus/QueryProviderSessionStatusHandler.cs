@@ -247,6 +247,7 @@ public sealed class QueryProviderSessionStatusHandler
                 providerSession.ProviderReference,
                 providerSession.MerchantOrderReference,
                 StringComparison.Ordinal) &&
+            !HasVerifiedTerminalSessionStatus(providerSession.SessionStatus) &&
             !ResponseContainsTransactionIdentity(
                 providerSession.ResponsePayloadJson,
                 providerSession.ProviderReference))
@@ -260,6 +261,13 @@ public sealed class QueryProviderSessionStatusHandler
 
         return providerSession.ProviderReference;
     }
+
+    private static bool HasVerifiedTerminalSessionStatus(string sessionStatus) =>
+        sessionStatus.Trim().ToUpperInvariant() is
+            "PAID" or
+            "FAILED" or
+            "EXPIRED" or
+            "CANCELLED";
 
     private static bool ResponseContainsTransactionIdentity(
         string responsePayloadJson,

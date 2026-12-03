@@ -116,14 +116,14 @@ public sealed class InitiateProviderPaymentHandlerTests
         var retry = await recover.HandleAsync(recovery, CancellationToken.None);
 
         Assert.True(retry.Reported);
-        Assert.Equal("AUB-TXN-1", Assert.Single(repository.Records).ProviderReference);
+        Assert.Equal("EP_ORDER_0001", Assert.Single(repository.Records).ProviderReference);
         Assert.Equal(3, transport.RequestBodies.Count);
         var firstInquiry = fixture.Codec.Parse(transport.RequestBodies[1]).Fields;
         Assert.Equal("EP_ORDER_0001", firstInquiry["out_trade_no"]);
         Assert.False(firstInquiry.ContainsKey("transaction_id"));
         var retryInquiry = fixture.Codec.Parse(transport.RequestBodies[2]).Fields;
         Assert.Equal("EP_ORDER_0001", retryInquiry["out_trade_no"]);
-        Assert.Equal("AUB-TXN-1", retryInquiry["transaction_id"]);
+        Assert.Equal("EP_ORDER_0001", retryInquiry["transaction_id"]);
         Assert.Equal(2, reporter.Attempts);
     }
 
@@ -581,7 +581,7 @@ public sealed class InitiateProviderPaymentHandlerTests
             ["trade_type"] = AubQrphClient.CreateService,
             ["invoice_id"] = "1234567890123456",
             ["out_trade_no"] = "EP_ORDER_0001",
-            ["transaction_id"] = "AUB-TXN-1",
+            ["transaction_id"] = "EP_ORDER_0001",
             ["total_fee"] = "5000",
             ["fee_type"] = "PHP",
             ["time_end"] = "20261202204530"
