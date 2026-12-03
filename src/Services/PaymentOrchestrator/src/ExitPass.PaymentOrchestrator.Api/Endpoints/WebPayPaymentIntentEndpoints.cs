@@ -1,5 +1,6 @@
 using ExitPass.PaymentOrchestrator.Application.UseCases.WebPayPaymentIntents;
 using ExitPass.PaymentOrchestrator.Application.Abstractions.Integrations;
+using ExitPass.PaymentOrchestrator.Application.Abstractions.Persistence;
 using ExitPass.PaymentOrchestrator.Application.UseCases.RecoverProviderPaymentOutcome;
 using ExitPass.PaymentOrchestrator.Contracts.WebPay;
 
@@ -347,6 +348,7 @@ public static class WebPayPaymentIntentEndpoints
         app.MapGet("/v1/webpay/payment-attempts/{paymentAttemptId:guid}/status", async (
             Guid paymentAttemptId,
             ICentralPmsWebPayClient centralPmsClient,
+            IProviderSessionRepository providerSessions,
             RecoverProviderPaymentOutcomeHandler recoveryHandler,
             ILoggerFactory loggerFactory,
             HttpContext httpContext,
@@ -358,12 +360,14 @@ public static class WebPayPaymentIntentEndpoints
                     correlationId,
                     cancellationToken)
                 .ConfigureAwait(false);
+            RecoverProviderPaymentOutcomeResult? providerRecovery = null;
+            var providerRecoveryUnavailable = false;
 
             if (result.Succeeded && result.Value is not null && ShouldAttemptProviderRecovery(result.Value))
             {
                 try
                 {
-                    await recoveryHandler.HandleAsync(
+                    providerRecovery = await recoveryHandler.HandleAsync(
                         new RecoverProviderPaymentOutcomeCommand(
                             result.Value.PaymentAttemptId,
                             result.Value.ParkingSessionId,
@@ -371,9 +375,16 @@ public static class WebPayPaymentIntentEndpoints
                             result.Value.Currency,
                             correlationId),
                         cancellationToken);
+                    providerRecoveryUnavailable = providerRecovery is
+                    {
+                        Reported: false,
+                        Retryable: true,
+                        ErrorCode: not null
+                    };
                 }
                 catch (Exception exception) when (exception is not OperationCanceledException)
                 {
+                    providerRecoveryUnavailable = true;
                     loggerFactory
                         .CreateLogger("ExitPass.PaymentOrchestrator.Api.WebPayPaymentStatusRecovery")
                         .LogWarning(
@@ -394,6 +405,13 @@ public static class WebPayPaymentIntentEndpoints
             {
                 httpContext.Response.Headers["X-Correlation-Id"] = result.Value.CorrelationId.ToString();
                 var value = result.Value;
+                var providerSession = await providerSessions.FindLatestByPaymentAttemptIdAsync(
+                    paymentAttemptId,
+                    cancellationToken);
+                var recovery = ResolveWebPayRecoveryState(
+                    value.PaymentStatus,
+                    providerSession,
+                    providerRecoveryUnavailable);
                 return Results.Ok(new WebPayPaymentAttemptStatusResponse(
                     value.PaymentAttemptId,
                     value.ParkingSessionId,
@@ -416,7 +434,11 @@ public static class WebPayPaymentIntentEndpoints
                     value.ExitAuthorizationId,
                     value.ExitAuthorizationStatus,
                     value.ExitAuthorizationExpiresAt,
-                    value.CorrelationId));
+                    value.CorrelationId,
+                    providerSession?.ProviderCode,
+                    recovery.State,
+                    recovery.ReplacementAllowed,
+                    BuildStatusHandoff(providerSession)));
             }
 
             var error = result.Error ?? new CentralPmsWebPayError(
@@ -1291,6 +1313,76 @@ public static class WebPayPaymentIntentEndpoints
                 status.ExitAuthorizationStatus,
                 "MANUAL_EXIT_REQUIRED",
                 StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static (string State, bool ReplacementAllowed) ResolveWebPayRecoveryState(
+        string paymentStatus,
+        ProviderSessionRecord? providerSession,
+        bool providerRecoveryUnavailable)
+    {
+        if (Normalize(paymentStatus) is "CONFIRMED" or "PAID" or "FINALIZED" or "SUCCEEDED")
+        {
+            return ("NONE", false);
+        }
+
+        if (providerSession is null)
+        {
+            return providerRecoveryUnavailable ? ("UNAVAILABLE", false) : ("NONE", false);
+        }
+
+        if (string.Equals(providerSession.DispatchState, "DISPATCHING", StringComparison.Ordinal))
+        {
+            return ("RECONCILIATION_REQUIRED", false);
+        }
+
+        if (providerRecoveryUnavailable)
+        {
+            return ("UNAVAILABLE", false);
+        }
+
+        return Normalize(providerSession.SessionStatus) switch
+        {
+            "EXPIRED" when string.Equals(providerSession.DispatchState, "DISPATCH_CONFIRMED", StringComparison.Ordinal) =>
+                ("EXPIRED", true),
+            "FAILED" or "CANCELLED" when string.Equals(providerSession.DispatchState, "DISPATCH_CONFIRMED", StringComparison.Ordinal) =>
+                ("REPLACEMENT_ALLOWED", true),
+            "UNKNOWN" => ("RECONCILIATION_REQUIRED", false),
+            _ when providerSession.ExpiresAtUtc <= DateTimeOffset.UtcNow => ("EXPIRED", false),
+            _ => ("NONE", false)
+        };
+    }
+
+    private static WebPayPaymentHandoffDto? BuildStatusHandoff(ProviderSessionRecord? providerSession)
+    {
+        if (providerSession is null)
+        {
+            return null;
+        }
+
+        if (!string.IsNullOrWhiteSpace(providerSession.RedirectUrl))
+        {
+            return new WebPayPaymentHandoffDto
+            {
+                Type = "Redirect",
+                HandoffUrl = providerSession.RedirectUrl,
+                ExpiresAt = providerSession.ExpiresAtUtc
+            };
+        }
+
+        if (string.IsNullOrWhiteSpace(providerSession.QrPayload) &&
+            string.IsNullOrWhiteSpace(providerSession.QrImageUrl))
+        {
+            return null;
+        }
+
+        return new WebPayPaymentHandoffDto
+        {
+            Type = "QrDisplay",
+            QrCodeUrl = providerSession.QrImageUrl,
+            QrPayload = providerSession.QrPayload,
+            QrImageUrl = providerSession.QrImageUrl,
+            ExpiresAt = providerSession.ExpiresAtUtc
+        };
     }
 
     private static string Normalize(string? value) =>

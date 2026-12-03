@@ -156,17 +156,17 @@ public sealed class CentralPmsPaymentOutcomeReporter : ICentralPmsPaymentOutcome
     private static string ResolveProviderStatus(VerifiedPaymentOutcomeReport report)
     {
         if (report.RawAttributes is not null &&
-            report.RawAttributes.TryGetValue("status", out var providerStatus) &&
-            !string.IsNullOrWhiteSpace(providerStatus))
-        {
-            return providerStatus;
-        }
-
-        if (report.RawAttributes is not null &&
             report.RawAttributes.TryGetValue("provider_status", out var namedProviderStatus) &&
             !string.IsNullOrWhiteSpace(namedProviderStatus))
         {
             return namedProviderStatus;
+        }
+
+        if (report.RawAttributes is not null &&
+            report.RawAttributes.TryGetValue("status", out var providerStatus) &&
+            !string.IsNullOrWhiteSpace(providerStatus))
+        {
+            return providerStatus;
         }
 
         if (!string.IsNullOrWhiteSpace(report.CanonicalStatus))

@@ -82,6 +82,8 @@ public static class CentralPmsRbacPolicyCatalog
             ],
             ["ManagementDeviceRead"] = ["device.view"],
             ["ManagementDeviceManage"] = ["device.manage"],
+            ["ManagementPlatformConfigRead"] = ["platform-config.view"],
+            ["ManagementPlatformConfigManage"] = ["platform-config.manage"],
             ["ManagementPlatformDashboardCatalogRead"] =
             [
                 "reports.view"

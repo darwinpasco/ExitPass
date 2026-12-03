@@ -16,6 +16,21 @@ public static class ManagementConfigurationEndpoints
             .WithTags("ManagementPlatformConfiguration")
             .RequireAuthorization();
 
+        group.MapGet("/webpay-qrph-provider-order", GetWebPayQrphProviderOrderAsync)
+            .WithName("GetWebPayQrphProviderOrder")
+            .WithMetadata(new ReconciliationPolicyMetadata("ManagementPlatformConfigRead"))
+            .Produces<ManagementWebPayQrphProviderOrder>(StatusCodes.Status200OK)
+            .Produces<ErrorResponse>(StatusCodes.Status403Forbidden)
+            .Produces<ErrorResponse>(StatusCodes.Status503ServiceUnavailable);
+        group.MapPut("/webpay-qrph-provider-order", UpdateWebPayQrphProviderOrderAsync)
+            .WithName("UpdateWebPayQrphProviderOrder")
+            .WithMetadata(new ReconciliationPolicyMetadata("ManagementPlatformConfigManage"))
+            .Produces<ManagementWebPayQrphProviderOrder>(StatusCodes.Status200OK)
+            .Produces<ErrorResponse>(StatusCodes.Status400BadRequest)
+            .Produces<ErrorResponse>(StatusCodes.Status403Forbidden)
+            .Produces<ErrorResponse>(StatusCodes.Status409Conflict)
+            .Produces<ErrorResponse>(StatusCodes.Status503ServiceUnavailable);
+
         group.MapGet("/sites", (ManagementConfigurationService service, CancellationToken ct) => service.ListSitesAsync(ct))
             .WithMetadata(new ReconciliationPolicyMetadata("ManagementSiteRead"));
         group.MapGet("/site-groups", (ManagementConfigurationService service, CancellationToken ct) => service.ListSiteGroupsAsync(ct))
@@ -70,6 +85,64 @@ public static class ManagementConfigurationEndpoints
         return app;
     }
 
+    private static async Task<IResult> GetWebPayQrphProviderOrderAsync(
+        HttpContext context,
+        ManagementConfigurationService service,
+        CancellationToken ct)
+    {
+        var correlation = Correlation(context);
+        try
+        {
+            return Results.Ok(await service.GetWebPayQrphProviderOrderAsync(ct));
+        }
+        catch (ManagementConfigurationException ex)
+        {
+            return Error(
+                ex.ErrorCode == "WEBPAY_QRPH_PROVIDER_ORDER_NOT_CONFIGURED"
+                    ? StatusCodes.Status503ServiceUnavailable
+                    : StatusCodes.Status409Conflict,
+                ex.ErrorCode,
+                correlation);
+        }
+    }
+
+    private static async Task<IResult> UpdateWebPayQrphProviderOrderAsync(
+        ManagementWebPayQrphProviderOrderUpdate body,
+        HttpContext context,
+        ManagementConfigurationService service,
+        ICentralPmsRbacRepository audit,
+        CancellationToken ct)
+    {
+        var correlation = Correlation(context);
+        try
+        {
+            var actor = Actor(context);
+            return Results.Ok(await service.UpdateWebPayQrphProviderOrderAsync(body, actor, ct));
+        }
+        catch (ManagementConfigurationException ex)
+        {
+            var actor = TryActor(context);
+            await audit.RecordAuditEventAsync(
+                "WEBPAY_QRPH_PROVIDER_ORDER_CHANGED",
+                "REJECTED",
+                ex.ErrorCode,
+                "PAYMENT_PROVIDER_ROUTING_POLICY",
+                null,
+                actor,
+                null,
+                correlation,
+                "WebPay QRPh provider-order mutation was rejected without changing the saved preference.",
+                ct);
+            var status = ex.ErrorCode switch
+            {
+                "WEBPAY_QRPH_PROVIDER_ORDER_INVALID" => StatusCodes.Status400BadRequest,
+                "WEBPAY_QRPH_PROVIDER_ORDER_NOT_CONFIGURED" => StatusCodes.Status503ServiceUnavailable,
+                _ => StatusCodes.Status409Conflict
+            };
+            return Error(status, ex.ErrorCode, correlation);
+        }
+    }
+
     private static async Task<IResult> ExecuteMutationAsync<T>(string eventType, string entity, Guid? id, HttpContext context, ICentralPmsRbacRepository audit, CancellationToken ct, Func<Task<T>> action)
     {
         var correlation = Correlation(context);
@@ -98,6 +171,19 @@ public static class ManagementConfigurationEndpoints
         foreach (var name in new[] { ClaimTypes.NameIdentifier, "sub", "user_id" })
             if (Guid.TryParse(context.User.FindFirst(name)?.Value, out var id) && id != Guid.Empty) return id;
         throw new ManagementConfigurationException("MANAGEMENT_CONFIGURATION_ACTOR_REQUIRED");
+    }
+
+    private static Guid? TryActor(HttpContext context)
+    {
+        foreach (var name in new[] { ClaimTypes.NameIdentifier, "sub", "user_id" })
+        {
+            if (Guid.TryParse(context.User.FindFirst(name)?.Value, out var id) && id != Guid.Empty)
+            {
+                return id;
+            }
+        }
+
+        return null;
     }
     private static Guid Correlation(HttpContext context) => Guid.TryParse(context.Request.Headers["X-Correlation-Id"].FirstOrDefault(), out var id) ? id : Guid.NewGuid();
     private static IResult Error(int status, string code, Guid correlation) => Results.Json(new ErrorResponse { ErrorCode = code, Message = "The requested configuration change could not be completed.", CorrelationId = correlation, Retryable = false, RecoveryClassification = code }, statusCode: status);

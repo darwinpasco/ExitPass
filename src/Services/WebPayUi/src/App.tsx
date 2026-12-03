@@ -5,6 +5,11 @@ import { PhoneCameraCapture } from "./PhoneCameraCapture";
 import { StatutoryEvidenceCapture } from "./StatutoryEvidenceCapture";
 import { AutomaticMaskedIdInput } from "./AutomaticMaskedIdInput";
 import { ProductRuntimeIdentity } from "./ProductRuntimeIdentity";
+import {
+  PaymentQrHandoffPanel,
+  isQrPaymentHandoff,
+  type QrPaymentPresentation
+} from "./PaymentQrHandoffPanel";
 import { redirectToProviderCheckout } from "./providerCheckout";
 import { uploadEvidenceForNewStatutoryRequest, validateStatutoryEvidenceFile } from "./statutoryEvidence";
 import { formatCustomerSupportReference } from "./customerSafeReference";
@@ -64,6 +69,7 @@ import type {
   WebPayStatutoryDiscountPendingLifecycleRediscoveryResponse,
   WebPayReceiptPresentationResponse,
   CustomerDigitalSalesInvoiceResponse,
+  WebPayPaymentAttemptStatusResponse,
   WebPayStatutoryDiscountDecisionResponse
 } from "./types";
 import type { StatutoryRecoveryStage, WebPayStatutoryRecoveryRecord } from "./statutoryRecovery";
@@ -205,6 +211,8 @@ const emptyStatutoryDiscountAvailabilityState: StatutoryDiscountAvailabilityUiSt
 
 export function App() {
   const initialTicketReference = getQueryParam("ticketReference");
+  const initialPaymentAttemptId = getQueryParam("paymentAttemptId");
+  const initialPaymentCorrelationId = getQueryParam("correlationId");
   const resetStatutoryRecoveryForLocalValidation = shouldResetStatutoryRecoveryForLocalValidation();
   const [entryMode, setEntryMode] = useState<EntryMode>(initialTicketReference ? "ticket" : "plate");
   const [ticketReference, setTicketReference] = useState(initialTicketReference);
@@ -215,6 +223,15 @@ export function App() {
   const [resolvedSession, setResolvedSession] = useState<ParkingSessionResolveResponse | null>(null);
   const [result, setResult] = useState<PaymentIntentResponse | null>(null);
   const [activePaymentAttempt, setActivePaymentAttempt] = useState<ActivePaymentAttemptState | null>(null);
+  const [qrPaymentPresentation, setQrPaymentPresentation] = useState<QrPaymentPresentation | null>(() =>
+    initialPaymentAttemptId
+      ? {
+          paymentAttemptId: initialPaymentAttemptId,
+          correlationId: initialPaymentCorrelationId || undefined,
+          paymentMethod: "QRPH"
+        }
+      : null
+  );
   const [error, setError] = useState("");
   const [resolveError, setResolveError] = useState("");
   const [payableBasisRefreshRequired, setPayableBasisRefreshRequired] = useState(false);
@@ -281,6 +298,8 @@ export function App() {
     setResult(null);
     setResolvedSession(null);
     setActivePaymentAttempt(null);
+    setQrPaymentPresentation(null);
+    clearPaymentAttemptResumeQuery();
     setShowStatutoryDiscountForm(false);
     setStatutoryDiscountForm(defaultStatutoryDiscountForm);
     setStatutoryEvidenceFile(null);
@@ -306,6 +325,8 @@ export function App() {
     setResult(null);
     setResolvedSession(null);
     setActivePaymentAttempt(null);
+    setQrPaymentPresentation(null);
+    clearPaymentAttemptResumeQuery();
     setShowStatutoryDiscountForm(false);
     setStatutoryDiscountForm(defaultStatutoryDiscountForm);
     setStatutoryEvidenceFile(null);
@@ -451,6 +472,8 @@ export function App() {
     setResolveError("");
     setResult(null);
     setActivePaymentAttempt(null);
+    setQrPaymentPresentation(null);
+    clearPaymentAttemptResumeQuery();
     setIsResolving(true);
 
     try {
@@ -461,6 +484,7 @@ export function App() {
       setError("");
       setResult(null);
       setActivePaymentAttempt(null);
+      setQrPaymentPresentation(null);
       if (response.parkingSessionId) {
         bindInvoiceCustomerInformationDraft(response.parkingSessionId);
       }
@@ -633,6 +657,8 @@ export function App() {
     setError("");
     setResult(null);
     setActivePaymentAttempt(null);
+    setQrPaymentPresentation(null);
+    clearPaymentAttemptResumeQuery();
     setIsSubmitting(true);
     paymentIntentInFlight.current = true;
     let paymentIntentCorrelationId: string | undefined;
@@ -716,18 +742,55 @@ export function App() {
         return;
       }
 
+      if (isQrPaymentHandoff(response.handoff)) {
+        setQrPaymentPresentation({
+          paymentAttemptId: response.paymentAttemptId,
+          correlationId: response.correlationId,
+          providerCode: response.selectedProviderCode,
+          paymentMethod: response.paymentMethod,
+          amountMinorUnits: response.amountMinorUnits,
+          currency: response.currency,
+          paymentStatus: response.paymentStatus ?? response.status,
+          handoff: response.handoff,
+          recoveryState: response.recoveryState,
+          replacementAllowed: response.replacementAllowed
+        });
+        rememberPaymentAttemptForResume(response.paymentAttemptId, response.correlationId);
+        setStage("HANDOFF_READY");
+        return;
+      }
+
       setResult(response);
       setError("Payment was started, but the provider checkout link is temporarily unavailable. Keep this page open and use the payment reference for recovery.");
       setStage("HANDOFF_READY");
     } catch (apiError) {
       if (apiError instanceof ActivePaymentAttemptError) {
-        setActivePaymentAttempt(apiError.activePaymentAttempt);
-        setStage("ACTIVE_ATTEMPT");
-        if (apiError.activePaymentAttempt.paymentAttemptId) {
+        const activeAttempt = apiError.activePaymentAttempt;
+        if (!getResumeUrl(activeAttempt.handoff) && activeAttempt.paymentAttemptId && isQrPaymentHandoff(activeAttempt.handoff)) {
+          setActivePaymentAttempt(null);
+          setQrPaymentPresentation({
+            paymentAttemptId: activeAttempt.paymentAttemptId,
+            correlationId: activeAttempt.correlationId,
+            providerCode: activeAttempt.selectedProviderCode,
+            paymentMethod: activeAttempt.paymentMethod,
+            amountMinorUnits: activeAttempt.amountMinorUnits,
+            currency: activeAttempt.currency,
+            paymentStatus: activeAttempt.status,
+            handoff: activeAttempt.handoff,
+            recoveryState: activeAttempt.recoveryState,
+            replacementAllowed: activeAttempt.replacementAllowed
+          });
+          rememberPaymentAttemptForResume(activeAttempt.paymentAttemptId, activeAttempt.correlationId);
+          setStage("HANDOFF_READY");
+        } else {
+          setActivePaymentAttempt(activeAttempt);
+          setStage("ACTIVE_ATTEMPT");
+        }
+        if (activeAttempt.paymentAttemptId) {
           updateCurrentStatutoryRecovery({
-            paymentAttemptId: apiError.activePaymentAttempt.paymentAttemptId,
+            paymentAttemptId: activeAttempt.paymentAttemptId,
             paymentIntentCorrelationId,
-            correlationId: apiError.activePaymentAttempt.correlationId ?? statutoryRecoveryRecord?.correlationId,
+            correlationId: activeAttempt.correlationId ?? statutoryRecoveryRecord?.correlationId,
             stage: "PAYMENT_HANDOFF"
           });
         }
@@ -743,6 +806,24 @@ export function App() {
       setIsSubmitting(false);
       paymentIntentInFlight.current = false;
     }
+  }
+
+  function handleQrPaymentStatusChange(status: WebPayPaymentAttemptStatusResponse) {
+    setResolvedSession((current) => ({
+      ...(current ?? {}),
+      ...status,
+      customerInformationSubmitted: status.customerInformationSubmitted ?? current?.customerInformationSubmitted
+    }));
+  }
+
+  function handleQrReplacementRequested() {
+    setQrPaymentPresentation(null);
+    setResult(null);
+    setActivePaymentAttempt(null);
+    setResolvedSession(null);
+    clearPaymentAttemptResumeQuery();
+    setStage("INPUT");
+    setError("Recheck the parking session and current amount before starting the replacement payment.");
   }
 
   function openRegularPaymentConfirmation() {
@@ -1386,7 +1467,7 @@ export function App() {
   const canStartStatutoryDiscountRequest = coveredStatutoryEntitlements.length > 0 || Boolean(statutoryDiscountState.decision);
   const showStatutoryInvoiceId = !regularPaymentSelection && hasApprovedStatutoryBenefit(summary, statutoryDiscountState.decision);
   const invoiceCustomerInformationReadOnly = Boolean(
-    resolvedSession?.customerInformationSubmitted === true || result || activePaymentAttempt || stage === "REDIRECTING" || stage === "HANDOFF_READY" || stage === "ACTIVE_ATTEMPT" || zeroPayableStatutoryCompletion
+    resolvedSession?.customerInformationSubmitted === true || result || activePaymentAttempt || qrPaymentPresentation || stage === "REDIRECTING" || stage === "HANDOFF_READY" || stage === "ACTIVE_ATTEMPT" || zeroPayableStatutoryCompletion
   );
 
   return (
@@ -1626,7 +1707,7 @@ export function App() {
         <section className="method-section" aria-labelledby="payment-method-heading">
           <h2 id="payment-method-heading">Payment method</h2>
           <div className="method-grid">
-            {/* ExitPass v1.2 BRD 18.3 / SDD 10.2.4: customer-facing choices remain PayMongo-only provider routes. */}
+            {/* Provider selection and fallback are server-owned; the browser submits only the payment method. */}
             {paymentMethods.map((method) => (
               <label className={paymentMethod === method.code ? "method-card is-selected" : "method-card"} key={method.code}>
                 <input
@@ -1703,7 +1784,7 @@ export function App() {
           </section>
         )}
 
-        {isPaymentComplete && (
+        {isPaymentComplete && !qrPaymentPresentation && (
           <section className="active-payment-panel" aria-live="polite" aria-labelledby="paid-payment-heading">
             <div>
               <p className="eyebrow">Payment completed</p>
@@ -1713,7 +1794,7 @@ export function App() {
           </section>
         )}
 
-        {!isDegradedSession && !showStatutoryDiscountForm && !isPayablePending && !(isActiveStatutoryWorkflow && !appliedStatutoryBasis) && !zeroPayableStatutoryCompletion && !result && !activePaymentAttempt && stage !== "REDIRECTING" && <button type="submit" className="submit-button" disabled={isSubmitting || isResolving || isPaymentComplete || statutoryDiscountPaymentBlocked || statutoryRecoveryPaymentBlocked}>
+        {!isDegradedSession && !showStatutoryDiscountForm && !isPayablePending && !(isActiveStatutoryWorkflow && !appliedStatutoryBasis) && !zeroPayableStatutoryCompletion && !result && !activePaymentAttempt && !qrPaymentPresentation && stage !== "REDIRECTING" && <button type="submit" className="submit-button" disabled={isSubmitting || isResolving || isPaymentComplete || statutoryDiscountPaymentBlocked || statutoryRecoveryPaymentBlocked}>
           <img src="/assets/icons/payment.svg" alt="" aria-hidden="true" />
           {isResolving
             ? "Resolving..."
@@ -1738,6 +1819,22 @@ export function App() {
           confirmButtonRef={regularPaymentConfirmButtonRef}
           onCancel={closeRegularPaymentConfirmation}
           onConfirm={confirmRegularPayment}
+        />
+      )}
+
+      {qrPaymentPresentation && (
+        <PaymentQrHandoffPanel
+          initialPresentation={qrPaymentPresentation}
+          onStatusChange={handleQrPaymentStatusChange}
+          onRequestReplacement={handleQrReplacementRequested}
+        />
+      )}
+
+      {qrPaymentPresentation && resolvedSession && isPaymentComplete && (
+        <ConfirmedPaymentCompletion
+          summary={resolvedSession}
+          paymentAttemptId={qrPaymentPresentation.paymentAttemptId}
+          correlationId={qrPaymentPresentation.correlationId || resolvedSession.correlationId}
         />
       )}
 
@@ -2189,57 +2286,21 @@ function RegularPaymentConfirmationDialog({
   );
 }
 
-function WebPayReturnPage({ mode }: { mode: ReturnPageMode }) {
-  const [status, setStatus] = useState<"checking" | "loaded" | "error">("checking");
-  const [summary, setSummary] = useState<ParkingSessionResolveResponse | null>(null);
-  const [error, setError] = useState("");
+function ConfirmedPaymentCompletion({
+  summary,
+  paymentAttemptId,
+  correlationId
+}: {
+  summary: ParkingSessionResolveResponse;
+  paymentAttemptId: string;
+  correlationId?: string | null;
+}) {
   const [receiptStatus, setReceiptStatus] = useState<"idle" | "checking" | "available" | "pending" | "error">("idle");
   const [receipt, setReceipt] = useState<WebPayReceiptPresentationResponse | null>(null);
   const [receiptMessage, setReceiptMessage] = useState("");
   const [receiptCorrelationId, setReceiptCorrelationId] = useState("");
-  const paymentAttemptId = getQueryParam("paymentAttemptId");
-  const returnCorrelationId = getQueryParam("correlationId");
-  const isCancelled = mode === "cancelled";
-  const paymentStatusKind = classifyPaymentStatus(summary?.paymentStatus, isCancelled);
-  const isPaid = paymentStatusKind === "confirmed";
-  async function refreshStatus() {
-    if (!paymentAttemptId) {
-      setStatus("error");
-      setError("Payment reference is missing.");
-      return;
-    }
-
-    setStatus("checking");
-    setError("");
-    setReceipt(null);
-    setReceiptStatus("idle");
-    setReceiptMessage("");
-    setReceiptCorrelationId("");
-
-    try {
-      const response = await retrievePaymentStatus(paymentAttemptId, returnCorrelationId ?? undefined);
-      setSummary(response);
-      setStatus("loaded");
-    } catch (apiError) {
-      setSummary(null);
-      setStatus("error");
-      setError(apiError instanceof Error ? apiError.message : "Payment status is unavailable. Please try again.");
-    }
-  }
 
   useEffect(() => {
-    void refreshStatus();
-  }, [paymentAttemptId, returnCorrelationId]);
-
-  useEffect(() => {
-    if (!isPaid || !paymentAttemptId) {
-      setReceipt(null);
-      setReceiptStatus("idle");
-      setReceiptMessage("");
-      setReceiptCorrelationId("");
-      return;
-    }
-
     let isStale = false;
 
     async function loadReceipt() {
@@ -2250,7 +2311,7 @@ function WebPayReturnPage({ mode }: { mode: ReturnPageMode }) {
 
       for (let attempt = 1; attempt <= 3; attempt += 1) {
         try {
-          const response = await retrieveReceiptPresentation(paymentAttemptId!, returnCorrelationId ?? undefined);
+          const response = await retrieveReceiptPresentation(paymentAttemptId, correlationId ?? undefined);
           if (isStale) {
             return;
           }
@@ -2267,7 +2328,7 @@ function WebPayReturnPage({ mode }: { mode: ReturnPageMode }) {
           if (apiError instanceof ReceiptPresentationError) {
             setReceiptStatus(apiError.retryable ? "pending" : "error");
             setReceiptMessage(apiError.message);
-            setReceiptCorrelationId(apiError.correlationId ?? returnCorrelationId ?? "");
+            setReceiptCorrelationId(apiError.correlationId ?? correlationId ?? "");
 
             if (!apiError.retryable || attempt === 3) {
               return;
@@ -2275,7 +2336,7 @@ function WebPayReturnPage({ mode }: { mode: ReturnPageMode }) {
           } else {
             setReceiptStatus("error");
             setReceiptMessage("Sales Invoice retrieval is temporarily unavailable. Please try again shortly.");
-            setReceiptCorrelationId(returnCorrelationId ?? "");
+            setReceiptCorrelationId(correlationId ?? "");
             return;
           }
 
@@ -2285,11 +2346,85 @@ function WebPayReturnPage({ mode }: { mode: ReturnPageMode }) {
     }
 
     void loadReceipt();
-
     return () => {
       isStale = true;
     };
-  }, [isPaid, paymentAttemptId, returnCorrelationId]);
+  }, [correlationId, paymentAttemptId]);
+
+  const refreshReceipt = async () => {
+    setReceiptStatus("checking");
+    setReceipt(null);
+    setReceiptMessage("");
+    setReceiptCorrelationId("");
+
+    try {
+      const response = await retrieveReceiptPresentation(paymentAttemptId, correlationId ?? undefined);
+      setReceipt(response);
+      setReceiptStatus("available");
+      setReceiptCorrelationId(response.correlationId);
+    } catch (apiError) {
+      if (apiError instanceof ReceiptPresentationError) {
+        setReceiptStatus(apiError.retryable ? "pending" : "error");
+        setReceiptMessage(apiError.message);
+        setReceiptCorrelationId(apiError.correlationId ?? correlationId ?? "");
+        return;
+      }
+
+      setReceiptStatus("error");
+      setReceiptMessage("Sales Invoice retrieval is temporarily unavailable. Please try again shortly.");
+      setReceiptCorrelationId(correlationId ?? "");
+    }
+  };
+
+  return (
+    <>
+      <PaymentStatusPanel summary={summary} statusKind="confirmed" />
+      <SalesInvoicePresentationPanel
+        receipt={receipt}
+        status={receiptStatus}
+        message={receiptMessage}
+        correlationId={receiptCorrelationId}
+        onRefresh={() => void refreshReceipt()}
+        canRefresh
+      />
+      <ExitQrCodePanel ticketReference={summary.ticketReference ?? undefined} />
+    </>
+  );
+}
+
+function WebPayReturnPage({ mode }: { mode: ReturnPageMode }) {
+  const [status, setStatus] = useState<"checking" | "loaded" | "error">("checking");
+  const [summary, setSummary] = useState<ParkingSessionResolveResponse | null>(null);
+  const [error, setError] = useState("");
+  const paymentAttemptId = getQueryParam("paymentAttemptId");
+  const returnCorrelationId = getQueryParam("correlationId");
+  const isCancelled = mode === "cancelled";
+  const paymentStatusKind = classifyPaymentStatus(summary?.paymentStatus, isCancelled);
+  const isPaid = paymentStatusKind === "confirmed";
+  async function refreshStatus() {
+    if (!paymentAttemptId) {
+      setStatus("error");
+      setError("Payment reference is missing.");
+      return;
+    }
+
+    setStatus("checking");
+    setError("");
+
+    try {
+      const response = await retrievePaymentStatus(paymentAttemptId, returnCorrelationId ?? undefined);
+      setSummary(response);
+      setStatus("loaded");
+    } catch (apiError) {
+      setSummary(null);
+      setStatus("error");
+      setError(apiError instanceof Error ? apiError.message : "Payment status is unavailable. Please try again.");
+    }
+  }
+
+  useEffect(() => {
+    void refreshStatus();
+  }, [paymentAttemptId, returnCorrelationId]);
 
   return (
     <main className="app-shell">
@@ -2317,45 +2452,17 @@ function WebPayReturnPage({ mode }: { mode: ReturnPageMode }) {
 
         {status === "loaded" && summary && (
           <>
-            <PaymentStatusPanel
-              summary={summary}
-              statusKind={paymentStatusKind}
-            />
-            {isPaid && (
-              <>
-                <SalesInvoicePresentationPanel
-                  receipt={receipt}
-                  status={receiptStatus}
-                  message={receiptMessage}
-                  correlationId={receiptCorrelationId}
-                  onRefresh={() => {
-                    if (paymentAttemptId) {
-                      setReceiptStatus("checking");
-                      void retrieveReceiptPresentation(paymentAttemptId, returnCorrelationId ?? undefined)
-                        .then((response) => {
-                          setReceipt(response);
-                          setReceiptStatus("available");
-                          setReceiptMessage("");
-                          setReceiptCorrelationId(response.correlationId);
-                        })
-                        .catch((apiError) => {
-                          if (apiError instanceof ReceiptPresentationError) {
-                            setReceiptStatus(apiError.retryable ? "pending" : "error");
-                            setReceiptMessage(apiError.message);
-                            setReceiptCorrelationId(apiError.correlationId ?? returnCorrelationId ?? "");
-                            return;
-                          }
-
-                          setReceiptStatus("error");
-                          setReceiptMessage("Sales Invoice retrieval is temporarily unavailable. Please try again shortly.");
-                          setReceiptCorrelationId(returnCorrelationId ?? "");
-                        });
-                    }
-                  }}
-                  canRefresh={Boolean(paymentAttemptId)}
-                />
-                <ExitQrCodePanel ticketReference={summary.ticketReference ?? undefined} />
-              </>
+            {isPaid && paymentAttemptId ? (
+              <ConfirmedPaymentCompletion
+                summary={summary}
+                paymentAttemptId={paymentAttemptId}
+                correlationId={returnCorrelationId ?? summary.correlationId}
+              />
+            ) : (
+              <PaymentStatusPanel
+                summary={summary}
+                statusKind={paymentStatusKind}
+              />
             )}
           </>
         )}
@@ -3653,6 +3760,28 @@ function readCustomerDigitalSalesInvoiceAccessToken(hash: string): string {
 
 function getQueryParam(name: string): string {
   return new URLSearchParams(window.location.search).get(name)?.trim() ?? "";
+}
+
+function rememberPaymentAttemptForResume(paymentAttemptId: string, correlationId?: string | null): void {
+  const url = new URL(window.location.href);
+  url.searchParams.set("paymentAttemptId", paymentAttemptId);
+  if (correlationId?.trim()) {
+    url.searchParams.set("correlationId", correlationId.trim());
+  } else {
+    url.searchParams.delete("correlationId");
+  }
+  window.history.replaceState(window.history.state, "", `${url.pathname}${url.search}${url.hash}`);
+}
+
+function clearPaymentAttemptResumeQuery(): void {
+  const url = new URL(window.location.href);
+  if (!url.searchParams.has("paymentAttemptId") && !url.searchParams.has("correlationId")) {
+    return;
+  }
+
+  url.searchParams.delete("paymentAttemptId");
+  url.searchParams.delete("correlationId");
+  window.history.replaceState(window.history.state, "", `${url.pathname}${url.search}${url.hash}`);
 }
 
 function shouldResetStatutoryRecoveryForLocalValidation(): boolean {

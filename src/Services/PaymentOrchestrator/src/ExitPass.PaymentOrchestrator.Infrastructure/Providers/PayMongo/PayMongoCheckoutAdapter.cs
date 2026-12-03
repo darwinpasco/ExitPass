@@ -58,7 +58,70 @@ public sealed class PayMongoCheckoutAdapter : IPaymentProviderAdapter, IProvider
         CreateProviderPaymentSessionCommand command,
         CancellationToken cancellationToken)
     {
-        var providerResponse = await _client.CreateCheckoutSessionAsync(command, cancellationToken);
+        ArgumentNullException.ThrowIfNull(command);
+        var configurationErrors = _options.Validate();
+        if (configurationErrors.Count > 0)
+        {
+            throw new ProviderPaymentInitiationException(
+                "PAYMONGO_CONFIGURATION_INVALID",
+                "PayMongo configuration could not be verified.",
+                ProviderPaymentInitiationFailureClassification.SecurityOrConfiguration);
+        }
+
+        PayMongoCheckoutSessionResponse providerResponse;
+        try
+        {
+            providerResponse = await _client.CreateCheckoutSessionAsync(command, cancellationToken);
+        }
+        catch (HttpRequestException ex) when (ex.HttpRequestError == HttpRequestError.NameResolutionError)
+        {
+            throw new ProviderPaymentInitiationException(
+                "PAYMONGO_NAME_RESOLUTION_FAILED",
+                "PayMongo was unavailable before a provider order could be dispatched.",
+                ProviderPaymentInitiationFailureClassification.ConclusivePreDispatchUnavailable);
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            throw new ProviderPaymentInitiationException(
+                "PAYMONGO_DISPATCH_TIMEOUT",
+                "The PayMongo create result is uncertain and must be reconciled before another provider order is created.",
+                ProviderPaymentInitiationFailureClassification.DispatchUncertain);
+        }
+        catch (PayMongoProviderApiException ex) when ((int)ex.StatusCode is >= 300 and < 400)
+        {
+            throw new ProviderPaymentInitiationException(
+                "PAYMONGO_DISPATCH_REDIRECT_REJECTED",
+                "The PayMongo create request received a redirect and remains bound for reconciliation.",
+                ProviderPaymentInitiationFailureClassification.DispatchUncertain);
+        }
+        catch (PayMongoProviderApiException ex) when ((int)ex.StatusCode >= 500)
+        {
+            throw new ProviderPaymentInitiationException(
+                "PAYMONGO_DISPATCH_HTTP_FAILURE",
+                "The PayMongo create result is uncertain after an unsuccessful provider response.",
+                ProviderPaymentInitiationFailureClassification.DispatchUncertain);
+        }
+        catch (PayMongoProviderApiException)
+        {
+            throw new ProviderPaymentInitiationException(
+                "PAYMONGO_REQUEST_REJECTED",
+                "PayMongo rejected the create request or its configuration could not be verified.",
+                ProviderPaymentInitiationFailureClassification.SecurityOrConfiguration);
+        }
+        catch (HttpRequestException)
+        {
+            throw new ProviderPaymentInitiationException(
+                "PAYMONGO_DISPATCH_TRANSPORT_FAILURE",
+                "The PayMongo create result is uncertain after a transport failure.",
+                ProviderPaymentInitiationFailureClassification.DispatchUncertain);
+        }
+        catch (Exception ex) when (ex is JsonException or InvalidOperationException)
+        {
+            throw new ProviderPaymentInitiationException(
+                "PAYMONGO_DISPATCH_RESPONSE_INVALID",
+                "The PayMongo create result is uncertain because its response could not be validated.",
+                ProviderPaymentInitiationFailureClassification.DispatchUncertain);
+        }
 
         var handoff = new ProviderHandoffDto(
             ProviderHandoffType.Redirect,

@@ -766,7 +766,7 @@ describe("WebPay QR and payment intent helpers", () => {
         { ticketReference: "TICKET-001", paymentMethod: "BANK_TRANSFER" as never, vendorSystemId: "HIKCENTRAL" },
         fetchMock as never
       )
-    ).rejects.toThrow("Only QRPh, GCash, Maya, and Card payment through PayMongo Checkout are available right now.");
+    ).rejects.toThrow("Only QRPh, GCash, Maya, and Card payment are available right now.");
 
     expect(fetchMock).not.toHaveBeenCalled();
   });
@@ -1026,6 +1026,46 @@ describe("WebPay QR and payment intent helpers", () => {
         siteName: "Mactan Newtown Parking",
         ticketReference: "TICKET-TEST-023",
         plateNumber: "ABC 1234"
+      }
+    });
+  });
+
+  it("WebPay_WhenActiveQrAttemptReturned_PreservesQrAndServerRecoveryFields", async () => {
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: false,
+      status: 409,
+      json: async () => ({
+        errorCode: "ACTIVE_PAYMENT_ATTEMPT_EXISTS",
+        paymentAttemptId: "44444444-4444-4444-4444-444444444444",
+        correlationId: "77777777-7777-7777-7777-777777777777",
+        selectedProviderCode: "AUB",
+        paymentMethod: "QRPH",
+        recoveryState: "RECONCILIATION_REQUIRED",
+        replacementAllowed: false,
+        handoff: {
+          type: "QrDisplay",
+          qrPayload: "00020101021226760016AUB.TEST.ACTIVE",
+          qrImageUrl: "https://payments.test/aub-qr.png",
+          expiresAt: "2026-12-02T15:30:00+08:00"
+        }
+      })
+    });
+
+    await expect(
+      createPaymentIntent(
+        { ticketReference: "TICKET-001", paymentMethod: "QRPH", vendorSystemId: "HIKCENTRAL" },
+        fetchMock as never
+      )
+    ).rejects.toMatchObject({
+      activePaymentAttempt: {
+        selectedProviderCode: "AUB",
+        recoveryState: "RECONCILIATION_REQUIRED",
+        replacementAllowed: false,
+        handoff: {
+          type: "QrDisplay",
+          qrPayload: "00020101021226760016AUB.TEST.ACTIVE",
+          qrImageUrl: "https://payments.test/aub-qr.png"
+        }
       }
     });
   });

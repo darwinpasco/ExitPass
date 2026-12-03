@@ -59,8 +59,41 @@ public sealed record ManagementTariffPreview(
     long? AmountMinorUnits, string? Currency, string? TariffVersion,
     IReadOnlyList<Guid> AppliedRuleIds);
 
+/// <summary>
+/// WebPay-only QRPh provider preference persisted by the canonical routing policy.
+/// Existing payment attempts retain their provider binding when this value changes.
+/// </summary>
+public sealed record ManagementWebPayQrphProviderOrder(
+    string Scope,
+    string ChannelCode,
+    string PaymentMethodCode,
+    string CurrencyCode,
+    string PrimaryProviderCode,
+    string SecondaryProviderCode,
+    long RowVersion,
+    DateTimeOffset UpdatedAt,
+    Guid? UpdatedBy);
+
+/// <summary>
+/// Optimistic-concurrency mutation for the WebPay QRPh provider order.
+/// </summary>
+public sealed record ManagementWebPayQrphProviderOrderUpdate(
+    string PrimaryProviderCode,
+    string SecondaryProviderCode,
+    long ExpectedRowVersion);
+
+/// <summary>
+/// Reads and mutates Management Platform configuration through canonical Central PMS persistence.
+/// </summary>
 public interface IManagementConfigurationRepository
 {
+    /// <summary>Gets the active global WebPay QRPh provider order.</summary>
+    Task<ManagementWebPayQrphProviderOrder> GetWebPayQrphProviderOrderAsync(CancellationToken cancellationToken);
+
+    /// <summary>
+    /// Atomically changes the WebPay QRPh provider order with optimistic concurrency and an audit record.
+    /// </summary>
+    Task<ManagementWebPayQrphProviderOrder> UpdateWebPayQrphProviderOrderAsync(string primaryProviderCode, string secondaryProviderCode, long expectedRowVersion, Guid actorUserId, CancellationToken cancellationToken);
     Task<IReadOnlyList<ManagementSite>> ListSitesAsync(CancellationToken cancellationToken);
     Task<IReadOnlyList<ManagementSiteGroup>> ListSiteGroupsAsync(CancellationToken cancellationToken);
     Task<string?> GetSiteTimezoneAsync(Guid siteId, CancellationToken cancellationToken);
@@ -81,6 +114,44 @@ public sealed class ManagementConfigurationService(
     IManagementConfigurationRepository repository,
     IContinuityTariffCalculator calculator)
 {
+    private static readonly HashSet<string> ApprovedWebPayQrphProviders = new(StringComparer.Ordinal)
+    {
+        "PAYMONGO",
+        "AUB"
+    };
+
+    /// <summary>Gets the active global provider order used by new WebPay QRPh attempts.</summary>
+    public Task<ManagementWebPayQrphProviderOrder> GetWebPayQrphProviderOrderAsync(CancellationToken ct) =>
+        repository.GetWebPayQrphProviderOrderAsync(ct);
+
+    /// <summary>
+    /// Validates and atomically changes the two approved WebPay QRPh providers.
+    /// Existing attempts retain their persisted provider binding.
+    /// </summary>
+    public Task<ManagementWebPayQrphProviderOrder> UpdateWebPayQrphProviderOrderAsync(
+        ManagementWebPayQrphProviderOrderUpdate update,
+        Guid actor,
+        CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(update);
+        var primary = NormalizeProvider(update.PrimaryProviderCode);
+        var secondary = NormalizeProvider(update.SecondaryProviderCode);
+        if (update.ExpectedRowVersion <= 0 ||
+            primary == secondary ||
+            !ApprovedWebPayQrphProviders.Contains(primary) ||
+            !ApprovedWebPayQrphProviders.Contains(secondary))
+        {
+            throw new ManagementConfigurationException("WEBPAY_QRPH_PROVIDER_ORDER_INVALID");
+        }
+
+        return repository.UpdateWebPayQrphProviderOrderAsync(
+            primary,
+            secondary,
+            update.ExpectedRowVersion,
+            actor,
+            ct);
+    }
+
     public Task<IReadOnlyList<ManagementSite>> ListSitesAsync(CancellationToken ct) => repository.ListSitesAsync(ct);
     public Task<IReadOnlyList<ManagementSiteGroup>> ListSiteGroupsAsync(CancellationToken ct) => repository.ListSiteGroupsAsync(ct);
     public Task<ManagementSite> SaveSiteAsync(ManagementSite site, Guid actor, CancellationToken ct) => repository.SaveSiteAsync(site, actor, ct);
@@ -126,4 +197,7 @@ public sealed class ManagementConfigurationService(
             (long)Math.Ceiling(result.ChargeableDuration?.TotalMinutes ?? 0),
             result.AmountMinorUnits, result.Currency, result.TariffVersionReference, result.AppliedRuleIds);
     }
+
+    private static string NormalizeProvider(string? value) =>
+        string.IsNullOrWhiteSpace(value) ? string.Empty : value.Trim().ToUpperInvariant();
 }

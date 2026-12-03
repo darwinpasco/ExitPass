@@ -1,4 +1,4 @@
-import { cleanup, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "./App";
@@ -109,9 +109,14 @@ function stubWebPayFetch(options?: {
   intentPayload?: unknown;
   intentOk?: boolean;
   intentStatus?: number;
+  paymentStatusPayload?: unknown;
+  paymentStatusPayloads?: unknown[];
+  paymentStatusOk?: boolean;
+  paymentStatusStatus?: number;
   receiptPayload?: unknown;
   receiptOk?: boolean;
   receiptStatus?: number;
+  receiptResponses?: Array<{ ok: boolean; status: number; payload: unknown }>;
   statutoryReceiptPayload?: unknown;
   statutorySubmitPayload?: unknown;
   statutorySubmitOk?: boolean;
@@ -133,6 +138,8 @@ function stubWebPayFetch(options?: {
   statutoryEvidenceStatus?: number;
 }) {
   let resolvePayloadIndex = 0;
+  let paymentStatusPayloadIndex = 0;
+  let receiptResponseIndex = 0;
   const nextResolvePayload = () => {
     const payloads = options?.resolvePayloads;
     if (!payloads?.length) {
@@ -155,15 +162,23 @@ function stubWebPayFetch(options?: {
       _init?.method === "POST";
     const isStatutoryRead = url.includes("/v1/webpay/statutory-discounts/decisions/") && _init?.method === "GET";
     const isStatutoryEvidence = url.includes("/v1/webpay/statutory-discounts/evidence/");
+    const paymentStatusPayloads = options?.paymentStatusPayloads;
+    const paymentStatusPayload = isPaymentStatus && paymentStatusPayloads?.length
+      ? paymentStatusPayloads[Math.min(paymentStatusPayloadIndex++, paymentStatusPayloads.length - 1)]
+      : options?.paymentStatusPayload ?? options?.resolvePayload ?? successResponse;
+    const receiptResponses = options?.receiptResponses;
+    const receiptResponse = isReceipt && receiptResponses?.length
+      ? receiptResponses[Math.min(receiptResponseIndex++, receiptResponses.length - 1)]
+      : null;
     return {
       ok: isResolve
         ? options?.resolveOk ?? true
         : isReceipt
-        ? options?.receiptOk ?? true
+        ? receiptResponse?.ok ?? options?.receiptOk ?? true
         : isStatutoryReceipt
         ? true
         : isPaymentStatus
-        ? options?.resolveOk ?? true
+        ? options?.paymentStatusOk ?? true
         : isStatutoryAvailability
           ? options?.statutoryAvailabilityOk ?? true
         : isStatutoryRediscovery
@@ -180,11 +195,11 @@ function stubWebPayFetch(options?: {
       status: isResolve
         ? options?.resolveStatus ?? 200
         : isReceipt
-        ? options?.receiptStatus ?? 200
+        ? receiptResponse?.status ?? options?.receiptStatus ?? 200
         : isStatutoryReceipt
         ? 200
         : isPaymentStatus
-        ? options?.resolveStatus ?? 200
+        ? options?.paymentStatusStatus ?? 200
         : isStatutoryAvailability
           ? options?.statutoryAvailabilityStatus ?? 200
         : isStatutoryRediscovery
@@ -202,11 +217,11 @@ function stubWebPayFetch(options?: {
         isResolve
           ? nextResolvePayload()
           : isReceipt
-            ? options?.receiptPayload ?? salesInvoicePresentationResponse
+            ? receiptResponse?.payload ?? options?.receiptPayload ?? salesInvoicePresentationResponse
           : isStatutoryReceipt
             ? options?.statutoryReceiptPayload ?? { ...salesInvoicePresentationResponse, paymentAttemptId: null, paymentConfirmationId: null }
           : isPaymentStatus
-            ? options?.resolvePayload ?? successResponse
+            ? paymentStatusPayload
           : isStatutoryAvailability
             ? options?.statutoryAvailabilityPayload ?? statutoryAvailabilityResponse()
           : isStatutoryRediscovery
@@ -3161,6 +3176,222 @@ describe("ExitPass WebPay UI", () => {
     expect(screen.queryByText("https://payments.test/qr.png")).not.toBeInTheDocument();
   });
 
+  it("WebPay_WhenAubReturnsQrHandoff_RendersQrAndPollsStatusWithoutRedirectingOrCreatingAnotherOrder", async () => {
+    const qrHandoff = {
+      type: "QrDisplay",
+      qrPayload: "00020101021226760016AUB.TEST.QRPH",
+      qrImageUrl: "https://payments.test/aub-qr.png",
+      expiresAt: "2026-12-02T15:30:00+08:00"
+    };
+    const intentPayload = {
+      ...successResponse,
+      selectedProviderCode: "AUB",
+      handoff: qrHandoff
+    };
+    const fetchMock = stubWebPayFetch({
+      intentPayload,
+      paymentStatusPayload: {
+        ...intentPayload,
+        recoveryState: "NONE",
+        replacementAllowed: false
+      }
+    });
+
+    render(<App />);
+    await resolveTicket("TICKET-AUB-QR-001");
+    await continueToPayment();
+
+    expect(await screen.findByRole("heading", { name: /scan to pay with qrph/i })).toBeInTheDocument();
+    expect(await screen.findByRole("img", { name: /qrph payment code/i })).toBeInTheDocument();
+    expect(screen.getByText("AUB QRPh")).toBeInTheDocument();
+    expect(screen.getAllByText("PHP 125.00").length).toBeGreaterThan(0);
+    expect(providerCheckoutMocks.redirect).not.toHaveBeenCalled();
+    expect(routeCalls(fetchMock, "/v1/webpay/payment-intents")).toHaveLength(1);
+    await waitFor(() => expect(routeCalls(fetchMock, "/status")).toHaveLength(1));
+    expect(routeCalls(fetchMock, "/v1/webpay/payment-intents")).toHaveLength(1);
+    expect(JSON.parse((routeCalls(fetchMock, "/v1/webpay/payment-intents")[0][1] as RequestInit).body as string))
+      .not.toHaveProperty("preferredProviderCode");
+  });
+
+  it("WebPay_WhenOldManualQrStatusReturnsAfterNewLookup_PreservesTheCurrentSession", async () => {
+    type MockStatusResponse = { ok: boolean; status: number; json: () => Promise<unknown> };
+    let resolveOldManualStatus!: (value: MockStatusResponse) => void;
+    const oldManualStatus = new Promise<MockStatusResponse>((resolve) => {
+      resolveOldManualStatus = resolve;
+    });
+    const qrHandoff = {
+      type: "QrDisplay",
+      qrPayload: "00020101021226760016AUB.TEST.STALE",
+      expiresAt: "2026-12-02T15:30:00+08:00"
+    };
+    const intentPayload = {
+      ...successResponse,
+      ticketReference: "TICKET-OLD",
+      selectedProviderCode: "AUB",
+      handoff: qrHandoff
+    };
+    const nextSession = {
+      ...successResponse,
+      parkingSessionId: "99999999-9999-4999-8999-999999999999",
+      ticketReference: "TICKET-NEW",
+      amountMinorUnits: 7700,
+      paymentStatus: "Not Started",
+      status: "PAYABLE"
+    };
+    const fetchMock = stubWebPayFetch({
+      resolvePayloads: [successResponse, nextSession],
+      intentPayload,
+      paymentStatusPayload: {
+        ...intentPayload,
+        paymentStatus: "PENDING_PROVIDER",
+        recoveryState: "NONE",
+        replacementAllowed: false
+      }
+    });
+    const originalFetch = fetchMock.getMockImplementation()!;
+    let statusRequestCount = 0;
+    fetchMock.mockImplementation((url: string, init?: RequestInit) => {
+      if (url.includes("/v1/webpay/payment-attempts/") && url.endsWith("/status")) {
+        statusRequestCount += 1;
+        if (statusRequestCount === 2) {
+          return oldManualStatus;
+        }
+      }
+      return originalFetch(url, init);
+    });
+
+    render(<App />);
+    await resolveTicket("TICKET-OLD");
+    await continueToPayment();
+
+    expect(await screen.findByRole("heading", { name: /scan to pay with qrph/i })).toBeInTheDocument();
+    await waitFor(() => expect(statusRequestCount).toBe(1));
+    await userEvent.click(screen.getByRole("button", { name: /check status/i }));
+    expect(statusRequestCount).toBe(2);
+
+    const ticketInput = await selectTicketInput();
+    await userEvent.clear(ticketInput);
+    await userEvent.type(ticketInput, "TICKET-NEW");
+    await userEvent.click(screen.getByRole("button", { name: /^continue$/i }));
+    expect((await screen.findAllByText("77.00")).length).toBeGreaterThan(0);
+
+    await act(async () => {
+      resolveOldManualStatus({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          ...intentPayload,
+          paymentStatus: "Paid",
+          status: "SUCCEEDED",
+          recoveryState: "NONE",
+          replacementAllowed: false
+        })
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(screen.getByText("TICKET-NEW")).toBeInTheDocument();
+    expect(screen.getAllByText("77.00").length).toBeGreaterThan(0);
+    expect(screen.queryByRole("heading", { name: /payment completed/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole("heading", { name: /^payment confirmation$/i })).not.toBeInTheDocument();
+  });
+
+  it("WebPay_WhenInlineAubPaymentIsConfirmed_ReusesReceiptAndExitJourneyWithoutCreatingAnotherAttempt", async () => {
+    const paymentIntentCorrelationId = "11111111-1111-4111-8111-111111111111";
+    const qrHandoff = {
+      type: "QrDisplay",
+      qrPayload: "00020101021226760016AUB.TEST.INLINE",
+      expiresAt: "2026-12-02T15:30:00+08:00"
+    };
+    const intentPayload = {
+      ...successResponse,
+      correlationId: paymentIntentCorrelationId,
+      selectedProviderCode: "AUB",
+      handoff: qrHandoff
+    };
+    const pendingStatus = {
+      ...intentPayload,
+      correlationId: "22222222-2222-4222-8222-222222222222",
+      paymentStatus: "PENDING_PROVIDER",
+      recoveryState: "NONE",
+      replacementAllowed: false
+    };
+    const paidStatus = {
+      ...intentPayload,
+      correlationId: "33333333-3333-4333-8333-333333333333",
+      paymentStatus: "Paid",
+      status: "SUCCEEDED",
+      recoveryState: "NONE",
+      replacementAllowed: false
+    };
+    const fetchMock = stubWebPayFetch({
+      intentPayload,
+      paymentStatusPayloads: [pendingStatus, paidStatus],
+      receiptResponses: [
+        {
+          ok: false,
+          status: 409,
+          payload: {
+            errorCode: "WEBPAY_RECEIPT_PRESENTATION_NOT_READY",
+            message: "Fiscal issuance is not recorded; Sales Invoice presentation is not available yet.",
+            retryable: false,
+            correlationId: successResponse.correlationId
+          }
+        },
+        { ok: true, status: 200, payload: salesInvoicePresentationResponse }
+      ]
+    });
+
+    render(<App />);
+    await resolveTicket("TICKET-AUB-QR-INLINE");
+    await continueToPayment();
+
+    expect(await screen.findByRole("heading", { name: /scan to pay with qrph/i })).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: /check status/i }));
+
+    expect(await screen.findByRole("heading", { name: /^payment confirmation$/i })).toBeInTheDocument();
+    expect(await screen.findByText("Your payment is recorded. The Sales Invoice is still being prepared.")).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: /^exit instruction$/i })).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: /^exit qr code$/i })).toBeInTheDocument();
+    expect(routeCalls(fetchMock, "/v1/webpay/payment-intents")).toHaveLength(1);
+
+    await userEvent.click(screen.getByRole("button", { name: /retrieve sales invoice/i }));
+
+    expect(await screen.findByLabelText("Printable Sales Invoice")).toHaveTextContent("SI-20260523-000001");
+    expect(routeCalls(fetchMock, "/receipt-presentation")).toHaveLength(2);
+    expect(routeCalls(fetchMock, "/v1/webpay/payment-intents")).toHaveLength(1);
+    const receiptHeaders = (routeCalls(fetchMock, "/receipt-presentation")[1][1] as RequestInit).headers as Record<string, string>;
+    expect(receiptHeaders["X-Correlation-Id"]).toBe(paymentIntentCorrelationId);
+  });
+
+  it("WebPay_WhenQrAttemptIsReloaded_ResumesFromReadOnlyStatusWithoutCreatingAnotherOrder", async () => {
+    const paymentStatusPayload = {
+      ...successResponse,
+      selectedProviderCode: "AUB",
+      handoff: {
+        type: "QrDisplay",
+        qrPayload: "00020101021226760016AUB.TEST.RESUME",
+        expiresAt: "2026-12-02T15:30:00+08:00"
+      },
+      recoveryState: "NONE",
+      replacementAllowed: false
+    };
+    const fetchMock = stubWebPayFetch({ paymentStatusPayload });
+    window.history.pushState(
+      {},
+      "",
+      "/?paymentAttemptId=44444444-4444-4444-4444-444444444444&correlationId=77777777-7777-7777-7777-777777777777"
+    );
+
+    render(<App />);
+
+    expect(await screen.findByRole("heading", { name: /scan to pay with qrph/i })).toBeInTheDocument();
+    expect(routeCalls(fetchMock, "/v1/webpay/payment-attempts/44444444-4444-4444-4444-444444444444/status"))
+      .toHaveLength(1);
+    expect(routeCalls(fetchMock, "/v1/webpay/payment-intents")).toHaveLength(0);
+  });
+
   it("WebPay_WhenApiReturnsError_DisplaysFriendlyError", async () => {
     stubWebPayFetch({
       resolveOk: false,
@@ -3218,6 +3449,46 @@ describe("ExitPass WebPay UI", () => {
       "https://payments.test/existing"
     );
     expect(screen.getByRole("button", { name: /check status/i })).toBeInTheDocument();
+  });
+
+  it("WebPay_WhenActiveAubQrAttemptExists_ResumesQrWithoutCreatingADuplicate", async () => {
+    const qrHandoff = {
+      type: "QrDisplay",
+      qrPayload: "00020101021226760016AUB.TEST.ACTIVE",
+      expiresAt: "2026-12-02T15:30:00+08:00"
+    };
+    const activeAttempt = {
+      ...activePaymentAttemptConflict,
+      paymentAttemptId: successResponse.paymentAttemptId,
+      selectedProviderCode: "AUB",
+      paymentMethod: "QRPH",
+      amountMinorUnits: 12500,
+      currency: "PHP",
+      status: "PENDING_PROVIDER",
+      handoff: qrHandoff
+    };
+    const fetchMock = stubWebPayFetch({
+      intentOk: false,
+      intentStatus: 409,
+      intentPayload: activeAttempt,
+      paymentStatusPayload: {
+        ...successResponse,
+        selectedProviderCode: "AUB",
+        handoff: qrHandoff,
+        recoveryState: "NONE",
+        replacementAllowed: false
+      }
+    });
+
+    render(<App />);
+    await resolveTicket("TICKET-001");
+    await continueToPayment();
+
+    expect(await screen.findByRole("heading", { name: /scan to pay with qrph/i })).toBeInTheDocument();
+    expect(screen.queryByRole("heading", { name: /payment already started/i })).not.toBeInTheDocument();
+    expect(routeCalls(fetchMock, "/v1/webpay/payment-intents")).toHaveLength(1);
+    await waitFor(() => expect(routeCalls(fetchMock, "/status")).toHaveLength(1));
+    expect(routeCalls(fetchMock, "/v1/webpay/payment-intents")).toHaveLength(1);
   });
 
   it("WebPay_WhenActivePaymentAttemptHasNoHandoff_ShowsCheckStatusFallback", async () => {

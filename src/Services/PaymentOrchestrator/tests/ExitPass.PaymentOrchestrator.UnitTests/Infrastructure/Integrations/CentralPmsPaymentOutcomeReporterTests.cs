@@ -271,6 +271,27 @@ public sealed class CentralPmsPaymentOutcomeReporterTests
         Assert.False(root.TryGetProperty("orderInformation", out _));
     }
 
+    [Fact]
+    public async Task AubOutcomeReport_PrefersCanonicalProviderStatusOverRawCommunicationStatus()
+    {
+        var handler = new StubHttpMessageHandler(_ => CreateJsonResponse(HttpStatusCode.OK, new { status = "ok" }));
+        var reporter = CreateReporter(handler);
+        var report = CreateReport() with
+        {
+            ProviderCode = "AUB",
+            RawAttributes = new Dictionary<string, string>
+            {
+                ["status"] = "0",
+                ["provider_status"] = "SUCCESS"
+            }
+        };
+
+        await reporter.ReportVerifiedOutcomeAsync(report, CancellationToken.None);
+
+        using var document = JsonDocument.Parse(handler.LastRequestContent!);
+        Assert.Equal("SUCCESS", document.RootElement.GetProperty("providerStatus").GetString());
+    }
+
     private static CentralPmsPaymentOutcomeReporter CreateReporter(HttpMessageHandler handler)
     {
         var configuration = new ConfigurationBuilder()

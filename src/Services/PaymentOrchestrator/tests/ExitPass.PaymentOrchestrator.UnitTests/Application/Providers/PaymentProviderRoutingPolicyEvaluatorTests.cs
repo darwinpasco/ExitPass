@@ -22,9 +22,9 @@ public sealed class PaymentProviderRoutingPolicyEvaluatorTests
 
         Assert.True(result.IsRouted);
         Assert.Equal(ProviderCode.PayMongo, result.SelectedProviderCode);
-        Assert.Null(result.FallbackProviderCode);
+        Assert.Equal(ProviderCode.Aub, result.FallbackProviderCode);
         Assert.Equal(ProviderRoutingReason.PrimaryProviderSelected, result.RoutingReason);
-        Assert.False(result.IsFallbackEligible);
+        Assert.True(result.IsFallbackEligible);
     }
 
     /// <summary>
@@ -46,7 +46,6 @@ public sealed class PaymentProviderRoutingPolicyEvaluatorTests
     /// Verifies that all current WebPay methods are PayMongo-only and have no fallback provider.
     /// </summary>
     [Theory]
-    [InlineData(PaymentMethodCode.QrPh)]
     [InlineData(PaymentMethodCode.GCash)]
     [InlineData(PaymentMethodCode.Maya)]
     [InlineData(PaymentMethodCode.Card)]
@@ -154,6 +153,38 @@ public sealed class PaymentProviderRoutingPolicyEvaluatorTests
     }
 
     /// <summary>
+    /// Verifies QRPh can safely select either configured secondary before dispatch
+    /// when the administrator-managed primary is explicitly disabled.
+    /// </summary>
+    [Theory]
+    [InlineData(ProviderCode.PayMongo, ProviderCode.Aub)]
+    [InlineData(ProviderCode.Aub, ProviderCode.PayMongo)]
+    public void ResolveRoute_WhenQrphPrimaryIsDisabled_SelectsConfiguredSecondary(
+        string primary,
+        string secondary)
+    {
+        var policies = new[]
+        {
+            Policy(
+                PaymentMethodCode.QrPh,
+                primary,
+                secondary,
+                primaryProviderEnabled: false,
+                fallbackProviderEnabled: true)
+        };
+
+        var result = new PaymentProviderRoutingPolicyEvaluator().Resolve(
+            CreateRequest(PaymentMethodCode.QrPh),
+            policies);
+
+        Assert.True(result.IsRouted);
+        Assert.Equal(secondary, result.SelectedProviderCode);
+        Assert.Equal(secondary, result.FallbackProviderCode);
+        Assert.Equal(ProviderRoutingReason.FallbackProviderSelectedPrimaryDisabled, result.RoutingReason);
+        Assert.True(result.IsFallbackEligible);
+    }
+
+    /// <summary>
     /// Verifies that no enabled provider returns a deterministic no-route result.
     /// </summary>
     [Fact]
@@ -244,7 +275,7 @@ public sealed class PaymentProviderRoutingPolicyEvaluatorTests
     {
         return new[]
         {
-            Policy(PaymentMethodCode.QrPh, ProviderCode.PayMongo, null, fallbackProviderEnabled: false),
+            Policy(PaymentMethodCode.QrPh, ProviderCode.PayMongo, ProviderCode.Aub),
             Policy(PaymentMethodCode.Card, ProviderCode.PayMongo, null, fallbackProviderEnabled: false),
             Policy(PaymentMethodCode.GCash, ProviderCode.PayMongo, null, fallbackProviderEnabled: false),
             Policy(PaymentMethodCode.Maya, ProviderCode.PayMongo, null, fallbackProviderEnabled: false)

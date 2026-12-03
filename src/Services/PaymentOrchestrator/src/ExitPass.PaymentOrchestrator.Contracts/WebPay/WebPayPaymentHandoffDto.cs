@@ -21,6 +21,16 @@ public sealed class WebPayPaymentHandoffDto
     public string? QrCodeUrl { get; set; }
 
     /// <summary>
+    /// Provider-issued EMV QR payload rendered locally by WebPay.
+    /// </summary>
+    public string? QrPayload { get; set; }
+
+    /// <summary>
+    /// Provider-issued HTTPS QR image URL when available as a presentation fallback.
+    /// </summary>
+    public string? QrImageUrl { get; set; }
+
+    /// <summary>
     /// Optional expiration timestamp for the handoff artifact.
     /// </summary>
     public DateTimeOffset? ExpiresAt { get; set; }

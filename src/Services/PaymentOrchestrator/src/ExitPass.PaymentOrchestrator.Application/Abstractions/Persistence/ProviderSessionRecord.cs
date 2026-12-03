@@ -31,6 +31,14 @@ namespace ExitPass.PaymentOrchestrator.Application.Abstractions.Persistence;
 /// <param name="CreatedAtUtc">The creation timestamp in UTC.</param>
 /// <param name="AmountMinorUnits">The requested provider amount in minor currency units, when loaded from persistence.</param>
 /// <param name="CurrencyCode">The requested provider currency code, when loaded from persistence.</param>
+/// <param name="MerchantProfileCode">The immutable merchant profile selected for this provider order.</param>
+/// <param name="ProviderEnvironment">The immutable provider environment selected for this provider order.</param>
+/// <param name="MerchantOrderReference">The merchant order reference persisted before provider dispatch.</param>
+/// <param name="RoutingPolicyId">The routing policy snapshot used for this attempt.</param>
+/// <param name="FallbackProviderCode">The configured secondary provider snapshot, when applicable.</param>
+/// <param name="DispatchState">The durable provider-dispatch state.</param>
+/// <param name="QrImageUrl">The provider-hosted QR image URL, when supplied.</param>
+/// <param name="ParkingSessionId">The authoritative Central PMS parking session identifier.</param>
 public sealed record ProviderSessionRecord(
     Guid ProviderSessionRecordId,
     Guid PaymentAttemptId,
@@ -48,4 +56,12 @@ public sealed record ProviderSessionRecord(
     string ResponsePayloadJson,
     DateTimeOffset CreatedAtUtc,
     long? AmountMinorUnits = null,
-    string? CurrencyCode = null);
+    string? CurrencyCode = null,
+    string? MerchantProfileCode = null,
+    string? ProviderEnvironment = null,
+    string? MerchantOrderReference = null,
+    Guid? RoutingPolicyId = null,
+    string? FallbackProviderCode = null,
+    string DispatchState = "NOT_DISPATCHED",
+    string? QrImageUrl = null,
+    Guid? ParkingSessionId = null);

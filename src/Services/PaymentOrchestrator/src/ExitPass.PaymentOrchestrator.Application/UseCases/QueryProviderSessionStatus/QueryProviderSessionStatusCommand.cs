@@ -20,8 +20,10 @@ namespace ExitPass.PaymentOrchestrator.Application.UseCases.QueryProviderSession
 /// <param name="ProviderProduct">The provider product code.</param>
 /// <param name="ProviderSessionId">The provider session identifier.</param>
 /// <param name="CorrelationId">Optional cross-service correlation identifier.</param>
+/// <param name="PaymentAttemptId">Optional persisted attempt scope used only for a provider-supported lost-create reconciliation.</param>
 public sealed record QueryProviderSessionStatusCommand(
     string ProviderCode,
     string ProviderProduct,
     string ProviderSessionId,
-    Guid? CorrelationId);
+    Guid? CorrelationId,
+    Guid? PaymentAttemptId = null);

@@ -21,6 +21,12 @@ public sealed class PayMongoOptions
     public const string SectionName = "Payments:Providers:PayMongo";
 
     /// <summary>
+    /// Gets or initializes a value indicating whether PayMongo may receive new provider orders.
+    /// Existing deployments remain enabled when the setting is omitted.
+    /// </summary>
+    public bool Enabled { get; init; } = true;
+
+    /// <summary>
     /// Gets or initializes the PayMongo secret API key.
     /// </summary>
     public string SecretKey { get; init; } = string.Empty;
@@ -67,6 +73,11 @@ public sealed class PayMongoOptions
     public IReadOnlyList<string> Validate()
     {
         var errors = new List<string>();
+
+        if (!Enabled)
+        {
+            return errors;
+        }
 
         if (string.IsNullOrWhiteSpace(SecretKey))
         {

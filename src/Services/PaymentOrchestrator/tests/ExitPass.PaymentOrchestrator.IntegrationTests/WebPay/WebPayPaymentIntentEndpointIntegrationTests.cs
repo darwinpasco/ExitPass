@@ -23,6 +23,7 @@ public sealed class WebPayPaymentIntentEndpointIntegrationTests
     : IClassFixture<PaymentOrchestratorWebApplicationFactory>
 {
     private const string Route = "/v1/webpay/payment-intents";
+    private const string StatusRoute = "/v1/webpay/payment-attempts/66666666-6666-6666-6666-666666666666/status";
     private const string ResolveRoute = "/v1/webpay/parking-session";
     private const string StatutoryAvailabilityRoute = "/v1/webpay/statutory-discounts/availability";
     private const string StatutoryPendingLifecycleRediscoveryRoute = "/v1/webpay/statutory-discounts/pending-lifecycle/rediscover";
@@ -126,24 +127,104 @@ public sealed class WebPayPaymentIntentEndpointIntegrationTests
     }
 
     /// <summary>
-    /// Verifies stale QRPH-to-AUB routing is rejected without creating an attempt or provider handoff.
+    /// Verifies QRPH routed to AUB creates the AUB rail and returns a browser-safe QR handoff.
     /// </summary>
     [Fact]
-    public async Task WebPayPaymentIntent_WhenQrphRouteSelectsAub_ReturnsRoutingRegressionError()
+    public async Task WebPayPaymentIntent_WhenQrphRouteSelectsAub_ReturnsQrHandoff()
     {
         var state = new WebPayEndpointState("QRPH", "AUB", "PAYMONGO");
         using var client = CreateClient(state);
 
         using var response = await client.PostAsJsonAsync(Route, DefaultRequest("QRPH"));
 
-        Assert.Equal(HttpStatusCode.UnprocessableEntity, response.StatusCode);
-        Assert.False(state.CreatePaymentAttemptWasCalled);
-        Assert.Null(state.CapturedInitiateRequest);
-        using var body = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
-        var root = body.RootElement;
-        Assert.Equal("WEBPAY_PAYMONGO_PROVIDER_ROUTE_REGRESSION", root.GetProperty("errorCode").GetString());
-        Assert.Equal("AUB", root.GetProperty("selectedProviderCode").GetString());
-        Assert.Equal("PAYMONGO", root.GetProperty("fallbackProviderCode").GetString());
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.True(state.CreatePaymentAttemptWasCalled);
+        Assert.Equal("AUB_QRPH", state.CapturedPaymentProvider);
+        Assert.Equal("AUB_QRPH_DEV", state.CapturedInitiateRequest!.ProviderProduct);
+        Assert.Equal("QRPH", state.CapturedInitiateRequest.PaymentMethod);
+        var body = await response.Content.ReadFromJsonAsync<WebPayPaymentIntentResponse>();
+        Assert.NotNull(body);
+        Assert.Equal("AUB", body!.SelectedProviderCode);
+        Assert.Equal("PAYMONGO", body.FallbackProviderCode);
+        Assert.Equal("QrDisplay", body.Handoff.Type);
+        Assert.Equal("000201010212...AUB-TEST", body.Handoff.QrPayload);
+        Assert.Null(body.Handoff.HandoffUrl);
+    }
+
+    /// <summary>
+    /// Verifies a browser reload can recover the persisted AUB QR handoff from the real status contract.
+    /// </summary>
+    [Fact]
+    public async Task WebPayPaymentStatus_WhenAubQrIsPending_ReturnsBrowserSafePersistedHandoff()
+    {
+        var state = new WebPayEndpointState("QRPH", "AUB", "PAYMONGO")
+        {
+            PaymentAttemptStatusResult = CentralPmsWebPayResult<CentralPmsWebPayPaymentAttemptStatus>.Success(
+                new CentralPmsWebPayPaymentAttemptStatus(
+                    Guid.Parse("66666666-6666-6666-6666-666666666666"),
+                    Guid.Parse("44444444-4444-4444-4444-444444444444"),
+                    Guid.Parse("55555555-5555-5555-5555-555555555555"),
+                    Guid.Parse("11111111-1111-1111-1111-111111111111"),
+                    Guid.Parse("22222222-2222-2222-2222-222222222222"),
+                    "Dev Group",
+                    "Dev Site",
+                    "DEV-TICKET-001",
+                    "DEV9001",
+                    10000,
+                    "PHP",
+                    "QRPH",
+                    "AUB_QRPH",
+                    null,
+                    DateTimeOffset.Parse("2026-12-02T08:00:00Z"),
+                    null,
+                    "PENDING_PROVIDER",
+                    "ACTIVE",
+                    null,
+                    null,
+                    null,
+                    Guid.Parse("33333333-3333-3333-3333-333333333333")))
+        };
+        state.LatestProviderSessionByPaymentAttempt = new ProviderSessionRecord(
+            Guid.Parse("88888888-8888-8888-8888-888888888888"),
+            Guid.Parse("66666666-6666-6666-6666-666666666666"),
+            "AUB",
+            "AUB_QRPH_DEV",
+            "aub_invoice_pending",
+            "EPpending",
+            "PENDING",
+            null,
+            "000201010212...AUB-PERSISTED",
+            DateTimeOffset.Parse("2099-12-02T09:00:00Z"),
+            "status-reload-idempotency-key",
+            Guid.Parse("33333333-3333-3333-3333-333333333333"),
+            "{}",
+            "{}",
+            DateTimeOffset.Parse("2026-12-02T08:01:00Z"),
+            10000,
+            "PHP",
+            "AUB_DEV",
+            "TEST",
+            "EPpending",
+            Guid.Parse("77777777-7777-7777-7777-777777777777"),
+            "PAYMONGO",
+            "DISPATCH_CONFIRMED",
+            "https://payments.test/aub-persisted.png",
+            Guid.Parse("44444444-4444-4444-4444-444444444444"));
+        using var client = CreateClient(state);
+
+        using var response = await client.GetAsync(StatusRoute);
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        var body = await response.Content.ReadFromJsonAsync<WebPayPaymentAttemptStatusResponse>();
+        Assert.NotNull(body);
+        Assert.Equal("AUB", body!.SelectedProviderCode);
+        Assert.Equal("NONE", body.RecoveryState);
+        Assert.False(body.ReplacementAllowed);
+        Assert.NotNull(body.Handoff);
+        Assert.Equal("QrDisplay", body.Handoff!.Type);
+        Assert.Equal("000201010212...AUB-PERSISTED", body.Handoff.QrPayload);
+        Assert.Equal("https://payments.test/aub-persisted.png", body.Handoff.QrImageUrl);
+        Assert.Null(body.Handoff.HandoffUrl);
     }
 
     /// <summary>
@@ -300,10 +381,10 @@ public sealed class WebPayPaymentIntentEndpointIntegrationTests
     }
 
     /// <summary>
-    /// Verifies orphan active payment attempts are finalized through Central PMS and do not remain a permanent WebPay retry blocker.
+    /// Verifies an active attempt without provider evidence remains reconciliation-owned and cannot authorize a replacement order.
     /// </summary>
     [Fact]
-    public async Task WebPayPaymentIntent_WhenActivePaymentAttemptIsOrphan_RecoversAndReturnsFreshHandoff()
+    public async Task WebPayPaymentIntent_WhenActivePaymentAttemptHasNoProviderEvidence_DoesNotFinalizeOrCreateReplacement()
     {
         var state = new WebPayEndpointState("QRPH", "PAYMONGO", null);
         state.EnqueueCreateAttemptResult(CentralPmsWebPayResult<CentralPmsPaymentAttempt>.Failure(
@@ -324,13 +405,13 @@ public sealed class WebPayPaymentIntentEndpointIntegrationTests
 
         using var response = await client.PostAsJsonAsync(Route, DefaultRequest("QRPH"));
 
-        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
-        Assert.Equal(2, state.CreatePaymentAttemptCallCount);
-        Assert.Equal(1, state.FinalizePaymentAttemptCallCount);
-        Assert.Equal("FAILED", state.FinalAttemptStatus);
-        Assert.NotNull(state.CapturedInitiateRequest);
+        Assert.Equal(HttpStatusCode.Conflict, response.StatusCode);
+        Assert.Equal(1, state.CreatePaymentAttemptCallCount);
+        Assert.Equal(0, state.FinalizePaymentAttemptCallCount);
+        Assert.Null(state.FinalAttemptStatus);
+        Assert.Null(state.CapturedInitiateRequest);
         using var body = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
-        Assert.Equal("https://payments.test/handoff", body.RootElement.GetProperty("handoff").GetProperty("handoffUrl").GetString());
+        Assert.Equal("ACTIVE_PAYMENT_ATTEMPT_EXISTS", body.RootElement.GetProperty("errorCode").GetString());
     }
 
     /// <summary>
@@ -959,11 +1040,15 @@ public sealed class WebPayPaymentIntentEndpointIntegrationTests
                 services.RemoveAll<IProviderProductResolver>();
                 services.RemoveAll<IProviderPaymentHandoffInitiator>();
                 services.RemoveAll<IProviderSessionRepository>();
+                services.RemoveAll<IProviderStatusQueryAdapter>();
+                services.RemoveAll<IProviderPreDispatchAvailabilityResolver>();
                 services.AddSingleton<ICentralPmsWebPayClient>(state);
                 services.AddSingleton<IPaymentProviderRoutingPolicyResolver>(state);
                 services.AddSingleton<IProviderProductResolver>(state);
                 services.AddSingleton<IProviderPaymentHandoffInitiator>(state);
                 services.AddSingleton<IProviderSessionRepository>(state);
+                services.AddSingleton<IProviderStatusQueryAdapter>(state);
+                services.AddSingleton<IProviderPreDispatchAvailabilityResolver>(state);
             });
         }).CreateClient();
     }
@@ -1169,7 +1254,9 @@ public sealed class WebPayPaymentIntentEndpointIntegrationTests
         IPaymentProviderRoutingPolicyResolver,
         IProviderProductResolver,
         IProviderPaymentHandoffInitiator,
-        IProviderSessionRepository
+        IProviderSessionRepository,
+        IProviderStatusQueryAdapter,
+        IProviderPreDispatchAvailabilityResolver
     {
         private static readonly Guid ParkingSessionId = Guid.Parse("44444444-4444-4444-4444-444444444444");
         private static readonly Guid TariffSnapshotId = Guid.Parse("55555555-5555-5555-5555-555555555555");
@@ -1205,6 +1292,8 @@ public sealed class WebPayPaymentIntentEndpointIntegrationTests
                 Guid.Parse("33333333-3333-3333-3333-333333333333")));
 
         public CentralPmsWebPayResult<CentralPmsPaymentAttempt>? CreateAttemptResult { get; set; }
+
+        public CentralPmsWebPayResult<CentralPmsWebPayPaymentAttemptStatus>? PaymentAttemptStatusResult { get; set; }
 
         public CentralPmsWebPayResult<CentralPmsStatutoryDiscountDecision> StatutoryDecisionResult { get; set; } =
             CentralPmsWebPayResult<CentralPmsStatutoryDiscountDecision>.Success(StatutoryDecision());
@@ -1355,8 +1444,44 @@ public sealed class WebPayPaymentIntentEndpointIntegrationTests
             Guid correlationId,
             CancellationToken cancellationToken)
         {
-            throw new NotSupportedException();
+            return Task.FromResult(PaymentAttemptStatusResult ?? throw new NotSupportedException());
         }
+
+        string IProviderStatusQueryAdapter.ProviderCode => _selectedProvider ?? "PAYMONGO";
+
+        string IProviderStatusQueryAdapter.ProviderProduct =>
+            string.Equals(_selectedProvider, "AUB", StringComparison.OrdinalIgnoreCase)
+                ? "AUB_QRPH_DEV"
+                : "PAYMONGO_CHECKOUT_SESSION";
+
+        public Task<ProviderStatusQueryResult> QueryProviderSessionStatusAsync(
+            ProviderStatusQueryCommand command,
+            CancellationToken cancellationToken)
+        {
+            return Task.FromResult(new ProviderStatusQueryResult(
+                _selectedProvider ?? "PAYMONGO",
+                string.Equals(_selectedProvider, "AUB", StringComparison.OrdinalIgnoreCase)
+                    ? "AUB_QRPH_DEV"
+                    : "PAYMONGO_CHECKOUT_SESSION",
+                command.ProviderSessionId,
+                command.ProviderReference,
+                "PENDING",
+                CanonicalPaymentOutcomeStatus.PendingProvider,
+                IsTerminal: false,
+                IsSuccess: false,
+                Retryable: true,
+                ReportableToCentralPms: false,
+                command.ExpectedAmountMinor,
+                command.ExpectedCurrencyCode,
+                DateTimeOffset.Parse("2026-12-02T08:02:00Z"),
+                command.CorrelationId,
+                ErrorCode: null,
+                ErrorMessage: null,
+                Diagnostics: new Dictionary<string, string>()));
+        }
+
+        public ProviderPreDispatchAvailability Resolve(string providerCode, string paymentMethod) =>
+            ProviderPreDispatchAvailability.Available();
 
         public Task<CentralPmsWebPayResult<CentralPmsStatutoryDiscountDecision>> SubmitStatutoryDiscountDecisionAsync(
             CentralPmsStatutoryDiscountDecisionRequest request,
@@ -1440,7 +1565,9 @@ public sealed class WebPayPaymentIntentEndpointIntegrationTests
 
         public string ResolveProviderProduct(string providerCode, string paymentMethod)
         {
-            return "PAYMONGO_CHECKOUT_SESSION";
+            return string.Equals(providerCode, "AUB", StringComparison.OrdinalIgnoreCase)
+                ? "AUB_QRPH_DEV"
+                : "PAYMONGO_CHECKOUT_SESSION";
         }
 
         public Task<InitiateProviderPaymentResponse> InitiateAsync(
@@ -1448,6 +1575,7 @@ public sealed class WebPayPaymentIntentEndpointIntegrationTests
             CancellationToken cancellationToken)
         {
             CapturedInitiateRequest = request;
+            var isAub = string.Equals(request.ProviderCode, "AUB", StringComparison.OrdinalIgnoreCase);
             return Task.FromResult(new InitiateProviderPaymentResponse(
                 request.PaymentAttemptId,
                 request.ProviderCode,
@@ -1456,11 +1584,11 @@ public sealed class WebPayPaymentIntentEndpointIntegrationTests
                 "reference_test_001",
                 "PENDING_PROVIDER",
                 new ProviderHandoffDto(
-                    ProviderHandoffType.Redirect,
-                    "https://payments.test/handoff",
+                    isAub ? ProviderHandoffType.QrDisplay : ProviderHandoffType.Redirect,
+                    isAub ? null : "https://payments.test/handoff",
                     null,
                     null,
-                    null,
+                    isAub ? "000201010212...AUB-TEST" : null,
                     null,
                     DateTimeOffset.Parse("2026-05-16T12:00:00Z")),
                 DateTimeOffset.Parse("2026-05-16T12:00:00Z")));
@@ -1487,7 +1615,9 @@ public sealed class WebPayPaymentIntentEndpointIntegrationTests
             ReservedProviderSession = new ProviderSessionRecord(
                 reservation.ProviderSessionRecordId,
                 reservation.PaymentAttemptId,
-                "PAYMONGO",
+                string.Equals(reservation.ProviderProduct, "AUB_QRPH_DEV", StringComparison.OrdinalIgnoreCase)
+                    ? "AUB"
+                    : "PAYMONGO",
                 reservation.ProviderProduct,
                 string.Empty,
                 null,
@@ -1501,7 +1631,13 @@ public sealed class WebPayPaymentIntentEndpointIntegrationTests
                 "{}",
                 reservation.CreatedAtUtc,
                 reservation.AmountMinorUnits,
-                reservation.CurrencyCode);
+                reservation.CurrencyCode,
+                reservation.MerchantProfileCode,
+                reservation.ProviderEnvironment,
+                reservation.MerchantOrderReference,
+                reservation.RoutingPolicyId,
+                reservation.FallbackProviderCode,
+                ParkingSessionId: reservation.ParkingSessionId);
 
             return Task.FromResult(new ProviderSessionInitiationReservationResult(
                 ProviderSessionInitiationReservationOutcome.Acquired,
@@ -1531,7 +1667,12 @@ public sealed class WebPayPaymentIntentEndpointIntegrationTests
             string providerSessionId,
             CancellationToken cancellationToken)
         {
-            return Task.FromResult<ProviderSessionRecord?>(null);
+            var record = LatestProviderSessionByPaymentAttempt;
+            return Task.FromResult(record is not null &&
+                string.Equals(record.ProviderCode, providerCode, StringComparison.OrdinalIgnoreCase) &&
+                string.Equals(record.ProviderSessionId, providerSessionId, StringComparison.Ordinal)
+                    ? record
+                    : null);
         }
 
         public Task<ProviderSessionRecord?> FindLatestActiveByParkingSessionIdAsync(
@@ -1557,7 +1698,16 @@ public sealed class WebPayPaymentIntentEndpointIntegrationTests
             string sessionStatus,
             CancellationToken cancellationToken)
         {
-            throw new NotSupportedException();
+            if (LatestProviderSessionByPaymentAttempt is not null)
+            {
+                LatestProviderSessionByPaymentAttempt = LatestProviderSessionByPaymentAttempt with
+                {
+                    ProviderReference = providerReference ?? LatestProviderSessionByPaymentAttempt.ProviderReference,
+                    SessionStatus = sessionStatus
+                };
+            }
+
+            return Task.CompletedTask;
         }
     }
 }

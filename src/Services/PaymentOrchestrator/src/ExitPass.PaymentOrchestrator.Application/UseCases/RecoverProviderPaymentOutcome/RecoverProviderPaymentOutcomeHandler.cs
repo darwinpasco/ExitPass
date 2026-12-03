@@ -48,11 +48,16 @@ public sealed class RecoverProviderPaymentOutcomeHandler
         var providerSession = await _providerSessionRepository.FindLatestByPaymentAttemptIdAsync(
             command.PaymentAttemptId,
             cancellationToken);
+        var isAubLostCreateReservation = providerSession is not null &&
+            string.Equals(providerSession.ProviderCode, "AUB", StringComparison.OrdinalIgnoreCase) &&
+            string.IsNullOrWhiteSpace(providerSession.ProviderSessionId) &&
+            !string.IsNullOrWhiteSpace(providerSession.MerchantOrderReference) &&
+            string.Equals(providerSession.DispatchState, "DISPATCHING", StringComparison.Ordinal);
         if (providerSession is null ||
             providerSession.PaymentAttemptId != command.PaymentAttemptId ||
             string.IsNullOrWhiteSpace(providerSession.ProviderCode) ||
             string.IsNullOrWhiteSpace(providerSession.ProviderProduct) ||
-            string.IsNullOrWhiteSpace(providerSession.ProviderSessionId))
+            (string.IsNullOrWhiteSpace(providerSession.ProviderSessionId) && !isAubLostCreateReservation))
         {
             return RecoverProviderPaymentOutcomeResult.Rejected("PROVIDER_SESSION_NOT_FOUND");
         }
@@ -70,7 +75,8 @@ public sealed class RecoverProviderPaymentOutcomeHandler
                 providerSession.ProviderCode,
                 providerSession.ProviderProduct,
                 providerSession.ProviderSessionId,
-                command.CorrelationId),
+                command.CorrelationId,
+                isAubLostCreateReservation ? command.PaymentAttemptId : null),
             cancellationToken);
 
         if (!evidence.ReportableToCentralPms || !evidence.IsTerminal || !evidence.IsSuccess)
@@ -78,7 +84,8 @@ public sealed class RecoverProviderPaymentOutcomeHandler
             return new RecoverProviderPaymentOutcomeResult(
                 Queried: true,
                 Reported: false,
-                evidence.ErrorCode);
+                evidence.ErrorCode,
+                evidence.Retryable);
         }
 
         if (evidence.AmountMinor is not long verifiedAmount ||
@@ -93,7 +100,7 @@ public sealed class RecoverProviderPaymentOutcomeHandler
         var correlationId = evidence.CorrelationId ?? command.CorrelationId;
         var rawAttributes = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
         {
-            ["status"] = evidence.SourceStatus ?? evidence.NormalizedStatus.ToString().ToUpperInvariant(),
+            ["provider_status"] = evidence.SourceStatus ?? evidence.NormalizedStatus.ToString().ToUpperInvariant(),
             ["evidence_source"] = "PROVIDER_STATUS_QUERY"
         };
 
@@ -122,7 +129,7 @@ public sealed class RecoverProviderPaymentOutcomeHandler
             evidence.ProviderSessionId,
             correlationId);
 
-        return new RecoverProviderPaymentOutcomeResult(Queried: true, Reported: true, ErrorCode: null);
+        return new RecoverProviderPaymentOutcomeResult(Queried: true, Reported: true, ErrorCode: null, Retryable: false);
     }
 
     private static string BuildIdempotencyKey(Abstractions.Providers.ProviderStatusQueryResult evidence) =>
@@ -139,7 +146,8 @@ public sealed record RecoverProviderPaymentOutcomeCommand(
 public sealed record RecoverProviderPaymentOutcomeResult(
     bool Queried,
     bool Reported,
-    string? ErrorCode)
+    string? ErrorCode,
+    bool Retryable = false)
 {
     public static RecoverProviderPaymentOutcomeResult Rejected(string errorCode, bool queried = false) =>
         new(queried, Reported: false, errorCode);
