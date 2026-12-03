@@ -842,16 +842,11 @@ export function App() {
     const recoveredCorrelationId = qrPaymentPresentation?.correlationId ??
       activePaymentAttempt?.correlationId ??
       status.correlationId;
+    const paymentStatusKind = classifyPaymentStatus(status.paymentStatus);
+    const reportedRecoveryState = status.recoveryState?.trim().toUpperCase();
+    const recoveredState = reportedRecoveryState ||
+      (paymentStatusKind === "expired" ? "EXPIRED" : "RECONCILIATION_REQUIRED");
     const resumeUrl = getResumeUrl(status.handoff);
-    if (resumeUrl) {
-      setActivePaymentAttempt(null);
-      setQrPaymentPresentation(null);
-      setError("");
-      setStage("REDIRECTING");
-      rememberPaymentAttemptForResume(recoveredPaymentAttemptId, recoveredCorrelationId);
-      redirectToProviderCheckout(resumeUrl);
-      return;
-    }
 
     setResolvedSession((current) => ({
       ...(current ?? {}),
@@ -874,14 +869,28 @@ export function App() {
 
     rememberPaymentAttemptForResume(recoveredPaymentAttemptId, recoveredCorrelationId);
     setError("");
-    if (isPaidStatus(status.paymentStatus) || isQrPaymentHandoff(status.handoff)) {
+    if (paymentStatusKind === "confirmed") {
       setActivePaymentAttempt(null);
       setQrPaymentPresentation(presentation);
       setStage("HANDOFF_READY");
       return;
     }
 
-    const recoveredState = status.recoveryState?.trim().toUpperCase() || "RECONCILIATION_REQUIRED";
+    if (isQrPaymentHandoff(status.handoff)) {
+      setActivePaymentAttempt(null);
+      setQrPaymentPresentation(presentation);
+      setStage("HANDOFF_READY");
+      return;
+    }
+
+    if (resumeUrl && paymentStatusKind === "pending" && recoveredState === "NONE") {
+      setActivePaymentAttempt(null);
+      setQrPaymentPresentation(null);
+      setStage("REDIRECTING");
+      redirectToProviderCheckout(resumeUrl);
+      return;
+    }
+
     setQrPaymentPresentation(null);
     setActivePaymentAttempt((current) => ({
       kind: "active-payment-attempt",
@@ -895,7 +904,7 @@ export function App() {
       paymentAttemptId: recoveredPaymentAttemptId,
       providerSessionId: current?.providerSessionId,
       status: status.paymentStatus ?? current?.status,
-      handoff: status.handoff,
+      handoff: null,
       paymentMethod: status.paymentMethod ?? current?.paymentMethod,
       selectedProviderCode: status.selectedProviderCode ?? current?.selectedProviderCode,
       fallbackProviderCode: current?.fallbackProviderCode,

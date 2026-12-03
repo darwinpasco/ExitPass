@@ -3508,7 +3508,10 @@ describe("ExitPass WebPay UI", () => {
         correlationId: aubHandoffRejected.correlationId,
         selectedProviderCode: "AUB",
         paymentStatus: "PENDING_PROVIDER",
-        handoff: null,
+        handoff: {
+          type: "Redirect",
+          resumePaymentUrl: "https://payments.test/blocked-aub-order"
+        },
         recoveryState: "RECONCILIATION_REQUIRED",
         replacementAllowed: false
       }
@@ -3521,6 +3524,8 @@ describe("ExitPass WebPay UI", () => {
     expect(await screen.findByText(/could not be confirmed safely/i)).toBeInTheDocument();
     await userEvent.click(screen.getByRole("button", { name: /^check status$/i }));
     expect(await screen.findByText(/existing payment is being checked/i)).toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: /continue existing payment/i })).not.toBeInTheDocument();
+    expect(providerCheckoutMocks.redirect).not.toHaveBeenCalled();
     expect(screen.queryByRole("button", { name: /replacement/i })).not.toBeInTheDocument();
     expect(await screen.findByText(formatCustomerSupportReference(aubHandoffRejected.correlationId)!)).toBeInTheDocument();
     expect(routeCalls(fetchMock, "/v1/webpay/payment-intents")).toHaveLength(1);
@@ -3529,7 +3534,8 @@ describe("ExitPass WebPay UI", () => {
     expect(fetchMock.mock.calls.every(([url]) => String(url).startsWith("/v1/webpay/"))).toBe(true);
   });
 
-  it("WebPay_WhenRecordedHandoffStatusIsPaid_ReusesInvoiceAndExitCompletion", async () => {
+  it.each(["Paid", "CONFIRMED"])("WebPay_WhenRecordedHandoffStatusIs%s_WithRetainedRedirect_ReusesInvoiceAndExitCompletionWithoutRedirecting", async (paymentStatus) => {
+    const retainedCheckoutUrl = "https://payments.test/already-paid-order";
     const fetchMock = stubWebPayFetch({
       intentOk: false,
       intentStatus: 409,
@@ -3539,8 +3545,11 @@ describe("ExitPass WebPay UI", () => {
         paymentAttemptId: payMongoReconciliationRequired.paymentAttemptId,
         correlationId: payMongoReconciliationRequired.correlationId,
         selectedProviderCode: "PAYMONGO",
-        paymentStatus: "Paid",
-        handoff: null,
+        paymentStatus,
+        handoff: {
+          type: "Redirect",
+          resumePaymentUrl: retainedCheckoutUrl
+        },
         recoveryState: "NONE",
         replacementAllowed: false
       }
@@ -3554,8 +3563,50 @@ describe("ExitPass WebPay UI", () => {
     expect(await screen.findByRole("heading", { name: /^payment confirmation$/i })).toBeInTheDocument();
     expect(await screen.findByLabelText("Printable Sales Invoice")).toHaveTextContent("SI-20260523-000001");
     expect(screen.getByRole("heading", { name: /^exit instruction$/i })).toBeInTheDocument();
+    expect(providerCheckoutMocks.redirect).not.toHaveBeenCalled();
     expect(routeCalls(fetchMock, "/v1/webpay/payment-intents")).toHaveLength(1);
     expect(routeCalls(fetchMock, "/receipt-presentation")).toHaveLength(1);
+  });
+
+  it("WebPay_WhenRecordedHandoffIsExpiredAndReplacementAuthorized_WithRetainedRedirect_RevalidatesBeforeReplacement", async () => {
+    const fetchMock = stubWebPayFetch({
+      intentOk: false,
+      intentStatus: 409,
+      intentPayload: payMongoReconciliationRequired,
+      paymentStatusPayload: {
+        ...successResponse,
+        paymentAttemptId: payMongoReconciliationRequired.paymentAttemptId,
+        correlationId: payMongoReconciliationRequired.correlationId,
+        selectedProviderCode: "PAYMONGO",
+        paymentStatus: "EXPIRED",
+        handoff: {
+          type: "Redirect",
+          resumePaymentUrl: "https://payments.test/expired-order"
+        },
+        recoveryState: "EXPIRED",
+        replacementAllowed: true
+      }
+    });
+
+    render(<App />);
+    await resolveTicket("TICKET-PAYMONGO-EXPIRED");
+    await continueToPayment();
+    await userEvent.click(await screen.findByRole("button", { name: /^check status$/i }));
+
+    expect(await screen.findByRole("button", { name: /recheck before replacement/i })).toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: /continue existing payment/i })).not.toBeInTheDocument();
+    expect(providerCheckoutMocks.redirect).not.toHaveBeenCalled();
+    expect(routeCalls(fetchMock, "/v1/webpay/payment-intents")).toHaveLength(1);
+
+    await userEvent.click(screen.getByRole("button", { name: /recheck before replacement/i }));
+    expect(screen.getByRole("alert")).toHaveTextContent(/recheck the parking session and current amount/i);
+    expect(routeCalls(fetchMock, "/v1/webpay/parking-session")).toHaveLength(1);
+    expect(routeCalls(fetchMock, "/v1/webpay/payment-intents")).toHaveLength(1);
+
+    await userEvent.click(screen.getByRole("button", { name: /^continue$/i }));
+    await waitFor(() => expect(routeCalls(fetchMock, "/v1/webpay/parking-session")).toHaveLength(2));
+    expect(routeCalls(fetchMock, "/v1/webpay/payment-intents")).toHaveLength(1);
+    expect(providerCheckoutMocks.redirect).not.toHaveBeenCalled();
   });
 
   it.each([
