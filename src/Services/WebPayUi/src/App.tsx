@@ -295,8 +295,13 @@ export function App() {
     return <WebPayReturnPage mode={returnPageMode} />;
   }
 
-  function handleQrDecoded(value: string) {
+  function invalidateActivePaymentStatusOwnership() {
     activePaymentStatusGeneration.current += 1;
+    setIsCheckingActivePayment(false);
+  }
+
+  function handleQrDecoded(value: string) {
+    invalidateActivePaymentStatusOwnership();
     pendingEvidenceDecision.current = null;
     statutoryApplicationAttemptedDecisionIds.current.clear();
     statutorySessionGeneration.current += 1;
@@ -329,7 +334,7 @@ export function App() {
   }
 
   function clearLookupState() {
-    activePaymentStatusGeneration.current += 1;
+    invalidateActivePaymentStatusOwnership();
     pendingEvidenceDecision.current = null;
     statutoryApplicationAttemptedDecisionIds.current.clear();
     statutorySessionGeneration.current += 1;
@@ -480,7 +485,7 @@ export function App() {
   }
 
   async function handleResolveParkingSession() {
-    activePaymentStatusGeneration.current += 1;
+    invalidateActivePaymentStatusOwnership();
     const sessionGeneration = statutorySessionGeneration.current + 1;
     statutorySessionGeneration.current = sessionGeneration;
     setError("");
@@ -940,7 +945,7 @@ export function App() {
   }
 
   function handleQrReplacementRequested() {
-    activePaymentStatusGeneration.current += 1;
+    invalidateActivePaymentStatusOwnership();
     setQrPaymentPresentation(null);
     setResult(null);
     setActivePaymentAttempt(null);
