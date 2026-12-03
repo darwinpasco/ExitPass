@@ -46,6 +46,8 @@ public sealed class AubQrphPaymentAdapterTests
 
         Assert.Equal("AUB_QRPH_INITIATION_FAILED", exception.ErrorCode);
         Assert.Equal(ProviderPaymentInitiationFailureClassification.SecurityOrConfiguration, exception.Classification);
+        Assert.Equal("AUB_QRPH_MERCHANT_ORDER_NOT_RESERVED", exception.ProviderDiagnosticCode);
+        Assert.Equal("CREATE", exception.ProviderFailureStage);
         Assert.DoesNotContain("merchant_order_reference", exception.Message, StringComparison.OrdinalIgnoreCase);
         Assert.Equal(0, transport.CallCount);
     }
@@ -131,6 +133,29 @@ public sealed class AubQrphPaymentAdapterTests
 
         Assert.Equal(ProviderPaymentInitiationFailureClassification.DispatchUncertain, exception.Classification);
         Assert.Equal("AUB_QRPH_INITIATION_FAILED", exception.ErrorCode);
+    }
+
+    [Fact]
+    public async Task CreatePaymentSessionAsync_WhenSignedBusinessResponseIsRejected_PreservesSafeInternalDiagnostic()
+    {
+        using var fixture = new AubQrphTestFixture();
+        var response = fixture.SignProviderFields(new Dictionary<string, string?>
+        {
+            ["status"] = "0",
+            ["result_code"] = "ORDER_AUTHORIZATION_MISSING",
+            ["mch_id"] = fixture.Options.MerchantId,
+            ["out_trade_no"] = "EP_ORDER_0001"
+        });
+        var adapter = CreateAdapter(fixture, (_, _) => CapturingHandler.Xml(response));
+
+        var exception = await Assert.ThrowsAsync<ProviderPaymentInitiationException>(() =>
+            adapter.CreatePaymentSessionAsync(CreateCommand(), CancellationToken.None));
+
+        Assert.Equal("AUB_QRPH_INITIATION_FAILED", exception.ErrorCode);
+        Assert.Equal(ProviderPaymentInitiationFailureClassification.SecurityOrConfiguration, exception.Classification);
+        Assert.Equal("AUB_QRPH_BUSINESS_REJECTED", exception.ProviderDiagnosticCode);
+        Assert.Equal("CREATE", exception.ProviderFailureStage);
+        Assert.DoesNotContain("ORDER_AUTHORIZATION_MISSING", exception.Message, StringComparison.Ordinal);
     }
 
     [Theory]

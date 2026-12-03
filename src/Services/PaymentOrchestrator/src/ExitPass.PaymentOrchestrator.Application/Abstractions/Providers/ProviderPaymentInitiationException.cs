@@ -10,16 +10,31 @@ public sealed class ProviderPaymentInitiationException : Exception
     public ProviderPaymentInitiationException(
         string errorCode,
         string message,
-        ProviderPaymentInitiationFailureClassification classification)
+        ProviderPaymentInitiationFailureClassification classification,
+        string? providerDiagnosticCode = null,
+        string? providerFailureStage = null)
         : base(message)
     {
         ErrorCode = errorCode;
         Classification = classification;
+        ProviderDiagnosticCode = providerDiagnosticCode;
+        ProviderFailureStage = providerFailureStage;
     }
 
     public string ErrorCode { get; }
 
     public ProviderPaymentInitiationFailureClassification Classification { get; }
+
+    /// <summary>
+    /// Gets an optional safe, provider-specific diagnostic code for internal telemetry.
+    /// This value must never contain provider payloads, credentials, or secret paths.
+    /// </summary>
+    public string? ProviderDiagnosticCode { get; }
+
+    /// <summary>
+    /// Gets an optional bounded operation stage for internal telemetry.
+    /// </summary>
+    public string? ProviderFailureStage { get; }
 }
 
 /// <summary>

@@ -105,7 +105,9 @@ public sealed class AubQrphPaymentAdapter : IPaymentProviderAdapter, IProviderSt
             throw new ProviderPaymentInitiationException(
                 "AUB_QRPH_INITIATION_FAILED",
                 SafeInitiationFailureMessage(exception.Classification),
-                MapInitiationFailureClassification(exception.Classification));
+                MapInitiationFailureClassification(exception.Classification),
+                providerDiagnosticCode: exception.Code,
+                providerFailureStage: "CREATE");
         }
     }
 

@@ -212,6 +212,32 @@ public sealed class WebPayPaymentIntentHandlerTests
     }
 
     [Fact]
+    public async Task WebPayPaymentIntent_WhenAubPrimaryFailsConclusivelyAndPayMongoFallbackIsDisabled_CreatesNoSecondaryOrder()
+    {
+        var fixture = CreateFixture("QRPH", "AUB", fallbackProvider: null);
+        fixture.Handoff.EnqueueException(new ProviderSessionInitiationPendingException(
+            "PAYMENT_PROVIDER_UNAVAILABLE",
+            "The selected payment provider is unavailable before dispatch.",
+            retryable: true,
+            PaymentAttemptId,
+            "FAILED",
+            ProviderPaymentInitiationFailureClassification.ConclusivePreDispatchUnavailable));
+
+        var result = await fixture.Sut.HandleAsync(DefaultRequest("QRPH"), CancellationToken.None);
+
+        Assert.False(result.Succeeded);
+        Assert.Equal(503, result.Error!.StatusCode);
+        Assert.Equal("PAYMENT_PROVIDER_UNAVAILABLE_BEFORE_DISPATCH", result.Error.ErrorCode);
+        Assert.Equal("AUB", result.Error.SelectedProviderCode);
+        Assert.Null(result.Error.FallbackProviderCode);
+        Assert.Single(fixture.Handoff.CapturedRequests);
+        Assert.Equal("AUB", fixture.Handoff.CapturedRequests[0].ProviderCode);
+        Assert.Equal(0, fixture.CentralPms.FinalizePaymentAttemptCallCount);
+        Assert.Single(fixture.CentralPms.CapturedPaymentProviders);
+        Assert.Equal("AUB_QRPH", fixture.CentralPms.CapturedPaymentProviders[0]);
+    }
+
+    [Fact]
     public async Task WebPayPaymentIntent_WhenPrimaryCreateResponseIsLost_DoesNotCreateSecondaryOrder()
     {
         var fixture = CreateFixture("QRPH", "PAYMONGO", "AUB");
