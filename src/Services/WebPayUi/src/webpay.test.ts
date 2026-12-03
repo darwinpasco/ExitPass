@@ -989,6 +989,90 @@ describe("WebPay QR and payment intent helpers", () => {
       });
   });
 
+  it("WebPay_WhenPayMongoHandoffRequiresReconciliation_PreservesTheRecordedAttempt", async () => {
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: false,
+      status: 409,
+      json: async () => ({
+        errorCode: "PAYMENT_PROVIDER_HANDOFF_RECONCILIATION_REQUIRED",
+        message: "A previous provider order may still be collectible.",
+        retryable: true,
+        correlationId: "77777777-7777-7777-7777-777777777777",
+        parkingSessionId: "55555555-5555-5555-5555-555555555555",
+        paymentAttemptId: "fb063100-1111-4111-8111-111111111111",
+        status: "DISPATCHING",
+        handoff: null,
+        paymentMethod: "QRPH",
+        selectedProviderCode: "PAYMONGO",
+        fallbackProviderCode: "AUB",
+        providerProduct: "PAYMONGO_CHECKOUT",
+        amountMinorUnits: 12500,
+        currency: "PHP"
+      })
+    });
+
+    await expect(createPaymentIntent(
+      { ticketReference: "TICKET-001", paymentMethod: "QRPH", vendorSystemId: "HIKCENTRAL" },
+      fetchMock as never
+    )).rejects.toMatchObject({
+      name: "ActivePaymentAttemptError",
+      activePaymentAttempt: {
+        errorCode: "PAYMENT_PROVIDER_HANDOFF_RECONCILIATION_REQUIRED",
+        retryable: true,
+        paymentAttemptId: "fb063100-1111-4111-8111-111111111111",
+        selectedProviderCode: "PAYMONGO",
+        fallbackProviderCode: "AUB",
+        providerProduct: "PAYMONGO_CHECKOUT",
+        recoveryState: "RECONCILIATION_REQUIRED",
+        replacementAllowed: undefined,
+        handoff: null,
+        amountMinorUnits: 12500,
+        currency: "PHP"
+      }
+    });
+  });
+
+  it("WebPay_WhenAubHandoffIsRejectedNonRetryably_PreservesTheRecordedAttemptWithoutReplacement", async () => {
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: false,
+      status: 409,
+      json: async () => ({
+        errorCode: "PAYMENT_PROVIDER_HANDOFF_REJECTED",
+        message: "The provider handoff could not be accepted safely.",
+        retryable: false,
+        correlationId: "88888888-8888-4888-8888-888888888888",
+        parkingSessionId: "55555555-5555-5555-5555-555555555555",
+        paymentAttemptId: "cd8efd00-2222-4222-8222-222222222222",
+        status: "DISPATCHING",
+        handoff: null,
+        paymentMethod: "QRPH",
+        selectedProviderCode: "AUB",
+        fallbackProviderCode: "PAYMONGO",
+        providerProduct: "AUB_QRPH_DEV",
+        amountMinorUnits: 12500,
+        currency: "PHP"
+      })
+    });
+
+    await expect(createPaymentIntent(
+      { ticketReference: "TICKET-001", paymentMethod: "QRPH", vendorSystemId: "HIKCENTRAL" },
+      fetchMock as never
+    )).rejects.toMatchObject({
+      name: "ActivePaymentAttemptError",
+      activePaymentAttempt: {
+        errorCode: "PAYMENT_PROVIDER_HANDOFF_REJECTED",
+        retryable: false,
+        paymentAttemptId: "cd8efd00-2222-4222-8222-222222222222",
+        selectedProviderCode: "AUB",
+        fallbackProviderCode: "PAYMONGO",
+        providerProduct: "AUB_QRPH_DEV",
+        recoveryState: "UNAVAILABLE",
+        replacementAllowed: undefined,
+        handoff: null
+      }
+    });
+  });
+
   it("WebPay_WhenActivePaymentAttemptIncludesResumeUrl_MapsHandoffAndSupportFields", async () => {
     const fetchMock = vi.fn().mockResolvedValue({
       ok: false,

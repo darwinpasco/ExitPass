@@ -101,6 +101,40 @@ const activePaymentAttemptConflict = {
   correlationId: "77777777-7777-7777-7777-777777777777"
 };
 
+const payMongoReconciliationRequired = {
+  errorCode: "PAYMENT_PROVIDER_HANDOFF_RECONCILIATION_REQUIRED",
+  message: "A previous provider order may still be collectible.",
+  retryable: true,
+  correlationId: "77777777-7777-7777-7777-777777777777",
+  parkingSessionId: "55555555-5555-5555-5555-555555555555",
+  paymentAttemptId: "fb063100-1111-4111-8111-111111111111",
+  status: "DISPATCHING",
+  handoff: null,
+  paymentMethod: "QRPH",
+  amountMinorUnits: 12500,
+  currency: "PHP",
+  selectedProviderCode: "PAYMONGO",
+  fallbackProviderCode: "AUB",
+  providerProduct: "PAYMONGO_CHECKOUT"
+};
+
+const aubHandoffRejected = {
+  errorCode: "PAYMENT_PROVIDER_HANDOFF_REJECTED",
+  message: "The provider handoff could not be accepted safely.",
+  retryable: false,
+  correlationId: "88888888-8888-4888-8888-888888888888",
+  parkingSessionId: "55555555-5555-5555-5555-555555555555",
+  paymentAttemptId: "cd8efd00-2222-4222-8222-222222222222",
+  status: "DISPATCHING",
+  handoff: null,
+  paymentMethod: "QRPH",
+  amountMinorUnits: 12500,
+  currency: "PHP",
+  selectedProviderCode: "AUB",
+  fallbackProviderCode: "PAYMONGO",
+  providerProduct: "AUB_QRPH_DEV"
+};
+
 function stubWebPayFetch(options?: {
   resolvePayload?: unknown;
   resolvePayloads?: unknown[];
@@ -3424,6 +3458,345 @@ describe("ExitPass WebPay UI", () => {
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
     expect(routeCalls(fetchMock, "/v1/webpay/parking-session")).toHaveLength(1);
     expect(routeCalls(fetchMock, "/v1/webpay/payment-intents")).toHaveLength(1);
+  });
+
+  it("WebPay_WhenPayMongoHandoffRequiresReconciliation_CheckStatusResumesTheSameRedirectOrder", async () => {
+    const fetchMock = stubWebPayFetch({
+      intentOk: false,
+      intentStatus: 409,
+      intentPayload: payMongoReconciliationRequired,
+      paymentStatusPayload: {
+        ...successResponse,
+        paymentAttemptId: payMongoReconciliationRequired.paymentAttemptId,
+        correlationId: payMongoReconciliationRequired.correlationId,
+        selectedProviderCode: "PAYMONGO",
+        paymentStatus: "PENDING_PROVIDER",
+        handoff: {
+          type: "Redirect",
+          resumePaymentUrl: "https://payments.test/paymongo-existing-order"
+        },
+        recoveryState: "NONE",
+        replacementAllowed: false
+      }
+    });
+
+    render(<App />);
+    await resolveTicket("TICKET-PAYMONGO-RECOVERY");
+    await continueToPayment();
+
+    expect(await screen.findByRole("heading", { name: /payment already started/i })).toBeInTheDocument();
+    expect(screen.getByText(/may still be processing/i)).toBeInTheDocument();
+    expect(window.location.search).toContain(`paymentAttemptId=${payMongoReconciliationRequired.paymentAttemptId}`);
+    await userEvent.click(screen.getByRole("button", { name: /^check status$/i }));
+
+    await waitFor(() => expect(providerCheckoutMocks.redirect).toHaveBeenCalledWith(
+      "https://payments.test/paymongo-existing-order"
+    ));
+    expect(routeCalls(fetchMock, `/v1/webpay/payment-attempts/${payMongoReconciliationRequired.paymentAttemptId}/status`))
+      .toHaveLength(1);
+    expect(routeCalls(fetchMock, "/v1/webpay/payment-intents")).toHaveLength(1);
+  });
+
+  it("WebPay_WhenAubHandoffWasRejected_KeepsTheRecordedAttemptBlockedWithoutAnotherProviderOrder", async () => {
+    const fetchMock = stubWebPayFetch({
+      intentOk: false,
+      intentStatus: 409,
+      intentPayload: aubHandoffRejected,
+      paymentStatusPayload: {
+        ...successResponse,
+        paymentAttemptId: aubHandoffRejected.paymentAttemptId,
+        correlationId: aubHandoffRejected.correlationId,
+        selectedProviderCode: "AUB",
+        paymentStatus: "PENDING_PROVIDER",
+        handoff: {
+          type: "Redirect",
+          resumePaymentUrl: "https://payments.test/blocked-aub-order"
+        },
+        recoveryState: "RECONCILIATION_REQUIRED",
+        replacementAllowed: false
+      }
+    });
+
+    render(<App />);
+    await resolveTicket("TICKET-AUB-REJECTED");
+    await continueToPayment();
+
+    expect(await screen.findByText(/could not be confirmed safely/i)).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: /^check status$/i }));
+    expect(await screen.findByText(/existing payment is being checked/i)).toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: /continue existing payment/i })).not.toBeInTheDocument();
+    expect(providerCheckoutMocks.redirect).not.toHaveBeenCalled();
+    expect(screen.queryByRole("button", { name: /replacement/i })).not.toBeInTheDocument();
+    expect(await screen.findByText(formatCustomerSupportReference(aubHandoffRejected.correlationId)!)).toBeInTheDocument();
+    expect(routeCalls(fetchMock, "/v1/webpay/payment-intents")).toHaveLength(1);
+    expect(routeCalls(fetchMock, `/v1/webpay/payment-attempts/${aubHandoffRejected.paymentAttemptId}/status`))
+      .toHaveLength(1);
+    expect(fetchMock.mock.calls.every(([url]) => String(url).startsWith("/v1/webpay/"))).toBe(true);
+  });
+
+  it.each(["Paid", "CONFIRMED"])("WebPay_WhenRecordedHandoffStatusIs%s_WithRetainedRedirect_ReusesInvoiceAndExitCompletionWithoutRedirecting", async (paymentStatus) => {
+    const retainedCheckoutUrl = "https://payments.test/already-paid-order";
+    const fetchMock = stubWebPayFetch({
+      intentOk: false,
+      intentStatus: 409,
+      intentPayload: payMongoReconciliationRequired,
+      paymentStatusPayload: {
+        ...successResponse,
+        paymentAttemptId: payMongoReconciliationRequired.paymentAttemptId,
+        correlationId: payMongoReconciliationRequired.correlationId,
+        selectedProviderCode: "PAYMONGO",
+        paymentStatus,
+        handoff: {
+          type: "Redirect",
+          resumePaymentUrl: retainedCheckoutUrl
+        },
+        recoveryState: "NONE",
+        replacementAllowed: false
+      }
+    });
+
+    render(<App />);
+    await resolveTicket("TICKET-PAYMONGO-PAID");
+    await continueToPayment();
+    await userEvent.click(await screen.findByRole("button", { name: /^check status$/i }));
+
+    expect(await screen.findByRole("heading", { name: /^payment confirmation$/i })).toBeInTheDocument();
+    expect(await screen.findByLabelText("Printable Sales Invoice")).toHaveTextContent("SI-20260523-000001");
+    expect(screen.getByRole("heading", { name: /^exit instruction$/i })).toBeInTheDocument();
+    expect(providerCheckoutMocks.redirect).not.toHaveBeenCalled();
+    expect(routeCalls(fetchMock, "/v1/webpay/payment-intents")).toHaveLength(1);
+    expect(routeCalls(fetchMock, "/receipt-presentation")).toHaveLength(1);
+  });
+
+  it("WebPay_WhenRecordedHandoffIsExpiredAndReplacementAuthorized_WithRetainedRedirect_RevalidatesBeforeReplacement", async () => {
+    const fetchMock = stubWebPayFetch({
+      intentOk: false,
+      intentStatus: 409,
+      intentPayload: payMongoReconciliationRequired,
+      paymentStatusPayload: {
+        ...successResponse,
+        paymentAttemptId: payMongoReconciliationRequired.paymentAttemptId,
+        correlationId: payMongoReconciliationRequired.correlationId,
+        selectedProviderCode: "PAYMONGO",
+        paymentStatus: "EXPIRED",
+        handoff: {
+          type: "Redirect",
+          resumePaymentUrl: "https://payments.test/expired-order"
+        },
+        recoveryState: "EXPIRED",
+        replacementAllowed: true
+      }
+    });
+
+    render(<App />);
+    await resolveTicket("TICKET-PAYMONGO-EXPIRED");
+    await continueToPayment();
+    await userEvent.click(await screen.findByRole("button", { name: /^check status$/i }));
+
+    expect(await screen.findByRole("button", { name: /recheck before replacement/i })).toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: /continue existing payment/i })).not.toBeInTheDocument();
+    expect(providerCheckoutMocks.redirect).not.toHaveBeenCalled();
+    expect(routeCalls(fetchMock, "/v1/webpay/payment-intents")).toHaveLength(1);
+
+    await userEvent.click(screen.getByRole("button", { name: /recheck before replacement/i }));
+    expect(screen.getByRole("alert")).toHaveTextContent(/recheck the parking session and current amount/i);
+    expect(routeCalls(fetchMock, "/v1/webpay/parking-session")).toHaveLength(1);
+    expect(routeCalls(fetchMock, "/v1/webpay/payment-intents")).toHaveLength(1);
+
+    await userEvent.click(screen.getByRole("button", { name: /^continue$/i }));
+    await waitFor(() => expect(routeCalls(fetchMock, "/v1/webpay/parking-session")).toHaveLength(2));
+    expect(routeCalls(fetchMock, "/v1/webpay/payment-intents")).toHaveLength(1);
+    expect(providerCheckoutMocks.redirect).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["missing", undefined],
+    ["invalid", "not-a-payment-attempt-id"]
+  ])("WebPay_WhenRecordedHandoffHas%sAttemptId_ShowsSafeGuidanceWithoutAStatusOrCreateRetry", async (_case, paymentAttemptId) => {
+    const fetchMock = stubWebPayFetch({
+      intentOk: false,
+      intentStatus: 409,
+      intentPayload: { ...aubHandoffRejected, paymentAttemptId }
+    });
+
+    render(<App />);
+    await resolveTicket(`TICKET-${_case.toUpperCase()}-ATTEMPT`);
+    await continueToPayment();
+    await userEvent.click(await screen.findByRole("button", { name: /^check status$/i }));
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(/reference is missing or invalid/i);
+    expect(routeCalls(fetchMock, "/status")).toHaveLength(0);
+    expect(routeCalls(fetchMock, "/v1/webpay/payment-intents")).toHaveLength(1);
+  });
+
+  it("WebPay_WhenRecordedStatusRequestCompletesAfterLookupChange_IgnoresTheLateResult", async () => {
+    type MockStatusResponse = { ok: boolean; status: number; json: () => Promise<unknown> };
+    let resolveStatus!: (value: MockStatusResponse) => void;
+    const deferredStatus = new Promise<MockStatusResponse>((resolve) => {
+      resolveStatus = resolve;
+    });
+    const nextSession = {
+      ...successResponse,
+      parkingSessionId: "99999999-9999-4999-8999-999999999999",
+      ticketReference: "TICKET-NEW-RECOVERY",
+      amountMinorUnits: 7700,
+      paymentStatus: "Not Started"
+    };
+    const fetchMock = stubWebPayFetch({
+      resolvePayloads: [successResponse, nextSession],
+      intentOk: false,
+      intentStatus: 409,
+      intentPayload: aubHandoffRejected
+    });
+    const originalFetch = fetchMock.getMockImplementation()!;
+    fetchMock.mockImplementation((url: string, init?: RequestInit) =>
+      url.includes(`/v1/webpay/payment-attempts/${aubHandoffRejected.paymentAttemptId}/status`)
+        ? deferredStatus
+        : originalFetch(url, init));
+
+    render(<App />);
+    await resolveTicket("TICKET-OLD-RECOVERY");
+    await continueToPayment();
+    const checkStatus = await screen.findByRole("button", { name: /^check status$/i });
+    await userEvent.click(checkStatus);
+    await userEvent.click(checkStatus);
+    expect(routeCalls(fetchMock, `/v1/webpay/payment-attempts/${aubHandoffRejected.paymentAttemptId}/status`))
+      .toHaveLength(1);
+
+    const ticketInput = await selectTicketInput();
+    await userEvent.clear(ticketInput);
+    await userEvent.type(ticketInput, "TICKET-NEW-RECOVERY");
+    await userEvent.click(screen.getByRole("button", { name: /^continue$/i }));
+    expect((await screen.findAllByText("77.00")).length).toBeGreaterThan(0);
+
+    resolveStatus({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        ...successResponse,
+        paymentAttemptId: aubHandoffRejected.paymentAttemptId,
+        paymentStatus: "Paid"
+      })
+    });
+    await waitFor(() => expect(screen.getByText("TICKET-NEW-RECOVERY")).toBeInTheDocument());
+    expect(screen.queryByRole("heading", { name: /^payment confirmation$/i })).not.toBeInTheDocument();
+    expect(routeCalls(fetchMock, "/v1/webpay/payment-intents")).toHaveLength(1);
+  });
+
+  it("WebPay_WhenOldStatusRequestIsInvalidated_NewAttemptRemainsCheckableAndKeepsItsRequestOwnership", async () => {
+    type MockStatusResponse = { ok: boolean; status: number; json: () => Promise<unknown> };
+    let resolveOldStatus!: (value: MockStatusResponse) => void;
+    let resolveNewStatus!: (value: MockStatusResponse) => void;
+    const oldStatus = new Promise<MockStatusResponse>((resolve) => {
+      resolveOldStatus = resolve;
+    });
+    const newStatus = new Promise<MockStatusResponse>((resolve) => {
+      resolveNewStatus = resolve;
+    });
+    const nextSession = {
+      ...successResponse,
+      parkingSessionId: "99999999-9999-4999-8999-999999999999",
+      ticketReference: "TICKET-NEW-OWNER",
+      amountMinorUnits: 7700,
+      paymentStatus: "Not Started"
+    };
+    const nextAttempt = {
+      ...payMongoReconciliationRequired,
+      correlationId: "66666666-6666-4666-8666-666666666666",
+      parkingSessionId: nextSession.parkingSessionId,
+      paymentAttemptId: "44444444-4444-4444-8444-444444444444",
+      ticketReference: nextSession.ticketReference
+    };
+    const fetchMock = stubWebPayFetch({
+      resolvePayloads: [successResponse, nextSession],
+      intentOk: false,
+      intentStatus: 409,
+      intentPayload: aubHandoffRejected
+    });
+    const originalFetch = fetchMock.getMockImplementation()!;
+    let intentRequestCount = 0;
+    fetchMock.mockImplementation((url: string, init?: RequestInit) => {
+      if (url.endsWith("/v1/webpay/payment-intents")) {
+        intentRequestCount += 1;
+        if (intentRequestCount === 2) {
+          return Promise.resolve({
+            ok: false,
+            status: 409,
+            json: async () => nextAttempt
+          });
+        }
+      }
+
+      if (url.includes(`/v1/webpay/payment-attempts/${aubHandoffRejected.paymentAttemptId}/status`)) {
+        return oldStatus;
+      }
+
+      if (url.includes(`/v1/webpay/payment-attempts/${nextAttempt.paymentAttemptId}/status`)) {
+        return newStatus;
+      }
+
+      return originalFetch(url, init);
+    });
+
+    render(<App />);
+    await resolveTicket("TICKET-OLD-OWNER");
+    await continueToPayment();
+    await userEvent.click(await screen.findByRole("button", { name: /^check status$/i }));
+    expect(screen.getByRole("button", { name: /checking status/i })).toBeDisabled();
+
+    const ticketInput = await selectTicketInput();
+    await userEvent.clear(ticketInput);
+    await userEvent.type(ticketInput, nextSession.ticketReference);
+    await userEvent.click(screen.getByRole("button", { name: /^continue$/i }));
+    expect((await screen.findAllByText("77.00")).length).toBeGreaterThan(0);
+    await continueToPayment();
+
+    const nextCheckStatus = await screen.findByRole("button", { name: /^check status$/i });
+    expect(nextCheckStatus).toBeEnabled();
+    await userEvent.click(nextCheckStatus);
+    expect(screen.getByRole("button", { name: /checking status/i })).toBeDisabled();
+
+    await act(async () => {
+      resolveOldStatus({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          ...successResponse,
+          paymentAttemptId: aubHandoffRejected.paymentAttemptId,
+          paymentStatus: "Paid"
+        })
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(screen.getByText(nextSession.ticketReference)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /checking status/i })).toBeDisabled();
+    expect(screen.queryByRole("heading", { name: /^payment confirmation$/i })).not.toBeInTheDocument();
+
+    await act(async () => {
+      resolveNewStatus({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          ...nextSession,
+          correlationId: nextAttempt.correlationId,
+          paymentAttemptId: nextAttempt.paymentAttemptId,
+          selectedProviderCode: nextAttempt.selectedProviderCode,
+          paymentMethod: "QRPH",
+          paymentStatus: "PENDING_PROVIDER",
+          handoff: null,
+          recoveryState: "RECONCILIATION_REQUIRED",
+          replacementAllowed: false
+        })
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(await screen.findByRole("button", { name: /^check status$/i })).toBeEnabled();
+    expect(screen.getByText(formatCustomerSupportReference(nextAttempt.correlationId)!)).toBeInTheDocument();
+    expect(routeCalls(fetchMock, "/v1/webpay/payment-intents")).toHaveLength(2);
   });
 
   it("WebPay_WhenActivePaymentAttemptHasHandoff_ShowsContinueExistingPayment", async () => {

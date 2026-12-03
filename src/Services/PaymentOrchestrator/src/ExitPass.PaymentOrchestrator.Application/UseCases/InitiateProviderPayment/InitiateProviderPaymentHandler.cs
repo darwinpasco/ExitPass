@@ -155,12 +155,14 @@ public sealed class InitiateProviderPaymentHandler
                     request.ProviderProduct,
                     exception.Classification.ToString());
                 _logger.LogWarning(
-                    "Provider create failed with a controlled classification. PaymentAttemptId {PaymentAttemptId}, ProviderCode {ProviderCode}, ProviderProduct {ProviderProduct}, Classification {Classification}, ErrorCode {ErrorCode}",
+                    "Provider create failed with a controlled classification. PaymentAttemptId {PaymentAttemptId}, ProviderCode {ProviderCode}, ProviderProduct {ProviderProduct}, Classification {Classification}, ErrorCode {ErrorCode}, ProviderDiagnosticCode {ProviderDiagnosticCode}, ProviderFailureStage {ProviderFailureStage}",
                     request.PaymentAttemptId,
                     request.ProviderCode,
                     request.ProviderProduct,
                     exception.Classification,
-                    exception.ErrorCode);
+                    exception.ErrorCode,
+                    exception.ProviderDiagnosticCode,
+                    exception.ProviderFailureStage);
 
                 if (exception.Classification == ProviderPaymentInitiationFailureClassification.ConclusivePreDispatchUnavailable)
                 {
