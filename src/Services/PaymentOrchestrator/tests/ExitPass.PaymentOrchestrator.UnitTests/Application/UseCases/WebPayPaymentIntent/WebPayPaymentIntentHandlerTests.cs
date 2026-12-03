@@ -214,7 +214,13 @@ public sealed class WebPayPaymentIntentHandlerTests
     [Fact]
     public async Task WebPayPaymentIntent_WhenAubPrimaryFailsConclusivelyAndPayMongoFallbackIsDisabled_CreatesNoSecondaryOrder()
     {
-        var fixture = CreateFixture("QRPH", "AUB", fallbackProvider: null);
+        var availability = new FakePreDispatchAvailabilityResolver();
+        availability.SetUnavailable("PAYMONGO", "PAYMONGO_DISABLED_FOR_TEST");
+        var fixture = CreateFixture(
+            "QRPH",
+            "AUB",
+            "PAYMONGO",
+            preDispatchAvailabilityResolver: availability);
         fixture.Handoff.EnqueueException(new ProviderSessionInitiationPendingException(
             "PAYMENT_PROVIDER_UNAVAILABLE",
             "The selected payment provider is unavailable before dispatch.",
@@ -229,12 +235,17 @@ public sealed class WebPayPaymentIntentHandlerTests
         Assert.Equal(503, result.Error!.StatusCode);
         Assert.Equal("PAYMENT_PROVIDER_UNAVAILABLE_BEFORE_DISPATCH", result.Error.ErrorCode);
         Assert.Equal("AUB", result.Error.SelectedProviderCode);
-        Assert.Null(result.Error.FallbackProviderCode);
+        Assert.Equal("PAYMONGO", result.Error.FallbackProviderCode);
         Assert.Single(fixture.Handoff.CapturedRequests);
         Assert.Equal("AUB", fixture.Handoff.CapturedRequests[0].ProviderCode);
+        Assert.Equal(1, fixture.Handoff.InitiateCallCount);
         Assert.Equal(0, fixture.CentralPms.FinalizePaymentAttemptCallCount);
+        Assert.Equal(1, fixture.CentralPms.CreatePaymentAttemptCallCount);
         Assert.Single(fixture.CentralPms.CapturedPaymentProviders);
         Assert.Equal("AUB_QRPH", fixture.CentralPms.CapturedPaymentProviders[0]);
+        Assert.Equal(
+            new[] { (ProviderCode: "AUB", PaymentMethod: "QRPH"), (ProviderCode: "PAYMONGO", PaymentMethod: "QRPH") },
+            availability.CapturedRequests);
     }
 
     [Fact]
@@ -2355,6 +2366,8 @@ public sealed class WebPayPaymentIntentHandlerTests
         private readonly Dictionary<string, ProviderPreDispatchAvailability> _results =
             new(StringComparer.OrdinalIgnoreCase);
 
+        public List<(string ProviderCode, string PaymentMethod)> CapturedRequests { get; } = [];
+
         public void SetUnavailable(string providerCode, string evidenceCode)
         {
             _results[providerCode] = ProviderPreDispatchAvailability.Unavailable(evidenceCode);
@@ -2362,6 +2375,7 @@ public sealed class WebPayPaymentIntentHandlerTests
 
         public ProviderPreDispatchAvailability Resolve(string providerCode, string paymentMethod)
         {
+            CapturedRequests.Add((providerCode, paymentMethod));
             return _results.TryGetValue(providerCode, out var result)
                 ? result
                 : ProviderPreDispatchAvailability.Available();
