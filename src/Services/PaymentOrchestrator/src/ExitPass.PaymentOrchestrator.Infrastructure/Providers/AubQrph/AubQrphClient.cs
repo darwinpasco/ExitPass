@@ -65,7 +65,7 @@ public sealed class AubQrphClient
         fields["attach"] = request.Attach;
         fields["expiration_date"] = FormatManilaTimestamp(request.ExpirationUtc);
 
-        var responseFields = await SendSignedAsync(fields, cancellationToken);
+        var responseFields = await SendSignedAsync(fields, isCreateOperation: true, cancellationToken);
         RequireResponseIdentity(responseFields);
         RequireProtocolSuccess(responseFields);
         RequireMerchant(responseFields);
@@ -134,7 +134,7 @@ public sealed class AubQrphClient
         if (!string.IsNullOrWhiteSpace(request.OutTradeNo)) fields["out_trade_no"] = request.OutTradeNo;
         if (!string.IsNullOrWhiteSpace(request.TransactionId)) fields["transaction_id"] = request.TransactionId;
 
-        var responseFields = await SendSignedAsync(fields, cancellationToken);
+        var responseFields = await SendSignedAsync(fields, isCreateOperation: false, cancellationToken);
         RequireResponseIdentity(responseFields);
         RequireProtocolSuccess(responseFields);
         RequireMerchant(responseFields);
@@ -212,7 +212,7 @@ public sealed class AubQrphClient
             fields["transaction_id"] = request.TransactionId;
         }
 
-        var responseFields = await SendSignedAsync(fields, cancellationToken);
+        var responseFields = await SendSignedAsync(fields, isCreateOperation: false, cancellationToken);
         RequireResponseIdentity(responseFields);
         var communicationStatus = RequireOne(responseFields, "status");
         if (!string.Equals(communicationStatus, "0", StringComparison.Ordinal))
@@ -322,6 +322,7 @@ public sealed class AubQrphClient
 
     private async Task<IReadOnlyDictionary<string, string>> SendSignedAsync(
         Dictionary<string, string?> fields,
+        bool isCreateOperation,
         CancellationToken cancellationToken)
     {
         fields["sign"] = _signatureService.Sign(fields);
@@ -351,9 +352,15 @@ public sealed class AubQrphClient
         catch (HttpRequestException ex) when (ex.HttpRequestError == HttpRequestError.NameResolutionError)
         {
             throw new AubQrphProtocolException(
-                "AUB_QRPH_NAME_RESOLUTION_FAILED",
-                "AUB QRPh was unavailable before a provider order could be dispatched.",
-                AubQrphFailureClassification.ConclusivePreDispatchUnavailable);
+                isCreateOperation
+                    ? "AUB_QRPH_NAME_RESOLUTION_FAILED"
+                    : "AUB_QRPH_INQUIRY_NAME_RESOLUTION_FAILED",
+                isCreateOperation
+                    ? "AUB QRPh was unavailable before a provider order could be dispatched."
+                    : "AUB QRPh inquiry could not reach the provider and remains eligible for reconciliation retry.",
+                isCreateOperation
+                    ? AubQrphFailureClassification.ConclusivePreDispatchUnavailable
+                    : AubQrphFailureClassification.DispatchUncertain);
         }
         catch (HttpRequestException)
         {

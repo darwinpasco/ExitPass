@@ -172,6 +172,22 @@ public sealed class AubQrphClientTests
     }
 
     [Fact]
+    public async Task QueryAsync_WhenNameResolutionFails_RemainsRetryableReconciliationEvidence()
+    {
+        using var fixture = new AubQrphTestFixture();
+        var handler = new ThrowingHandler(new HttpRequestException(
+            HttpRequestError.NameResolutionError,
+            "synthetic inquiry name resolution failure"));
+
+        var exception = await Assert.ThrowsAsync<AubQrphProtocolException>(() => fixture.CreateClient(handler).QueryAsync(
+            new AubQrphQueryRequest("1234567890123456", "EP_ORDER_0001", "AUB-TXN-1"),
+            CancellationToken.None));
+
+        Assert.Equal("AUB_QRPH_INQUIRY_NAME_RESOLUTION_FAILED", exception.Code);
+        Assert.Equal(AubQrphFailureClassification.DispatchUncertain, exception.Classification);
+    }
+
+    [Fact]
     public async Task CreateAsync_WhenGatewayRejectsAuthentication_DoesNotClassifyAsProviderOutage()
     {
         using var fixture = new AubQrphTestFixture();

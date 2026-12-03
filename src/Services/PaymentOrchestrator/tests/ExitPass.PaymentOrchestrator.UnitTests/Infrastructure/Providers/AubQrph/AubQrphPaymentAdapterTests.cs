@@ -158,6 +158,31 @@ public sealed class AubQrphPaymentAdapterTests
     }
 
     [Fact]
+    public async Task QueryProviderSessionStatusAsync_WhenNameResolutionFails_RemainsRetryable()
+    {
+        using var fixture = new AubQrphTestFixture();
+        var adapter = CreateAdapter(
+            fixture,
+            (_, _) => throw new HttpRequestException(
+                HttpRequestError.NameResolutionError,
+                "synthetic inquiry name resolution failure"));
+
+        var result = await adapter.QueryProviderSessionStatusAsync(
+            new ProviderStatusQueryCommand(
+                "1234567890123456",
+                "AUB-TXN-1",
+                5000,
+                "PHP",
+                Guid.NewGuid(),
+                "EP_ORDER_0001"),
+            CancellationToken.None);
+
+        Assert.False(result.ReportableToCentralPms);
+        Assert.True(result.Retryable);
+        Assert.Equal("AUB_QRPH_INQUIRY_NAME_RESOLUTION_FAILED", result.ErrorCode);
+    }
+
+    [Fact]
     public async Task QueryProviderSessionStatusAsync_WithLostCreateReservation_UsesMerchantOrderQuery()
     {
         using var fixture = new AubQrphTestFixture();

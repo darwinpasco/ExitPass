@@ -327,7 +327,7 @@ public sealed class WebPayPaymentIntentHandler
             cancellationToken);
         if (conflictingProviderSession is not null &&
             conflictingProviderSession.PaymentAttemptId != attempt.PaymentAttemptId &&
-            !IsVerifiedTerminalNonCollectible(conflictingProviderSession))
+            !IsReplacementAuthorizedByDurableEvidence(conflictingProviderSession))
         {
             return WebPayPaymentIntentResult.Failure(BuildProviderReconciliationError(
                 conflictingProviderSession,
@@ -1470,7 +1470,7 @@ public sealed class WebPayPaymentIntentHandler
 
         if (activeAttemptId is null || activeAttemptId == Guid.Empty ||
             providerSession is null ||
-            !IsVerifiedTerminalNonCollectible(providerSession))
+            !IsReplacementAuthorizedByDurableEvidence(providerSession))
         {
             return PaymentAttemptResolution.Failure(BuildActivePaymentAttemptError(
                 attempt.Error,
@@ -1483,9 +1483,10 @@ public sealed class WebPayPaymentIntentHandler
         /*
          * ExitPass v1.2 BRD 9.13 Timeout, Retry, and Duplicate Handling.
          * ExitPass v1.2 SDD 6.4 Finalize Payment and 9.2 Payments Domain.
-         * Invariant: only durable dispatch-confirmed terminal non-collectible provider evidence permits an
-         * active PaymentAttempt to be failed and replaced. Missing, uncertain, unknown, or reusable handoff
-         * evidence remains reconciliation-owned and cannot authorize a second collectible provider order.
+         * Invariant: only durable dispatch-confirmed terminal non-collectible evidence or a durable
+         * conclusive pre-dispatch failure permits an active PaymentAttempt to be failed and replaced.
+         * Missing, uncertain, unknown, or reusable handoff evidence remains reconciliation-owned and
+         * cannot authorize a second collectible provider order.
          */
         var recovery = await _centralPmsClient.FinalizePaymentAttemptAsync(
             activeAttemptId.Value,
@@ -1744,7 +1745,8 @@ public sealed class WebPayPaymentIntentHandler
             return ProviderRouteResolution.Success(route);
         }
 
-        if (!IsVerifiedTerminalNonCollectible(previous))
+        var isConclusivePreDispatchFailure = IsConclusivePreDispatchFailure(previous);
+        if (!isConclusivePreDispatchFailure && !IsVerifiedTerminalNonCollectible(previous))
         {
             if (IsReusableProviderSession(previous))
             {
@@ -1807,7 +1809,9 @@ public sealed class WebPayPaymentIntentHandler
         {
             SelectedProviderCode = route.FallbackProviderCode,
             FallbackProviderCode = null,
-            RoutingReason = "FALLBACK_PROVIDER_SELECTED_VERIFIED_NONCOLLECTIBLE",
+            RoutingReason = isConclusivePreDispatchFailure
+                ? "FALLBACK_PROVIDER_SELECTED_RUNTIME_PRE_DISPATCH_UNAVAILABLE"
+                : "FALLBACK_PROVIDER_SELECTED_VERIFIED_NONCOLLECTIBLE",
             IsFallbackEligible = false
         });
     }
@@ -1965,6 +1969,9 @@ public sealed class WebPayPaymentIntentHandler
         return string.Equals(session.DispatchState, "DISPATCH_CONFIRMED", StringComparison.Ordinal) &&
             Normalize(session.SessionStatus) is "FAILED" or "EXPIRED" or "CANCELLED";
     }
+
+    private static bool IsReplacementAuthorizedByDurableEvidence(ProviderSessionRecord session) =>
+        IsConclusivePreDispatchFailure(session) || IsVerifiedTerminalNonCollectible(session);
 
     private static bool IsConclusivePreDispatchFailure(ProviderSessionRecord session)
     {
