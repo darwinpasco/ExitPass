@@ -56,6 +56,9 @@ export function PaymentQrHandoffPanel({
   const automaticPollingControl = useRef<AutomaticPollingControl | null>(null);
   const onStatusChangeRef = useRef(onStatusChange);
 
+  const ownsStatusRequest = (ownership: StatusRequestOwnership) =>
+    requestGeneration.current === ownership.generation && requestInFlight.current === ownership;
+
   useEffect(() => {
     onStatusChangeRef.current = onStatusChange;
   }, [onStatusChange]);
@@ -156,7 +159,7 @@ export function PaymentQrHandoffPanel({
           initialPresentation.paymentAttemptId,
           initialPresentation.correlationId ?? undefined
         );
-        if (!active) {
+        if (!active || !ownsStatusRequest(ownership)) {
           return;
         }
 
@@ -170,7 +173,7 @@ export function PaymentQrHandoffPanel({
           stop();
         }
       } catch (error) {
-        if (!active) {
+        if (!active || !ownsStatusRequest(ownership)) {
           return;
         }
 
@@ -182,11 +185,9 @@ export function PaymentQrHandoffPanel({
           stop();
         }
       } finally {
-        if (requestInFlight.current === ownership) {
+        if (active && ownsStatusRequest(ownership)) {
           requestInFlight.current = null;
-          if (active) {
-            setIsChecking(false);
-          }
+          setIsChecking(false);
         }
       }
     }
@@ -197,6 +198,12 @@ export function PaymentQrHandoffPanel({
     return () => {
       active = false;
       clearTimer();
+      if (requestGeneration.current === generation) {
+        requestGeneration.current = generation + 1;
+      }
+      if (requestInFlight.current?.generation === generation) {
+        requestInFlight.current = null;
+      }
       if (automaticPollingControl.current === control) {
         automaticPollingControl.current = null;
       }
@@ -217,7 +224,7 @@ export function PaymentQrHandoffPanel({
         presentation.paymentAttemptId,
         presentation.correlationId ?? undefined
       );
-      if (requestGeneration.current !== generation) {
+      if (!ownsStatusRequest(ownership)) {
         return;
       }
 
@@ -230,14 +237,14 @@ export function PaymentQrHandoffPanel({
         automaticPollingControl.current?.stop();
       }
     } catch (error) {
-      if (requestGeneration.current !== generation) {
+      if (!ownsStatusRequest(ownership)) {
         return;
       }
 
       setStatusError(error instanceof Error ? error.message : "Payment status is temporarily unavailable.");
       automaticPollingControl.current?.rearm();
     } finally {
-      if (requestInFlight.current === ownership) {
+      if (ownsStatusRequest(ownership)) {
         requestInFlight.current = null;
         setIsChecking(false);
       }

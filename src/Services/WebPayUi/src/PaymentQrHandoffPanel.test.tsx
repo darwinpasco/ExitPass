@@ -168,6 +168,42 @@ describe("PaymentQrHandoffPanel", () => {
     expect(fetchMock).toHaveBeenCalledTimes(3);
   });
 
+  it("ignores a late manual status response after the panel unmounts", async () => {
+    let resolveManualRequest!: (value: unknown) => void;
+    const manualRequest = new Promise((resolve) => {
+      resolveManualRequest = resolve;
+    });
+    const response = (body: unknown) => ({
+      ok: true,
+      status: 200,
+      json: async () => body
+    });
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(response(statusResponse()))
+      .mockReturnValueOnce(manualRequest);
+    vi.stubGlobal("fetch", fetchMock);
+    const onStatusChange = vi.fn();
+
+    const { unmount } = render(
+      <PaymentQrHandoffPanel initialPresentation={initialPresentation} onStatusChange={onStatusChange} />
+    );
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(onStatusChange).toHaveBeenCalledTimes(1));
+    onStatusChange.mockClear();
+
+    fireEvent.click(screen.getByRole("button", { name: /check status/i }));
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    unmount();
+
+    await act(async () => {
+      resolveManualRequest(response(statusResponse({ paymentStatus: "PAID" })));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(onStatusChange).not.toHaveBeenCalled();
+  });
+
   it("does not let a stale attempt request clear ownership of a newer in-flight request", async () => {
     vi.useFakeTimers();
     let resolveOldRequest!: (value: unknown) => void;

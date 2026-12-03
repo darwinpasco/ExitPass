@@ -1,4 +1,4 @@
-import { cleanup, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "./App";
@@ -3211,6 +3211,90 @@ describe("ExitPass WebPay UI", () => {
     expect(routeCalls(fetchMock, "/v1/webpay/payment-intents")).toHaveLength(1);
     expect(JSON.parse((routeCalls(fetchMock, "/v1/webpay/payment-intents")[0][1] as RequestInit).body as string))
       .not.toHaveProperty("preferredProviderCode");
+  });
+
+  it("WebPay_WhenOldManualQrStatusReturnsAfterNewLookup_PreservesTheCurrentSession", async () => {
+    type MockStatusResponse = { ok: boolean; status: number; json: () => Promise<unknown> };
+    let resolveOldManualStatus!: (value: MockStatusResponse) => void;
+    const oldManualStatus = new Promise<MockStatusResponse>((resolve) => {
+      resolveOldManualStatus = resolve;
+    });
+    const qrHandoff = {
+      type: "QrDisplay",
+      qrPayload: "00020101021226760016AUB.TEST.STALE",
+      expiresAt: "2026-12-02T15:30:00+08:00"
+    };
+    const intentPayload = {
+      ...successResponse,
+      ticketReference: "TICKET-OLD",
+      selectedProviderCode: "AUB",
+      handoff: qrHandoff
+    };
+    const nextSession = {
+      ...successResponse,
+      parkingSessionId: "99999999-9999-4999-8999-999999999999",
+      ticketReference: "TICKET-NEW",
+      amountMinorUnits: 7700,
+      paymentStatus: "Not Started",
+      status: "PAYABLE"
+    };
+    const fetchMock = stubWebPayFetch({
+      resolvePayloads: [successResponse, nextSession],
+      intentPayload,
+      paymentStatusPayload: {
+        ...intentPayload,
+        paymentStatus: "PENDING_PROVIDER",
+        recoveryState: "NONE",
+        replacementAllowed: false
+      }
+    });
+    const originalFetch = fetchMock.getMockImplementation()!;
+    let statusRequestCount = 0;
+    fetchMock.mockImplementation((url: string, init?: RequestInit) => {
+      if (url.includes("/v1/webpay/payment-attempts/") && url.endsWith("/status")) {
+        statusRequestCount += 1;
+        if (statusRequestCount === 2) {
+          return oldManualStatus;
+        }
+      }
+      return originalFetch(url, init);
+    });
+
+    render(<App />);
+    await resolveTicket("TICKET-OLD");
+    await continueToPayment();
+
+    expect(await screen.findByRole("heading", { name: /scan to pay with qrph/i })).toBeInTheDocument();
+    await waitFor(() => expect(statusRequestCount).toBe(1));
+    await userEvent.click(screen.getByRole("button", { name: /check status/i }));
+    expect(statusRequestCount).toBe(2);
+
+    const ticketInput = await selectTicketInput();
+    await userEvent.clear(ticketInput);
+    await userEvent.type(ticketInput, "TICKET-NEW");
+    await userEvent.click(screen.getByRole("button", { name: /^continue$/i }));
+    expect((await screen.findAllByText("77.00")).length).toBeGreaterThan(0);
+
+    await act(async () => {
+      resolveOldManualStatus({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          ...intentPayload,
+          paymentStatus: "Paid",
+          status: "SUCCEEDED",
+          recoveryState: "NONE",
+          replacementAllowed: false
+        })
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(screen.getByText("TICKET-NEW")).toBeInTheDocument();
+    expect(screen.getAllByText("77.00").length).toBeGreaterThan(0);
+    expect(screen.queryByRole("heading", { name: /payment completed/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole("heading", { name: /^payment confirmation$/i })).not.toBeInTheDocument();
   });
 
   it("WebPay_WhenInlineAubPaymentIsConfirmed_ReusesReceiptAndExitJourneyWithoutCreatingAnotherAttempt", async () => {
