@@ -385,8 +385,9 @@ public sealed class WebPayPaymentIntentHandler
         }
         catch (ProviderSessionInitiationPendingException exception)
         {
-            if (exception.FailureClassification ==
-                    ProviderPaymentInitiationFailureClassification.ConclusivePreDispatchUnavailable)
+            if (exception.FailureClassification is
+                ProviderPaymentInitiationFailureClassification.ConclusivePreDispatchUnavailable or
+                ProviderPaymentInitiationFailureClassification.VerifiedCreateRejectedNoOrder)
             {
                 return await TryRuntimePreDispatchFallbackAsync(
                     request,
@@ -395,6 +396,7 @@ public sealed class WebPayPaymentIntentHandler
                     resolvedParking,
                     paymentMethod,
                     correlationId,
+                    exception.FailureClassification.Value,
                     cancellationToken);
             }
 
@@ -468,6 +470,7 @@ public sealed class WebPayPaymentIntentHandler
         CentralPmsResolvedParking resolvedParking,
         string paymentMethod,
         Guid correlationId,
+        ProviderPaymentInitiationFailureClassification primaryFailureClassification,
         CancellationToken cancellationToken)
     {
         var primaryProvider = primaryRoute.SelectedProviderCode ?? string.Empty;
@@ -502,7 +505,7 @@ public sealed class WebPayPaymentIntentHandler
             cancellationToken);
         if (latest is not null &&
             (latest.PaymentAttemptId != primaryAttempt.PaymentAttemptId ||
-             !IsConclusivePreDispatchFailure(latest)))
+             !IsSafeCreateFailureForFallback(latest)))
         {
             return WebPayPaymentIntentResult.Failure(BuildProviderReconciliationError(
                 latest,
@@ -579,7 +582,10 @@ public sealed class WebPayPaymentIntentHandler
         {
             SelectedProviderCode = secondaryProvider,
             FallbackProviderCode = null,
-            RoutingReason = "FALLBACK_PROVIDER_SELECTED_RUNTIME_PRE_DISPATCH_UNAVAILABLE",
+            RoutingReason = primaryFailureClassification ==
+                ProviderPaymentInitiationFailureClassification.VerifiedCreateRejectedNoOrder
+                    ? "FALLBACK_PROVIDER_SELECTED_CONFIRMED_CREATE_REJECTION"
+                    : "FALLBACK_PROVIDER_SELECTED_RUNTIME_PRE_DISPATCH_UNAVAILABLE",
             IsFallbackEligible = false
         };
         var fallbackIdempotencyKey =
@@ -660,9 +666,10 @@ public sealed class WebPayPaymentIntentHandler
 
             _metrics.WebPayPaymentIntentCreated(paymentMethod, secondaryProvider);
             _logger.LogWarning(
-                "Selected configured secondary after conclusive runtime non-dispatch. PrimaryProviderCode {PrimaryProviderCode}, SecondaryProviderCode {SecondaryProviderCode}, PrimaryPaymentAttemptId {PrimaryPaymentAttemptId}, SecondaryPaymentAttemptId {SecondaryPaymentAttemptId}, CorrelationId {CorrelationId}",
+                "Selected configured secondary after a verified safe create failure. PrimaryProviderCode {PrimaryProviderCode}, SecondaryProviderCode {SecondaryProviderCode}, PrimaryFailureClassification {PrimaryFailureClassification}, PrimaryPaymentAttemptId {PrimaryPaymentAttemptId}, SecondaryPaymentAttemptId {SecondaryPaymentAttemptId}, CorrelationId {CorrelationId}",
                 primaryProvider,
                 secondaryProvider,
+                primaryFailureClassification,
                 primaryAttempt.PaymentAttemptId,
                 fallbackAttempt.PaymentAttemptId,
                 correlationId);
@@ -676,8 +683,9 @@ public sealed class WebPayPaymentIntentHandler
         }
         catch (ProviderSessionInitiationPendingException exception)
         {
-            var conclusivelyUnavailable = exception.FailureClassification ==
-                ProviderPaymentInitiationFailureClassification.ConclusivePreDispatchUnavailable;
+            var conclusivelyUnavailable = exception.FailureClassification is
+                ProviderPaymentInitiationFailureClassification.ConclusivePreDispatchUnavailable or
+                ProviderPaymentInitiationFailureClassification.VerifiedCreateRejectedNoOrder;
             return WebPayPaymentIntentResult.Failure(new WebPayPaymentIntentError(
                 conclusivelyUnavailable ? 503 : 409,
                 conclusivelyUnavailable ? "PAYMENT_PROVIDER_UNAVAILABLE_BEFORE_DISPATCH" : exception.ErrorCode,
@@ -1746,7 +1754,10 @@ public sealed class WebPayPaymentIntentHandler
         }
 
         var isConclusivePreDispatchFailure = IsConclusivePreDispatchFailure(previous);
-        if (!isConclusivePreDispatchFailure && !IsVerifiedTerminalNonCollectible(previous))
+        var isVerifiedCreateRejection = IsVerifiedCreateRejectedNoOrder(previous);
+        if (!isConclusivePreDispatchFailure &&
+            !isVerifiedCreateRejection &&
+            !IsVerifiedTerminalNonCollectible(previous))
         {
             if (IsReusableProviderSession(previous))
             {
@@ -1811,6 +1822,8 @@ public sealed class WebPayPaymentIntentHandler
             FallbackProviderCode = null,
             RoutingReason = isConclusivePreDispatchFailure
                 ? "FALLBACK_PROVIDER_SELECTED_RUNTIME_PRE_DISPATCH_UNAVAILABLE"
+                : isVerifiedCreateRejection
+                    ? "FALLBACK_PROVIDER_SELECTED_CONFIRMED_CREATE_REJECTION"
                 : "FALLBACK_PROVIDER_SELECTED_VERIFIED_NONCOLLECTIBLE",
             IsFallbackEligible = false
         });
@@ -1966,12 +1979,43 @@ public sealed class WebPayPaymentIntentHandler
             return false;
         }
 
-        return string.Equals(session.DispatchState, "DISPATCH_CONFIRMED", StringComparison.Ordinal) &&
+        return !string.IsNullOrWhiteSpace(session.ProviderSessionId) &&
+            string.Equals(session.DispatchState, "DISPATCH_CONFIRMED", StringComparison.Ordinal) &&
             Normalize(session.SessionStatus) is "FAILED" or "EXPIRED" or "CANCELLED";
     }
 
     private static bool IsReplacementAuthorizedByDurableEvidence(ProviderSessionRecord session) =>
-        IsConclusivePreDispatchFailure(session) || IsVerifiedTerminalNonCollectible(session);
+        IsSafeCreateFailureForFallback(session) || IsVerifiedTerminalNonCollectible(session);
+
+    private static bool IsSafeCreateFailureForFallback(ProviderSessionRecord session) =>
+        IsConclusivePreDispatchFailure(session) || IsVerifiedCreateRejectedNoOrder(session);
+
+    private static bool IsVerifiedCreateRejectedNoOrder(ProviderSessionRecord session)
+    {
+        if (!string.Equals(session.DispatchState, "DISPATCH_CONFIRMED", StringComparison.Ordinal) ||
+            !string.Equals(Normalize(session.SessionStatus), "FAILED", StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        try
+        {
+            using var document = JsonDocument.Parse(session.ResponsePayloadJson);
+            return document.RootElement.TryGetProperty("failure_classification", out var classification) &&
+                string.Equals(
+                    classification.GetString(),
+                    "VERIFIED_CREATE_REJECTED_NO_ORDER",
+                    StringComparison.Ordinal) &&
+                document.RootElement.TryGetProperty("provider_diagnostic_code", out var diagnosticCode) &&
+                diagnosticCode.GetString() is "api_key_not_found" or "account_not_activated" &&
+                document.RootElement.TryGetProperty("provider_failure_stage", out var failureStage) &&
+                string.Equals(failureStage.GetString(), "CREATE_HTTP_RESPONSE", StringComparison.Ordinal);
+        }
+        catch (JsonException)
+        {
+            return false;
+        }
+    }
 
     private static bool IsConclusivePreDispatchFailure(ProviderSessionRecord session)
     {

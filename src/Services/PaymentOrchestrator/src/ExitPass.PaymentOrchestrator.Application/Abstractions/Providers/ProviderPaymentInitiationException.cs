@@ -46,5 +46,12 @@ public enum ProviderPaymentInitiationFailureClassification
     ConclusivePreDispatchUnavailable = 1,
     DispatchUncertain = 2,
     SecurityOrConfiguration = 3,
-    VerifiedTerminalNonCollectible = 4
+    VerifiedTerminalNonCollectible = 4,
+
+    /// <summary>
+    /// The provider received the create request and returned authenticated, documented
+    /// evidence that no provider order was created. This is not a pre-dispatch failure:
+    /// durable evidence must retain that dispatch occurred before any secondary is selected.
+    /// </summary>
+    VerifiedCreateRejectedNoOrder = 5
 }

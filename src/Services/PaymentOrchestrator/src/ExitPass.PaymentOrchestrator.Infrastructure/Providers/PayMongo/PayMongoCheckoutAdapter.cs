@@ -92,21 +92,36 @@ public sealed class PayMongoCheckoutAdapter : IPaymentProviderAdapter, IProvider
             throw new ProviderPaymentInitiationException(
                 "PAYMONGO_DISPATCH_REDIRECT_REJECTED",
                 "The PayMongo create request received a redirect and remains bound for reconciliation.",
-                ProviderPaymentInitiationFailureClassification.DispatchUncertain);
+                ProviderPaymentInitiationFailureClassification.DispatchUncertain,
+                ex.ReasonCode,
+                "CREATE_HTTP_RESPONSE");
         }
         catch (PayMongoProviderApiException ex) when ((int)ex.StatusCode >= 500)
         {
             throw new ProviderPaymentInitiationException(
                 "PAYMONGO_DISPATCH_HTTP_FAILURE",
                 "The PayMongo create result is uncertain after an unsuccessful provider response.",
-                ProviderPaymentInitiationFailureClassification.DispatchUncertain);
+                ProviderPaymentInitiationFailureClassification.DispatchUncertain,
+                ex.ReasonCode,
+                "CREATE_HTTP_RESPONSE");
         }
-        catch (PayMongoProviderApiException)
+        catch (PayMongoProviderApiException ex) when (IsVerifiedCreateRejectedWithoutOrder(ex))
+        {
+            throw new ProviderPaymentInitiationException(
+                "PAYMONGO_CREATE_REJECTED_NO_ORDER",
+                "PayMongo confirmed that the create request was rejected without creating an order.",
+                ProviderPaymentInitiationFailureClassification.VerifiedCreateRejectedNoOrder,
+                ex.ReasonCode,
+                "CREATE_HTTP_RESPONSE");
+        }
+        catch (PayMongoProviderApiException ex)
         {
             throw new ProviderPaymentInitiationException(
                 "PAYMONGO_REQUEST_REJECTED",
                 "PayMongo rejected the create request or its configuration could not be verified.",
-                ProviderPaymentInitiationFailureClassification.SecurityOrConfiguration);
+                ProviderPaymentInitiationFailureClassification.SecurityOrConfiguration,
+                ex.ReasonCode,
+                "CREATE_HTTP_RESPONSE");
         }
         catch (HttpRequestException)
         {
@@ -139,6 +154,18 @@ public sealed class PayMongoCheckoutAdapter : IPaymentProviderAdapter, IProvider
             handoff,
             providerResponse.ExpiresAtUtc,
             providerResponse.RawJson);
+    }
+
+    private static bool IsVerifiedCreateRejectedWithoutOrder(PayMongoProviderApiException exception)
+    {
+        if (exception.StatusCode != HttpStatusCode.Unauthorized)
+        {
+            return false;
+        }
+
+        // PayMongo documents these exact 401 codes as provider-side merchant/key states.
+        // Do not broaden this allowlist to caller authentication mistakes or message text.
+        return exception.ReasonCode.Trim() is "api_key_not_found" or "account_not_activated";
     }
 
     /// <summary>

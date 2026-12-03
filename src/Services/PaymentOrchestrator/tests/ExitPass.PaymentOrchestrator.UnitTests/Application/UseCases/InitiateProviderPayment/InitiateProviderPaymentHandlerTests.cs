@@ -468,6 +468,50 @@ public sealed class InitiateProviderPaymentHandlerTests
         Assert.Equal(0, repository.CompleteCallCount);
     }
 
+    [Fact]
+    public async Task HandleAsync_WhenProviderConfirmsCreateRejectedWithoutOrder_PersistsDispatchedFailure()
+    {
+        var adapter = new CapturingPaymentProviderAdapter
+        {
+            InitiationFailure = new ProviderPaymentInitiationException(
+                "PAYMONGO_CREATE_REJECTED_NO_ORDER",
+                "safe provider message",
+                ProviderPaymentInitiationFailureClassification.VerifiedCreateRejectedNoOrder,
+                "api_key_not_found",
+                "CREATE_HTTP_RESPONSE")
+        };
+        var repository = new InMemoryProviderSessionRepository();
+        var handler = new InitiateProviderPaymentHandler(
+            NullLogger<InitiateProviderPaymentHandler>.Instance,
+            new FakePaymentProviderRegistry(adapter),
+            repository);
+
+        var exception = await Assert.ThrowsAsync<ProviderSessionInitiationPendingException>(
+            () => handler.HandleAsync(DefaultRequest(), CancellationToken.None));
+
+        Assert.Equal(
+            ProviderPaymentInitiationFailureClassification.VerifiedCreateRejectedNoOrder,
+            exception.FailureClassification);
+        Assert.Equal("PAYMENT_PROVIDER_CREATE_REJECTED_NO_ORDER", exception.ErrorCode);
+        Assert.Equal("FAILED", exception.Status);
+        var persisted = Assert.Single(repository.Records);
+        Assert.Equal("FAILED", persisted.SessionStatus);
+        Assert.Equal("DISPATCH_CONFIRMED", persisted.DispatchState);
+        Assert.Contains("VERIFIED_CREATE_REJECTED_NO_ORDER", persisted.ResponsePayloadJson, StringComparison.Ordinal);
+        Assert.Contains("api_key_not_found", persisted.ResponsePayloadJson, StringComparison.Ordinal);
+        Assert.Contains("CREATE_HTTP_RESPONSE", persisted.ResponsePayloadJson, StringComparison.Ordinal);
+        Assert.Equal(1, repository.RejectedAfterDispatchCallCount);
+        Assert.Equal(0, repository.FailedBeforeDispatchCallCount);
+        Assert.Equal(0, repository.CompleteCallCount);
+
+        var replay = await Assert.ThrowsAsync<ProviderSessionInitiationPendingException>(
+            () => handler.HandleAsync(DefaultRequest(), CancellationToken.None));
+
+        Assert.Equal("PAYMENT_PROVIDER_HANDOFF_NOT_REUSABLE", replay.ErrorCode);
+        Assert.Equal(1, adapter.CreateCallCount);
+        Assert.Equal(1, repository.RejectedAfterDispatchCallCount);
+    }
+
     /// <summary>
     /// Verifies a crash-window reservation without provider handoff fails closed without calling the provider.
     /// </summary>
@@ -713,6 +757,8 @@ public sealed class InitiateProviderPaymentHandlerTests
 
         public int FailedBeforeDispatchCallCount { get; private set; }
 
+        public int RejectedAfterDispatchCallCount { get; private set; }
+
         public IReadOnlyList<ProviderSessionRecord> Records
         {
             get
@@ -820,6 +866,37 @@ public sealed class InitiateProviderPaymentHandlerTests
                     DispatchState = "NOT_DISPATCHED",
                     ResponsePayloadJson =
                         $"{{\"failure_classification\":\"CONCLUSIVE_PRE_DISPATCH_UNAVAILABLE\",\"failure_evidence_code\":\"{failureEvidenceCode}\"}}"
+                };
+            }
+
+            return Task.CompletedTask;
+        }
+
+        public Task MarkInitiationRejectedAfterDispatchAsync(
+            Guid providerSessionRecordId,
+            Guid paymentAttemptId,
+            string failureEvidenceCode,
+            string providerDiagnosticCode,
+            string providerFailureStage,
+            CancellationToken cancellationToken)
+        {
+            lock (_gate)
+            {
+                var index = _records.FindIndex(record =>
+                    record.ProviderSessionRecordId == providerSessionRecordId &&
+                    record.PaymentAttemptId == paymentAttemptId);
+                if (index < 0)
+                {
+                    throw new InvalidOperationException("Reservation not found.");
+                }
+
+                RejectedAfterDispatchCallCount++;
+                _records[index] = _records[index] with
+                {
+                    SessionStatus = "FAILED",
+                    DispatchState = "DISPATCH_CONFIRMED",
+                    ResponsePayloadJson =
+                        $"{{\"failure_classification\":\"VERIFIED_CREATE_REJECTED_NO_ORDER\",\"failure_evidence_code\":\"{failureEvidenceCode}\",\"provider_diagnostic_code\":\"{providerDiagnosticCode}\",\"provider_failure_stage\":\"{providerFailureStage}\"}}"
                 };
             }
 

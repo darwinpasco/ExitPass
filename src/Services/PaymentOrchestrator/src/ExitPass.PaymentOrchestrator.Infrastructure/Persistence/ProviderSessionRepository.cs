@@ -290,6 +290,58 @@ public sealed class ProviderSessionRepository : IProviderSessionRepository
     }
 
     /// <inheritdoc />
+    public async Task MarkInitiationRejectedAfterDispatchAsync(
+        Guid providerSessionRecordId,
+        Guid paymentAttemptId,
+        string failureEvidenceCode,
+        string providerDiagnosticCode,
+        string providerFailureStage,
+        CancellationToken cancellationToken)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(failureEvidenceCode);
+        ArgumentException.ThrowIfNullOrWhiteSpace(providerDiagnosticCode);
+        ArgumentException.ThrowIfNullOrWhiteSpace(providerFailureStage);
+        var responsePayloadJson = JsonSerializer.Serialize(new Dictionary<string, string>
+        {
+            ["failure_classification"] = "VERIFIED_CREATE_REJECTED_NO_ORDER",
+            ["failure_evidence_code"] = failureEvidenceCode.Trim(),
+            ["provider_diagnostic_code"] = providerDiagnosticCode.Trim(),
+            ["provider_failure_stage"] = providerFailureStage.Trim()
+        });
+
+        await using var connection = new NpgsqlConnection(_connectionString);
+        await connection.OpenAsync(cancellationToken);
+        var serviceIdentityId = await ResolvePaymentOrchestratorServiceIdentityIdAsync(
+            connection,
+            cancellationToken);
+
+        const string sql = """
+            update payments.provider_sessions
+            set session_status = 'FAILED',
+                dispatch_state = 'DISPATCH_CONFIRMED',
+                response_payload_json = @response_payload_json,
+                updated_at = now(),
+                row_version = row_version + 1,
+                updated_by_service_identity_id = @updated_by_service_identity_id
+            where provider_session_id = @provider_session_id
+              and payment_attempt_id = @payment_attempt_id
+              and provider_session_ref is null
+              and dispatch_state = 'DISPATCHING';
+            """;
+
+        await using var command = new NpgsqlCommand(sql, connection);
+        command.Parameters.AddWithValue("provider_session_id", providerSessionRecordId);
+        command.Parameters.AddWithValue("payment_attempt_id", paymentAttemptId);
+        command.Parameters.AddWithValue("response_payload_json", NpgsqlDbType.Jsonb, responsePayloadJson);
+        command.Parameters.AddWithValue("updated_by_service_identity_id", serviceIdentityId);
+        if (await command.ExecuteNonQueryAsync(cancellationToken) != 1)
+        {
+            throw new InvalidOperationException(
+                "Provider session could not be marked as a verified create rejection after dispatch.");
+        }
+    }
+
+    /// <inheritdoc />
     public async Task CompleteInitiationAsync(
         Guid providerSessionRecordId,
         ProviderSessionRecord record,

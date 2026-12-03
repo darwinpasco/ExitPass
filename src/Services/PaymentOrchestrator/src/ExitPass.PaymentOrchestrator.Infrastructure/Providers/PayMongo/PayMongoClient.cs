@@ -566,6 +566,7 @@ public sealed class PayMongoClient
             if (document.RootElement.TryGetProperty("errors", out var errors) &&
                 errors.ValueKind == JsonValueKind.Array)
             {
+                var reasonCodes = new HashSet<string>(StringComparer.Ordinal);
                 foreach (var error in errors.EnumerateArray())
                 {
                     if (error.ValueKind == JsonValueKind.Object &&
@@ -573,9 +574,16 @@ public sealed class PayMongoClient
                         code.ValueKind == JsonValueKind.String &&
                         !string.IsNullOrWhiteSpace(code.GetString()))
                     {
-                        return code.GetString()!;
+                        reasonCodes.Add(code.GetString()!.Trim());
                     }
                 }
+
+                return reasonCodes.Count switch
+                {
+                    1 => reasonCodes.Single(),
+                    > 1 => "PAYMONGO_MULTIPLE_ERROR_CODES",
+                    _ => "PAYMONGO_HTTP_ERROR"
+                };
             }
         }
         catch (JsonException)
