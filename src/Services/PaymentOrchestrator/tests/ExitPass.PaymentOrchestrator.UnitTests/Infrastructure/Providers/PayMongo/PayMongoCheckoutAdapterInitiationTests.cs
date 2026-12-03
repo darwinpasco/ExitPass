@@ -1,4 +1,5 @@
 using ExitPass.PaymentOrchestrator.Application.Abstractions.Providers;
+using System.Net;
 using ExitPass.PaymentOrchestrator.Infrastructure.Providers.PayMongo;
 using Microsoft.Extensions.Options;
 using Xunit;
@@ -31,6 +32,22 @@ public sealed class PayMongoCheckoutAdapterInitiationTests
 
         Assert.Equal(ProviderPaymentInitiationFailureClassification.DispatchUncertain, exception.Classification);
         Assert.Equal("PAYMONGO_DISPATCH_TRANSPORT_FAILURE", exception.ErrorCode);
+    }
+
+    [Fact]
+    public async Task CreatePaymentSessionAsync_WhenFirstHopReturnsRedirect_RemainsDispatchUncertain()
+    {
+        var redirect = new HttpResponseMessage(HttpStatusCode.Redirect)
+        {
+            Headers = { Location = new Uri("https://redirect-target.invalid/provider") }
+        };
+        var adapter = CreateAdapter(new RespondingHandler(redirect));
+
+        var exception = await Assert.ThrowsAsync<ProviderPaymentInitiationException>(() =>
+            adapter.CreatePaymentSessionAsync(CreateCommand(), CancellationToken.None));
+
+        Assert.Equal(ProviderPaymentInitiationFailureClassification.DispatchUncertain, exception.Classification);
+        Assert.Equal("PAYMONGO_DISPATCH_REDIRECT_REJECTED", exception.ErrorCode);
     }
 
     private static PayMongoCheckoutAdapter CreateAdapter(HttpMessageHandler handler)
@@ -73,5 +90,16 @@ public sealed class PayMongoCheckoutAdapterInitiationTests
         protected override Task<HttpResponseMessage> SendAsync(
             HttpRequestMessage request,
             CancellationToken cancellationToken) => Task.FromException<HttpResponseMessage>(_exception);
+    }
+
+    private sealed class RespondingHandler : HttpMessageHandler
+    {
+        private readonly HttpResponseMessage _response;
+
+        public RespondingHandler(HttpResponseMessage response) => _response = response;
+
+        protected override Task<HttpResponseMessage> SendAsync(
+            HttpRequestMessage request,
+            CancellationToken cancellationToken) => Task.FromResult(_response);
     }
 }

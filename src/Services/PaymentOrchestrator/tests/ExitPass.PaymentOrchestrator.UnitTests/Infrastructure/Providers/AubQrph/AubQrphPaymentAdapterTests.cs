@@ -21,7 +21,7 @@ public sealed class AubQrphPaymentAdapterTests
 
         Assert.Equal("AUB_QRPH_DEV", adapter.ProviderProduct);
         Assert.Equal("1234567890123456", result.ProviderSessionId);
-        Assert.Equal("EP_ORDER_0001", result.ProviderReference);
+        Assert.Null(result.ProviderReference);
         Assert.Equal("PENDING_PROVIDER", result.SessionStatus);
         Assert.Equal(ProviderHandoffType.QrDisplay, result.Handoff.Type);
         Assert.Equal("000201010212qr-payload", result.Handoff.QrPayload);
@@ -111,6 +111,26 @@ public sealed class AubQrphPaymentAdapterTests
         Assert.Equal(ProviderPaymentInitiationFailureClassification.DispatchUncertain, exception.Classification);
         Assert.Equal("AUB_QRPH_INITIATION_FAILED", exception.ErrorCode);
         Assert.DoesNotContain(sensitiveTransportDetail, exception.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task CreatePaymentSessionAsync_WhenFirstHopReturnsRedirect_RemainsDispatchUncertain()
+    {
+        using var fixture = new AubQrphTestFixture();
+        var adapter = CreateAdapter(
+            fixture,
+            (_, _) =>
+            {
+                var response = CapturingHandler.Xml(string.Empty, System.Net.HttpStatusCode.Redirect);
+                response.Headers.Location = new Uri("https://redirect-target.invalid/provider");
+                return response;
+            });
+
+        var exception = await Assert.ThrowsAsync<ProviderPaymentInitiationException>(() =>
+            adapter.CreatePaymentSessionAsync(CreateCommand(), CancellationToken.None));
+
+        Assert.Equal(ProviderPaymentInitiationFailureClassification.DispatchUncertain, exception.Classification);
+        Assert.Equal("AUB_QRPH_INITIATION_FAILED", exception.ErrorCode);
     }
 
     [Theory]

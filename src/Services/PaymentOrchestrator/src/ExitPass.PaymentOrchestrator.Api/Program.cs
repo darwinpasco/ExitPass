@@ -289,12 +289,13 @@ static void RegisterInfrastructureServices(IServiceCollection services, IConfigu
         new CentralPmsStatutoryServicePrincipalHttpMessageHandler(
             serviceProvider.GetRequiredService<IOptions<CentralPmsStatutoryServicePrincipalOptions>>().Value));
 
-    services.AddHttpClient<PayMongoClient>();
+    services.AddHttpClient<PayMongoClient>()
+        .ConfigurePrimaryHttpMessageHandler(static () => new ProviderApiHttpMessageHandler());
     services.AddHttpClient<AubQrphClient>((serviceProvider, client) =>
     {
         var options = serviceProvider.GetRequiredService<IOptions<AubQrphOptions>>().Value;
         client.Timeout = TimeSpan.FromSeconds(options.TimeoutSeconds);
-    });
+    }).ConfigurePrimaryHttpMessageHandler(static () => new ProviderApiHttpMessageHandler());
     services.AddScoped<IProviderSessionRepository, ProviderSessionRepository>();
     services.AddScoped<IProviderWebhookEventRepository, ProviderWebhookEventRepository>();
     services.AddScoped<IPaymentProviderRoutingPolicyResolver, PaymentProviderRoutingPolicyResolver>();

@@ -87,6 +87,13 @@ public sealed class PayMongoCheckoutAdapter : IPaymentProviderAdapter, IProvider
                 "The PayMongo create result is uncertain and must be reconciled before another provider order is created.",
                 ProviderPaymentInitiationFailureClassification.DispatchUncertain);
         }
+        catch (PayMongoProviderApiException ex) when ((int)ex.StatusCode is >= 300 and < 400)
+        {
+            throw new ProviderPaymentInitiationException(
+                "PAYMONGO_DISPATCH_REDIRECT_REJECTED",
+                "The PayMongo create request received a redirect and remains bound for reconciliation.",
+                ProviderPaymentInitiationFailureClassification.DispatchUncertain);
+        }
         catch (PayMongoProviderApiException ex) when ((int)ex.StatusCode >= 500)
         {
             throw new ProviderPaymentInitiationException(

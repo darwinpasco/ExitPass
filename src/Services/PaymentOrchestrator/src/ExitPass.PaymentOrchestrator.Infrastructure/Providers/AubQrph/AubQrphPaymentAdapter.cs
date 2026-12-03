@@ -94,9 +94,7 @@ public sealed class AubQrphPaymentAdapter : IPaymentProviderAdapter, IProviderSt
 
             return new CreateProviderPaymentSessionResult(
                 response.InvoiceId,
-                string.IsNullOrWhiteSpace(response.TransactionId)
-                    ? merchantOrderReference
-                    : response.TransactionId,
+                response.TransactionId,
                 "PENDING_PROVIDER",
                 handoff,
                 response.ExpiresAtUtc,

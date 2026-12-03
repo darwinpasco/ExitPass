@@ -1,9 +1,15 @@
 using Microsoft.Extensions.Logging.Abstractions;
+using ExitPass.PaymentOrchestrator.Application.Abstractions.Integrations;
 using ExitPass.PaymentOrchestrator.Application.Abstractions.Persistence;
 using ExitPass.PaymentOrchestrator.Application.Abstractions.Providers;
 using ExitPass.PaymentOrchestrator.Application.UseCases.InitiateProviderPayment;
+using ExitPass.PaymentOrchestrator.Application.UseCases.QueryProviderSessionStatus;
+using ExitPass.PaymentOrchestrator.Application.UseCases.RecoverProviderPaymentOutcome;
 using ExitPass.PaymentOrchestrator.Contracts.Internal;
 using ExitPass.PaymentOrchestrator.Contracts.Payments;
+using ExitPass.PaymentOrchestrator.Infrastructure.Providers.AubQrph;
+using ExitPass.PaymentOrchestrator.UnitTests.Infrastructure.Providers.AubQrph;
+using Microsoft.Extensions.Options;
 using NSubstitute;
 using Xunit;
 
@@ -26,6 +32,100 @@ namespace ExitPass.PaymentOrchestrator.UnitTests.Application.UseCases.InitiatePr
 public sealed class InitiateProviderPaymentHandlerTests
 {
     private static readonly Guid StablePaymentAttemptId = Guid.Parse("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa");
+
+    [Fact]
+    public async Task AubCreateWithoutTransactionId_PersistsAbsenceAndFirstInquiryUsesOnlyMerchantOrder()
+    {
+        using var fixture = new AubQrphTestFixture();
+        var transport = new SequencedAubHandler(
+            fixture.SignProviderFields(new Dictionary<string, string?>
+            {
+                ["status"] = "0",
+                ["result_code"] = "0",
+                ["mch_id"] = fixture.Options.MerchantId,
+                ["out_trade_no"] = "EP_ORDER_0001",
+                ["invoiceId"] = "1234567890123456",
+                ["code_url"] = "000201010212qr-payload",
+                ["code_img_url"] = "https://aub.test/qr/123",
+                ["expiration_date"] = "20261202210000"
+            }),
+            SignedPaidQueryResponse(fixture),
+            SignedPaidQueryResponse(fixture));
+        var adapter = new AubQrphPaymentAdapter(
+            fixture.CreateClient(transport),
+            Options.Create(fixture.Options),
+            fixture.Codec,
+            fixture.SignatureService);
+        var registry = Substitute.For<IPaymentProviderRegistry>();
+        registry.GetRequired("AUB", "AUB_QRPH_DEV").Returns(adapter);
+        var repository = new InMemoryProviderSessionRepository();
+        var initiate = new InitiateProviderPaymentHandler(
+            NullLogger<InitiateProviderPaymentHandler>.Instance,
+            registry,
+            repository);
+        var parkingSessionId = Guid.Parse("cccccccc-0000-0000-0000-000000000001");
+        var request = new InitiateProviderPaymentRequest(
+            StablePaymentAttemptId,
+            "AUB",
+            "AUB_QRPH_DEV",
+            "QRPH",
+            5000,
+            "PHP",
+            "ExitPass parking payment",
+            "aub-create-inquiry-persistence",
+            "https://webpay.test/success",
+            "https://webpay.test/failure",
+            "https://webpay.test/cancel",
+            "https://webpay.test/v1/provider/aub/qrph/notifications",
+            new Dictionary<string, string>
+            {
+                ["payment_attempt_id"] = StablePaymentAttemptId.ToString("D"),
+                ["correlation_id"] = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb",
+                ["parking_session_id"] = parkingSessionId.ToString("D"),
+                [AubQrphPaymentAdapter.MerchantOrderReferenceMetadataKey] = "EP_ORDER_0001",
+                [AubQrphPaymentAdapter.MerchantProfileCodeMetadataKey] = "AUB_DEV",
+                [AubQrphPaymentAdapter.MerchantIdMetadataKey] = fixture.Options.MerchantId,
+                [AubQrphPaymentAdapter.ProviderEnvironmentMetadataKey] = "TEST"
+            });
+
+        var initiated = await initiate.HandleAsync(request, CancellationToken.None);
+        var persistedAfterCreate = Assert.Single(repository.Records);
+        Assert.Null(initiated.ProviderReference);
+        Assert.Null(persistedAfterCreate.ProviderReference);
+        Assert.Equal("EP_ORDER_0001", persistedAfterCreate.MerchantOrderReference);
+
+        var query = new QueryProviderSessionStatusHandler(
+            NullLogger<QueryProviderSessionStatusHandler>.Instance,
+            repository,
+            new IProviderStatusQueryAdapter[] { adapter });
+        var reporter = new FailOnceOutcomeReporter();
+        var recover = new RecoverProviderPaymentOutcomeHandler(
+            NullLogger<RecoverProviderPaymentOutcomeHandler>.Instance,
+            repository,
+            query,
+            reporter);
+        var recovery = new RecoverProviderPaymentOutcomeCommand(
+            StablePaymentAttemptId,
+            parkingSessionId,
+            5000,
+            "PHP",
+            Guid.Parse("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"));
+
+        await Assert.ThrowsAsync<HttpRequestException>(() =>
+            recover.HandleAsync(recovery, CancellationToken.None));
+        var retry = await recover.HandleAsync(recovery, CancellationToken.None);
+
+        Assert.True(retry.Reported);
+        Assert.Equal("AUB-TXN-1", Assert.Single(repository.Records).ProviderReference);
+        Assert.Equal(3, transport.RequestBodies.Count);
+        var firstInquiry = fixture.Codec.Parse(transport.RequestBodies[1]).Fields;
+        Assert.Equal("EP_ORDER_0001", firstInquiry["out_trade_no"]);
+        Assert.False(firstInquiry.ContainsKey("transaction_id"));
+        var retryInquiry = fixture.Codec.Parse(transport.RequestBodies[2]).Fields;
+        Assert.Equal("EP_ORDER_0001", retryInquiry["out_trade_no"]);
+        Assert.Equal("AUB-TXN-1", retryInquiry["transaction_id"]);
+        Assert.Equal(2, reporter.Attempts);
+    }
 
     /// <summary>
     /// Verifies that the handler returns a redirect handoff for a PayMongo Checkout Session flow.
@@ -472,6 +572,21 @@ public sealed class InitiateProviderPaymentHandlerTests
             });
     }
 
+    private static string SignedPaidQueryResponse(AubQrphTestFixture fixture) =>
+        fixture.SignProviderFields(new Dictionary<string, string?>
+        {
+            ["status"] = "0",
+            ["result_code"] = "0",
+            ["mch_id"] = fixture.Options.MerchantId,
+            ["trade_type"] = AubQrphClient.CreateService,
+            ["invoice_id"] = "1234567890123456",
+            ["out_trade_no"] = "EP_ORDER_0001",
+            ["transaction_id"] = "AUB-TXN-1",
+            ["total_fee"] = "5000",
+            ["fee_type"] = "PHP",
+            ["time_end"] = "20261202204530"
+        });
+
     private static ProviderSessionRecord ExistingProviderSession(
         string providerSessionId,
         string checkoutUrl,
@@ -759,7 +874,58 @@ public sealed class InitiateProviderPaymentHandlerTests
             string sessionStatus,
             CancellationToken cancellationToken)
         {
-            throw new NotSupportedException();
+            lock (_gate)
+            {
+                var index = _records.FindIndex(record =>
+                    string.Equals(record.ProviderCode, providerCode, StringComparison.OrdinalIgnoreCase) &&
+                    string.Equals(record.ProviderSessionId, providerSessionId, StringComparison.Ordinal));
+                if (index < 0)
+                {
+                    throw new InvalidOperationException("Provider session not found.");
+                }
+
+                _records[index] = _records[index] with
+                {
+                    ProviderReference = providerReference,
+                    SessionStatus = sessionStatus
+                };
+            }
+
+            return Task.CompletedTask;
+        }
+    }
+
+    private sealed class SequencedAubHandler : HttpMessageHandler
+    {
+        private readonly Queue<string> _responses;
+
+        public SequencedAubHandler(params string[] responses) => _responses = new Queue<string>(responses);
+
+        public List<string> RequestBodies { get; } = new();
+
+        protected override async Task<HttpResponseMessage> SendAsync(
+            HttpRequestMessage request,
+            CancellationToken cancellationToken)
+        {
+            RequestBodies.Add(request.Content is null
+                ? string.Empty
+                : await request.Content.ReadAsStringAsync(cancellationToken));
+            return CapturingHandler.Xml(_responses.Dequeue());
+        }
+    }
+
+    private sealed class FailOnceOutcomeReporter : ICentralPmsPaymentOutcomeReporter
+    {
+        public int Attempts { get; private set; }
+
+        public Task ReportVerifiedOutcomeAsync(
+            VerifiedPaymentOutcomeReport report,
+            CancellationToken cancellationToken)
+        {
+            Attempts++;
+            return Attempts == 1
+                ? Task.FromException(new HttpRequestException("synthetic Central PMS outage"))
+                : Task.CompletedTask;
         }
     }
 }

@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Linq;
+using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using ExitPass.PaymentOrchestrator.Application.Abstractions.Persistence;
@@ -183,7 +184,7 @@ public sealed class QueryProviderSessionStatusHandler
         var correlationId = command.CorrelationId ?? providerSession.CorrelationId;
         var providerCommand = new ProviderStatusQueryCommand(
             providerSession.ProviderSessionId,
-            providerSession.ProviderReference,
+            ResolveProviderTransactionReference(providerSession),
             providerSession.AmountMinorUnits,
             providerSession.CurrencyCode,
             correlationId,
@@ -236,6 +237,64 @@ public sealed class QueryProviderSessionStatusHandler
             result.ErrorCode);
 
         return result;
+    }
+
+    private static string? ResolveProviderTransactionReference(ProviderSessionRecord providerSession)
+    {
+        if (string.Equals(providerSession.ProviderCode, "AUB", StringComparison.OrdinalIgnoreCase) &&
+            !string.IsNullOrWhiteSpace(providerSession.MerchantOrderReference) &&
+            string.Equals(
+                providerSession.ProviderReference,
+                providerSession.MerchantOrderReference,
+                StringComparison.Ordinal) &&
+            !ResponseContainsTransactionIdentity(
+                providerSession.ResponsePayloadJson,
+                providerSession.ProviderReference))
+        {
+            // Older AUB create handling provisionally copied out_trade_no into the
+            // transaction-reference column when transaction_id was absent. It is a
+            // merchant identity, not provider transaction evidence, and must not be
+            // sent back as transaction_id during the first inquiry.
+            return null;
+        }
+
+        return providerSession.ProviderReference;
+    }
+
+    private static bool ResponseContainsTransactionIdentity(
+        string responsePayloadJson,
+        string? providerReference)
+    {
+        if (string.IsNullOrWhiteSpace(responsePayloadJson) ||
+            string.IsNullOrWhiteSpace(providerReference))
+        {
+            return false;
+        }
+
+        try
+        {
+            using var response = JsonDocument.Parse(responsePayloadJson);
+            if (response.RootElement.ValueKind != JsonValueKind.Object)
+            {
+                return false;
+            }
+
+            foreach (var property in response.RootElement.EnumerateObject())
+            {
+                if (string.Equals(property.Name, "transaction_id", StringComparison.OrdinalIgnoreCase) &&
+                    property.Value.ValueKind == JsonValueKind.String &&
+                    string.Equals(property.Value.GetString(), providerReference, StringComparison.Ordinal))
+                {
+                    return true;
+                }
+            }
+        }
+        catch (JsonException)
+        {
+            // An unreadable create response cannot authenticate a transaction identity.
+        }
+
+        return false;
     }
 
     private static bool CanPersistTerminalOutcome(
