@@ -269,6 +269,9 @@ export type ApiError = {
   checkStatusUrl?: string | null;
   paymentMethod?: PaymentMethod | string;
   selectedProviderCode?: string | null;
+  fallbackProviderCode?: string | null;
+  providerProduct?: string | null;
+  providerSessionId?: string | null;
   recoveryState?: WebPayPaymentRecoveryState | string | null;
   replacementAllowed?: boolean;
   amountMinorUnits?: number | null;
@@ -556,15 +559,20 @@ export type WebPayStatutoryEvidenceUploadSessionResponse = {
 export type ActivePaymentAttemptState = {
   kind: "active-payment-attempt";
   message: string;
+  errorCode?: string;
+  retryable?: boolean;
   correlationId?: string;
   parkingSessionId?: string;
   paymentAttemptId?: string;
+  providerSessionId?: string | null;
   status?: string;
   handoff?: WebPayHandoff | null;
   statusUrl?: string | null;
   checkStatusUrl?: string | null;
   paymentMethod?: PaymentMethod | string;
   selectedProviderCode?: string | null;
+  fallbackProviderCode?: string | null;
+  providerProduct?: string | null;
   recoveryState?: WebPayPaymentRecoveryState | string | null;
   replacementAllowed?: boolean;
   amountMinorUnits?: number | null;

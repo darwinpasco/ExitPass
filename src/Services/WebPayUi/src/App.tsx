@@ -36,6 +36,7 @@ import {
   extractPaymentIntentContext,
   formatAmount,
   getResumeUrl,
+  isValidPaymentAttemptId,
   normalizeTicketReference,
   rediscoverStatutoryDiscountPendingLifecycle,
   retrieveReceiptPresentation,
@@ -109,6 +110,11 @@ const paymentMethods: Array<{ code: PaymentMethod; label: string; image: string;
     helper: "Visa or Mastercard"
   }
 ];
+
+const structuredPaymentRecoveryErrorCodes = new Set([
+  "PAYMENT_PROVIDER_HANDOFF_RECONCILIATION_REQUIRED",
+  "PAYMENT_PROVIDER_HANDOFF_REJECTED"
+]);
 
 type EntryMode = "ticket" | "plate";
 type WebPayStage = "INPUT" | "SESSION_RESOLVED" | "REDIRECTING" | "HANDOFF_READY" | "ACTIVE_ATTEMPT" | "ERROR";
@@ -237,6 +243,7 @@ export function App() {
   const [payableBasisRefreshRequired, setPayableBasisRefreshRequired] = useState(false);
   const [isResolving, setIsResolving] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [isCheckingActivePayment, setIsCheckingActivePayment] = useState(false);
   const [stage, setStage] = useState<WebPayStage>("INPUT");
   const [showStatutoryDiscountForm, setShowStatutoryDiscountForm] = useState(false);
   const [statutoryDiscountForm, setStatutoryDiscountForm] = useState<StatutoryDiscountFormState>(defaultStatutoryDiscountForm);
@@ -270,10 +277,15 @@ export function App() {
   const statutorySessionGeneration = useRef(0);
   const statutoryApplicationAttemptedDecisionIds = useRef(new Set<string>());
   const paymentIntentInFlight = useRef(false);
+  const activePaymentStatusGeneration = useRef(0);
   const skipNextStatutoryRecoveryRestore = useRef(false);
   const regularPaymentButtonRef = useRef<HTMLButtonElement | null>(null);
   const regularPaymentConfirmButtonRef = useRef<HTMLButtonElement | null>(null);
   const invoiceCustomerSessionIdRef = useRef<string | null>(null);
+
+  useEffect(() => () => {
+    activePaymentStatusGeneration.current += 1;
+  }, []);
 
   const returnPageMode = getReturnPageMode(window.location.pathname);
   if (isCustomerDigitalSalesInvoicePage(window.location.pathname)) {
@@ -284,6 +296,7 @@ export function App() {
   }
 
   function handleQrDecoded(value: string) {
+    activePaymentStatusGeneration.current += 1;
     pendingEvidenceDecision.current = null;
     statutoryApplicationAttemptedDecisionIds.current.clear();
     statutorySessionGeneration.current += 1;
@@ -316,6 +329,7 @@ export function App() {
   }
 
   function clearLookupState() {
+    activePaymentStatusGeneration.current += 1;
     pendingEvidenceDecision.current = null;
     statutoryApplicationAttemptedDecisionIds.current.clear();
     statutorySessionGeneration.current += 1;
@@ -466,6 +480,7 @@ export function App() {
   }
 
   async function handleResolveParkingSession() {
+    activePaymentStatusGeneration.current += 1;
     const sessionGeneration = statutorySessionGeneration.current + 1;
     statutorySessionGeneration.current = sessionGeneration;
     setError("");
@@ -766,6 +781,9 @@ export function App() {
     } catch (apiError) {
       if (apiError instanceof ActivePaymentAttemptError) {
         const activeAttempt = apiError.activePaymentAttempt;
+        if (isValidPaymentAttemptId(activeAttempt.paymentAttemptId)) {
+          rememberPaymentAttemptForResume(activeAttempt.paymentAttemptId, activeAttempt.correlationId);
+        }
         if (!getResumeUrl(activeAttempt.handoff) && activeAttempt.paymentAttemptId && isQrPaymentHandoff(activeAttempt.handoff)) {
           setActivePaymentAttempt(null);
           setQrPaymentPresentation({
@@ -809,14 +827,120 @@ export function App() {
   }
 
   function handleQrPaymentStatusChange(status: WebPayPaymentAttemptStatusResponse) {
+    applyRecoveredPaymentStatus(status);
+  }
+
+  function applyRecoveredPaymentStatus(status: WebPayPaymentAttemptStatusResponse) {
+    const recoveredPaymentAttemptId = qrPaymentPresentation?.paymentAttemptId ??
+      activePaymentAttempt?.paymentAttemptId ??
+      status.paymentAttemptId;
+    const recoveredCorrelationId = qrPaymentPresentation?.correlationId ??
+      activePaymentAttempt?.correlationId ??
+      status.correlationId;
+    const resumeUrl = getResumeUrl(status.handoff);
+    if (resumeUrl) {
+      setActivePaymentAttempt(null);
+      setQrPaymentPresentation(null);
+      setError("");
+      setStage("REDIRECTING");
+      rememberPaymentAttemptForResume(recoveredPaymentAttemptId, recoveredCorrelationId);
+      redirectToProviderCheckout(resumeUrl);
+      return;
+    }
+
     setResolvedSession((current) => ({
       ...(current ?? {}),
       ...status,
       customerInformationSubmitted: status.customerInformationSubmitted ?? current?.customerInformationSubmitted
     }));
+
+    const presentation: QrPaymentPresentation = {
+      paymentAttemptId: recoveredPaymentAttemptId,
+      correlationId: recoveredCorrelationId,
+      providerCode: status.selectedProviderCode,
+      paymentMethod: status.paymentMethod,
+      amountMinorUnits: status.amountMinorUnits,
+      currency: status.currency,
+      paymentStatus: status.paymentStatus,
+      handoff: status.handoff,
+      recoveryState: status.recoveryState,
+      replacementAllowed: status.replacementAllowed
+    };
+
+    rememberPaymentAttemptForResume(recoveredPaymentAttemptId, recoveredCorrelationId);
+    setError("");
+    if (isPaidStatus(status.paymentStatus) || isQrPaymentHandoff(status.handoff)) {
+      setActivePaymentAttempt(null);
+      setQrPaymentPresentation(presentation);
+      setStage("HANDOFF_READY");
+      return;
+    }
+
+    const recoveredState = status.recoveryState?.trim().toUpperCase() || "RECONCILIATION_REQUIRED";
+    setQrPaymentPresentation(null);
+    setActivePaymentAttempt((current) => ({
+      kind: "active-payment-attempt",
+      message: recoveredState === "UNAVAILABLE"
+        ? "Payment status is unavailable right now. The existing attempt remains preserved; do not start another payment."
+        : "Your existing payment is being checked. Do not start another payment.",
+      errorCode: current?.errorCode,
+      retryable: current?.retryable,
+      correlationId: recoveredCorrelationId || current?.correlationId,
+      parkingSessionId: status.parkingSessionId ?? current?.parkingSessionId,
+      paymentAttemptId: recoveredPaymentAttemptId,
+      providerSessionId: current?.providerSessionId,
+      status: status.paymentStatus ?? current?.status,
+      handoff: status.handoff,
+      paymentMethod: status.paymentMethod ?? current?.paymentMethod,
+      selectedProviderCode: status.selectedProviderCode ?? current?.selectedProviderCode,
+      fallbackProviderCode: current?.fallbackProviderCode,
+      providerProduct: current?.providerProduct,
+      recoveryState: recoveredState,
+      replacementAllowed: status.replacementAllowed === true,
+      amountMinorUnits: status.amountMinorUnits ?? current?.amountMinorUnits,
+      currency: status.currency ?? current?.currency,
+      siteName: status.siteName ?? current?.siteName,
+      ticketReference: status.ticketReference ?? current?.ticketReference,
+      plateNumber: status.plateNumber ?? current?.plateNumber
+    }));
+    setStage("ACTIVE_ATTEMPT");
+  }
+
+  async function handleActivePaymentStatusCheck() {
+    const attempt = activePaymentAttempt;
+    if (!attempt) {
+      return;
+    }
+
+    if (!isValidPaymentAttemptId(attempt.paymentAttemptId)) {
+      setError("The existing payment reference is missing or invalid. Contact parking support using the reference shown below.");
+      return;
+    }
+
+    const generation = activePaymentStatusGeneration.current + 1;
+    activePaymentStatusGeneration.current = generation;
+    setIsCheckingActivePayment(true);
+    setError("");
+    try {
+      const status = await retrievePaymentStatus(attempt.paymentAttemptId, attempt.correlationId);
+      if (activePaymentStatusGeneration.current !== generation) {
+        return;
+      }
+      applyRecoveredPaymentStatus(status);
+    } catch (statusError) {
+      if (activePaymentStatusGeneration.current !== generation) {
+        return;
+      }
+      setError(statusError instanceof Error ? statusError.message : "Payment status is temporarily unavailable. Please try again shortly.");
+    } finally {
+      if (activePaymentStatusGeneration.current === generation) {
+        setIsCheckingActivePayment(false);
+      }
+    }
   }
 
   function handleQrReplacementRequested() {
+    activePaymentStatusGeneration.current += 1;
     setQrPaymentPresentation(null);
     setResult(null);
     setActivePaymentAttempt(null);
@@ -956,8 +1080,11 @@ export function App() {
     }
 
     if (activePaymentAttempt) {
-      if (!continueActivePayment(activePaymentAttempt)) {
-        setError("Payment is already in progress. Please wait a moment before checking again.");
+      const resumeUrl = getResumeUrl(activePaymentAttempt.handoff);
+      if (resumeUrl) {
+        redirectToProviderCheckout(resumeUrl);
+      } else {
+        await handleActivePaymentStatusCheck();
       }
       return;
     }
@@ -1439,6 +1566,9 @@ export function App() {
   }, [invoiceCustomerInformation]);
 
   const activeResumeUrl = getResumeUrl(activePaymentAttempt?.handoff);
+  const activeRecoveryState = activePaymentAttempt?.recoveryState?.trim().toUpperCase() ?? "";
+  const activeReplacementAllowed = activePaymentAttempt?.replacementAllowed === true &&
+    ["REPLACEMENT_ALLOWED", "EXPIRED"].includes(activeRecoveryState);
   const unresolvedSummary = resolvedSession ?? (result ? toParkingSessionResolveResponse(result) : null);
   const summary = regularPaymentSelection
     ? unresolvedSummary
@@ -1757,7 +1887,9 @@ export function App() {
               <p>
                 {activeResumeUrl
                   ? "You already have an active payment for this parking session."
-                  : "You can check this payment status, but it cannot be resumed directly right now."}
+                  : activePaymentAttempt.errorCode && structuredPaymentRecoveryErrorCodes.has(activePaymentAttempt.errorCode)
+                    ? activePaymentAttempt.message
+                    : "You can check this payment status, but it cannot be resumed directly right now."}
               </p>
             </div>
             {activeResumeUrl && (
@@ -1772,14 +1904,16 @@ export function App() {
             <button
               type="button"
               className={activeResumeUrl ? "ghost-button status-button" : "primary-button status-button"}
-              onClick={() => {
-                if (!checkActivePaymentStatus(activePaymentAttempt)) {
-                  setError("Payment is already in progress. Please wait a moment before checking again.");
-                }
-              }}
+              disabled={isCheckingActivePayment}
+              onClick={() => void handleActivePaymentStatusCheck()}
             >
-                Check Status
+              {isCheckingActivePayment ? "Checking Status..." : "Check Status"}
             </button>
+            {activeReplacementAllowed && (
+              <button type="button" className="ghost-button status-button" onClick={handleQrReplacementRequested}>
+                Recheck Before Replacement
+              </button>
+            )}
             <CustomerSupportReference value={activePaymentAttempt.correlationId} />
           </section>
         )}
@@ -3160,26 +3294,6 @@ function toParkingSessionResolveResponse(result: PaymentIntentResponse): Parking
     tariffExpiresAt: result.tariffExpiresAt,
     sessionSummary: result.sessionSummary
   };
-}
-
-function continueActivePayment(activePaymentAttempt: ActivePaymentAttemptState): boolean {
-  const resumeUrl = getResumeUrl(activePaymentAttempt.handoff);
-  if (resumeUrl) {
-    window.location.assign(resumeUrl);
-    return true;
-  }
-
-  return checkActivePaymentStatus(activePaymentAttempt);
-}
-
-function checkActivePaymentStatus(activePaymentAttempt: ActivePaymentAttemptState): boolean {
-  const statusUrl = activePaymentAttempt.checkStatusUrl || activePaymentAttempt.statusUrl;
-  if (statusUrl) {
-    window.location.assign(statusUrl);
-    return true;
-  }
-
-  return false;
 }
 
 function canSubmitApplicationIntent(decision: WebPayStatutoryDiscountDecisionResponse): boolean {

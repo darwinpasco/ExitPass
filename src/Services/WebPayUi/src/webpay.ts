@@ -8,6 +8,7 @@ import type {
   PaymentIntentResponse,
   StatutoryDiscountEntitlementType,
   WebPayPaymentAttemptStatusResponse,
+  WebPayPaymentRecoveryState,
   WebPayReceiptPresentationResponse,
   WebPayHandoff,
   WebPayStatutoryDiscountAvailabilityResponse,
@@ -26,6 +27,8 @@ const statutoryDiscountAvailabilityPath = "/v1/webpay/statutory-discounts/availa
 const statutoryDiscountPendingLifecycleRediscoveryPath = "/v1/webpay/statutory-discounts/pending-lifecycle/rediscover";
 const statutoryDiscountDecisionPath = "/v1/webpay/statutory-discounts/decisions";
 const activePaymentAttemptErrorCode = "ACTIVE_PAYMENT_ATTEMPT_EXISTS";
+const paymentProviderHandoffReconciliationRequiredErrorCode = "PAYMENT_PROVIDER_HANDOFF_RECONCILIATION_REQUIRED";
+const paymentProviderHandoffRejectedErrorCode = "PAYMENT_PROVIDER_HANDOFF_REJECTED";
 const refreshRequiredErrorCode = "PAYABLE_BASIS_REFRESH_REQUIRED";
 const customerDigitalSalesInvoicePath = "/v1/webpay/digital-sales-invoices/presentation";
 
@@ -508,20 +511,25 @@ export async function createPaymentIntent(
   if (!response.ok) {
     const error = payload as ApiError;
     if (isActivePaymentAttemptConflict(response.status, error)) {
+      const errorCode = (error.errorCode ?? "").trim().toUpperCase();
       throw new ActivePaymentAttemptError({
         kind: "active-payment-attempt",
-        message:
-          "You already have an active payment for this parking session. Continue your existing payment or check its status.",
+        message: toActivePaymentRecoveryMessage(errorCode),
+        errorCode,
+        retryable: error.retryable === true,
         correlationId: error.correlationId,
         parkingSessionId: error.parkingSessionId,
         paymentAttemptId: error.paymentAttemptId,
+        providerSessionId: error.providerSessionId,
         status: error.status,
         handoff: normalizeHandoff(error),
         statusUrl: error.statusUrl,
         checkStatusUrl: error.checkStatusUrl,
         paymentMethod: error.paymentMethod,
         selectedProviderCode: error.selectedProviderCode,
-        recoveryState: error.recoveryState,
+        fallbackProviderCode: error.fallbackProviderCode,
+        providerProduct: error.providerProduct,
+        recoveryState: normalizeActivePaymentRecoveryState(errorCode, error),
         replacementAllowed: error.replacementAllowed,
         amountMinorUnits: error.amountMinorUnits,
         currency: error.currency,
@@ -1053,7 +1061,48 @@ export function formatAmount(amountMinorUnits: number, currency: string): string
 }
 
 export function isActivePaymentAttemptConflict(statusCode: number, error: ApiError): boolean {
-  return statusCode === 409 && (error.errorCode ?? "").toUpperCase() === activePaymentAttemptErrorCode;
+  const errorCode = (error.errorCode ?? "").trim().toUpperCase();
+  return statusCode === 409 && [
+    activePaymentAttemptErrorCode,
+    paymentProviderHandoffReconciliationRequiredErrorCode,
+    paymentProviderHandoffRejectedErrorCode
+  ].includes(errorCode);
+}
+
+export function isValidPaymentAttemptId(value?: string | null): value is string {
+  return typeof value === "string" &&
+    /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value.trim());
+}
+
+function toActivePaymentRecoveryMessage(errorCode: string): string {
+  switch (errorCode) {
+    case paymentProviderHandoffReconciliationRequiredErrorCode:
+      return "Your existing payment may still be processing. Check its status; do not start another payment.";
+    case paymentProviderHandoffRejectedErrorCode:
+      return "The existing provider handoff could not be confirmed safely. Check the recorded payment status or contact support.";
+    default:
+      return "You already have an active payment for this parking session. Continue your existing payment or check its status.";
+  }
+}
+
+function normalizeActivePaymentRecoveryState(
+  errorCode: string,
+  error: ApiError
+): WebPayPaymentRecoveryState | string | null | undefined {
+  const explicit = error.recoveryState?.trim().toUpperCase();
+  if (["NONE", "RECONCILIATION_REQUIRED", "REPLACEMENT_ALLOWED", "UNAVAILABLE", "EXPIRED"].includes(explicit ?? "")) {
+    return explicit;
+  }
+
+  if (errorCode === paymentProviderHandoffReconciliationRequiredErrorCode) {
+    return "RECONCILIATION_REQUIRED";
+  }
+
+  if (errorCode === paymentProviderHandoffRejectedErrorCode) {
+    return "UNAVAILABLE";
+  }
+
+  return error.recoveryState;
 }
 
 export function getResumeUrl(handoff?: WebPayHandoff | null): string | undefined {
