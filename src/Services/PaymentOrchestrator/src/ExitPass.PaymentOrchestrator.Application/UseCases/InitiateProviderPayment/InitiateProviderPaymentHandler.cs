@@ -172,6 +172,21 @@ public sealed class InitiateProviderPaymentHandler
                         exception.ErrorCode,
                         cancellationToken);
                 }
+                else if (exception.Classification ==
+                         ProviderPaymentInitiationFailureClassification.VerifiedCreateRejectedNoOrder)
+                {
+                    await _providerSessionRepository.MarkInitiationRejectedAfterDispatchAsync(
+                        reservation.ProviderSession.ProviderSessionRecordId,
+                        request.PaymentAttemptId,
+                        exception.ErrorCode,
+                        exception.ProviderDiagnosticCode
+                            ?? throw new InvalidOperationException(
+                                "Verified create rejection requires a provider diagnostic code."),
+                        exception.ProviderFailureStage
+                            ?? throw new InvalidOperationException(
+                                "Verified create rejection requires a provider failure stage."),
+                        cancellationToken);
+                }
 
                 var controlled = MapControlledInitiationFailure(exception.Classification);
                 throw new ProviderSessionInitiationPendingException(
@@ -179,7 +194,9 @@ public sealed class InitiateProviderPaymentHandler
                     controlled.Message,
                     controlled.Retryable,
                     request.PaymentAttemptId,
-                    exception.Classification == ProviderPaymentInitiationFailureClassification.ConclusivePreDispatchUnavailable
+                    exception.Classification is
+                        ProviderPaymentInitiationFailureClassification.ConclusivePreDispatchUnavailable or
+                        ProviderPaymentInitiationFailureClassification.VerifiedCreateRejectedNoOrder
                         ? "FAILED"
                         : "DISPATCHING",
                     exception.Classification);
@@ -283,6 +300,10 @@ public sealed class InitiateProviderPaymentHandler
             ProviderPaymentInitiationFailureClassification.VerifiedTerminalNonCollectible => new(
                 "PAYMENT_PROVIDER_ORDER_NONCOLLECTIBLE",
                 "The provider verified that this payment order cannot collect payment.",
+                Retryable: false),
+            ProviderPaymentInitiationFailureClassification.VerifiedCreateRejectedNoOrder => new(
+                "PAYMENT_PROVIDER_CREATE_REJECTED_NO_ORDER",
+                "The provider rejected the create request and verified that no payment order was created.",
                 Retryable: false),
             _ => new(
                 "PAYMENT_PROVIDER_HANDOFF_REJECTED",

@@ -49,6 +49,19 @@ public interface IProviderSessionRepository
         CancellationToken cancellationToken) => Task.CompletedTask;
 
     /// <summary>
+    /// Records verified evidence that the provider received and rejected a create request
+    /// without creating an order. Unlike a pre-dispatch failure, this keeps dispatch confirmed
+    /// while making the no-order evidence durable before fallback is considered.
+    /// </summary>
+    Task MarkInitiationRejectedAfterDispatchAsync(
+        Guid providerSessionRecordId,
+        Guid paymentAttemptId,
+        string failureEvidenceCode,
+        string providerDiagnosticCode,
+        string providerFailureStage,
+        CancellationToken cancellationToken) => Task.CompletedTask;
+
+    /// <summary>
     /// Completes a previously reserved provider-session initiation with the provider handoff result.
     /// </summary>
     /// <param name="providerSessionRecordId">The reserved provider-session record identifier.</param>

@@ -50,6 +50,141 @@ public sealed class PayMongoCheckoutAdapterInitiationTests
         Assert.Equal("PAYMONGO_DISPATCH_REDIRECT_REJECTED", exception.ErrorCode);
     }
 
+    [Theory]
+    [InlineData("api_key_not_found")]
+    [InlineData("account_not_activated")]
+    public async Task CreatePaymentSessionAsync_WhenProviderDocumentsNoOrderRejection_ClassifiesVerifiedRejection(
+        string reasonCode)
+    {
+        var adapter = CreateAdapter(new RespondingHandler(ErrorResponse(
+            HttpStatusCode.Unauthorized,
+            reasonCode)));
+
+        var exception = await Assert.ThrowsAsync<ProviderPaymentInitiationException>(() =>
+            adapter.CreatePaymentSessionAsync(CreateCommand(), CancellationToken.None));
+
+        Assert.Equal(
+            ProviderPaymentInitiationFailureClassification.VerifiedCreateRejectedNoOrder,
+            exception.Classification);
+        Assert.Equal("PAYMONGO_CREATE_REJECTED_NO_ORDER", exception.ErrorCode);
+        Assert.Equal(reasonCode, exception.ProviderDiagnosticCode);
+        Assert.Equal("CREATE_HTTP_RESPONSE", exception.ProviderFailureStage);
+    }
+
+    [Theory]
+    [InlineData("api_key_required")]
+    [InlineData("authentication_invalid")]
+    [InlineData("secret_key_required")]
+    [InlineData("unrecognized_auth_error")]
+    public async Task CreatePaymentSessionAsync_WhenUnauthorizedReasonDoesNotProveNoOrder_RemainsConfigurationFailure(
+        string reasonCode)
+    {
+        var adapter = CreateAdapter(new RespondingHandler(ErrorResponse(
+            HttpStatusCode.Unauthorized,
+            reasonCode)));
+
+        var exception = await Assert.ThrowsAsync<ProviderPaymentInitiationException>(() =>
+            adapter.CreatePaymentSessionAsync(CreateCommand(), CancellationToken.None));
+
+        Assert.Equal(
+            ProviderPaymentInitiationFailureClassification.SecurityOrConfiguration,
+            exception.Classification);
+        Assert.Equal("PAYMONGO_REQUEST_REJECTED", exception.ErrorCode);
+        Assert.Equal("PAYMONGO_ERROR_ENVELOPE_VALID", exception.ProviderDiagnosticCode);
+        Assert.Equal("CREATE_HTTP_RESPONSE", exception.ProviderFailureStage);
+    }
+
+    [Fact]
+    public async Task CreatePaymentSessionAsync_WhenAllowedReasonHasDifferentHttpStatus_RemainsConfigurationFailure()
+    {
+        var adapter = CreateAdapter(new RespondingHandler(ErrorResponse(
+            HttpStatusCode.BadRequest,
+            "api_key_not_found")));
+
+        var exception = await Assert.ThrowsAsync<ProviderPaymentInitiationException>(() =>
+            adapter.CreatePaymentSessionAsync(CreateCommand(), CancellationToken.None));
+
+        Assert.Equal(
+            ProviderPaymentInitiationFailureClassification.SecurityOrConfiguration,
+            exception.Classification);
+        Assert.Equal("PAYMONGO_ERROR_ENVELOPE_VALID", exception.ProviderDiagnosticCode);
+    }
+
+    [Fact]
+    public async Task CreatePaymentSessionAsync_WhenUnauthorizedResponseHasConflictingCodes_RemainsConfigurationFailure()
+    {
+        var response = new HttpResponseMessage(HttpStatusCode.Unauthorized)
+        {
+            Content = new StringContent("""
+                {
+                  "errors": [
+                    { "code": "api_key_not_found" },
+                    { "code": "authentication_invalid" }
+                  ]
+                }
+                """)
+        };
+        var adapter = CreateAdapter(new RespondingHandler(response));
+
+        var exception = await Assert.ThrowsAsync<ProviderPaymentInitiationException>(() =>
+            adapter.CreatePaymentSessionAsync(CreateCommand(), CancellationToken.None));
+
+        Assert.Equal(
+            ProviderPaymentInitiationFailureClassification.SecurityOrConfiguration,
+            exception.Classification);
+        Assert.Equal("PAYMONGO_MULTIPLE_ERROR_CODES", exception.ProviderDiagnosticCode);
+    }
+
+    [Fact]
+    public async Task CreatePaymentSessionAsync_WhenOneErrorMemberIsMalformed_RefusesVerifiedRejection()
+    {
+        var adapter = CreateAdapter(new RespondingHandler(new HttpResponseMessage(HttpStatusCode.Unauthorized)
+        {
+            Content = new StringContent("""
+                { "errors": [ { "code": "api_key_not_found" }, {} ] }
+                """)
+        }));
+
+        var exception = await Assert.ThrowsAsync<ProviderPaymentInitiationException>(() =>
+            adapter.CreatePaymentSessionAsync(CreateCommand(), CancellationToken.None));
+
+        Assert.Equal(
+            ProviderPaymentInitiationFailureClassification.SecurityOrConfiguration,
+            exception.Classification);
+        Assert.Equal("PAYMONGO_REQUEST_REJECTED", exception.ErrorCode);
+        Assert.Equal("PAYMONGO_INVALID_ERROR_ENVELOPE", exception.ProviderDiagnosticCode);
+    }
+
+    [Fact]
+    public async Task CreatePaymentSessionAsync_WhenErrorCarriesCheckoutEvidence_RefusesVerifiedRejection()
+    {
+        var adapter = CreateAdapter(new RespondingHandler(new HttpResponseMessage(HttpStatusCode.Unauthorized)
+        {
+            Content = new StringContent("""
+                {
+                  "errors": [ { "code": "api_key_not_found" } ],
+                  "data": {
+                    "id": "cs_review_fixture",
+                    "type": "checkout_session",
+                    "attributes": {
+                      "checkout_url": "https://checkout.paymongo.com/review-fixture",
+                      "payment_intent": { "id": "pi_review_fixture" }
+                    }
+                  }
+                }
+                """)
+        }));
+
+        var exception = await Assert.ThrowsAsync<ProviderPaymentInitiationException>(() =>
+            adapter.CreatePaymentSessionAsync(CreateCommand(), CancellationToken.None));
+
+        Assert.Equal(
+            ProviderPaymentInitiationFailureClassification.SecurityOrConfiguration,
+            exception.Classification);
+        Assert.Equal("PAYMONGO_REQUEST_REJECTED", exception.ErrorCode);
+        Assert.Equal("PAYMONGO_CONTRADICTORY_ORDER_EVIDENCE", exception.ProviderDiagnosticCode);
+    }
+
     private static PayMongoCheckoutAdapter CreateAdapter(HttpMessageHandler handler)
     {
         var options = Options.Create(new PayMongoOptions
@@ -80,6 +215,21 @@ public sealed class PayMongoCheckoutAdapterInitiationTests
         "/webhook",
         new Dictionary<string, string>(),
         "ExitPass Parking Fee");
+
+    private static HttpResponseMessage ErrorResponse(HttpStatusCode statusCode, string reasonCode) =>
+        new(statusCode)
+        {
+            Content = new StringContent($$"""
+                {
+                  "errors": [
+                    {
+                      "code": "{{reasonCode}}",
+                      "detail": "provider detail must not be exposed"
+                    }
+                  ]
+                }
+                """)
+        };
 
     private sealed class ThrowingHandler : HttpMessageHandler
     {
