@@ -503,9 +503,34 @@ public sealed class WebPayPaymentIntentHandler
         var latest = await _providerSessionRepository.FindLatestByParkingSessionIdAsync(
             resolvedParking.ParkingSessionId!.Value,
             cancellationToken);
+        var requiresConfirmedRejectionReadback = primaryFailureClassification ==
+            ProviderPaymentInitiationFailureClassification.VerifiedCreateRejectedNoOrder;
+        if (requiresConfirmedRejectionReadback && latest is null)
+        {
+            return WebPayPaymentIntentResult.Failure(new WebPayPaymentIntentError(
+                409,
+                "PAYMENT_PROVIDER_HANDOFF_RECONCILIATION_REQUIRED",
+                "The verified provider rejection could not be read back durably. Refresh payment status before starting another provider order.",
+                true,
+                correlationId,
+                resolvedParking.ParkingSessionId,
+                primaryAttempt.PaymentAttemptId,
+                "DISPATCHING",
+                PaymentMethod: paymentMethod,
+                AmountMinorUnits: resolvedParking.NetPayableMinorUnits,
+                Currency: resolvedParking.Currency,
+                SiteName: WebPayDisplayNameSanitizer.ResolveSiteName(resolvedParking.SiteName),
+                TicketReference: BlankToNull(resolvedParking.TicketReference),
+                PlateNumber: BlankToNull(resolvedParking.PlateNumber),
+                SelectedProviderCode: primaryProvider,
+                FallbackProviderCode: secondaryProvider));
+        }
+
         if (latest is not null &&
             (latest.PaymentAttemptId != primaryAttempt.PaymentAttemptId ||
-             !IsSafeCreateFailureForFallback(latest)))
+             (requiresConfirmedRejectionReadback
+                 ? !IsVerifiedCreateRejectedNoOrder(latest)
+                 : !IsConclusivePreDispatchFailure(latest))))
         {
             return WebPayPaymentIntentResult.Failure(BuildProviderReconciliationError(
                 latest,
@@ -683,13 +708,16 @@ public sealed class WebPayPaymentIntentHandler
         }
         catch (ProviderSessionInitiationPendingException exception)
         {
-            var conclusivelyUnavailable = exception.FailureClassification is
-                ProviderPaymentInitiationFailureClassification.ConclusivePreDispatchUnavailable or
+            var conclusivelyUnavailableBeforeDispatch = exception.FailureClassification ==
+                ProviderPaymentInitiationFailureClassification.ConclusivePreDispatchUnavailable;
+            var verifiedCreateRejectedNoOrder = exception.FailureClassification ==
                 ProviderPaymentInitiationFailureClassification.VerifiedCreateRejectedNoOrder;
             return WebPayPaymentIntentResult.Failure(new WebPayPaymentIntentError(
-                conclusivelyUnavailable ? 503 : 409,
-                conclusivelyUnavailable ? "PAYMENT_PROVIDER_UNAVAILABLE_BEFORE_DISPATCH" : exception.ErrorCode,
-                conclusivelyUnavailable
+                conclusivelyUnavailableBeforeDispatch || verifiedCreateRejectedNoOrder ? 503 : 409,
+                conclusivelyUnavailableBeforeDispatch
+                    ? "PAYMENT_PROVIDER_UNAVAILABLE_BEFORE_DISPATCH"
+                    : exception.ErrorCode,
+                conclusivelyUnavailableBeforeDispatch
                     ? "Both configured WebPay providers are currently unavailable to accept a new payment order."
                     : exception.Message,
                 exception.Retryable,

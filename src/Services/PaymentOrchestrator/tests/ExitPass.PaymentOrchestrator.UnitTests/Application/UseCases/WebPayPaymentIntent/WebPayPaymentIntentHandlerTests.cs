@@ -227,6 +227,13 @@ public sealed class WebPayPaymentIntentHandlerTests
             PaymentAttemptId,
             "FAILED",
             ProviderPaymentInitiationFailureClassification.VerifiedCreateRejectedNoOrder));
+        fixture.ProviderSessions.EnqueueLatestProviderSessionByParking(null);
+        fixture.ProviderSessions.EnqueueLatestProviderSessionByParking(null);
+        fixture.ProviderSessions.EnqueueLatestProviderSessionByParking(
+            VerifiedCreateRejectedProviderSession("PAYMONGO", "AUB") with
+            {
+                PaymentAttemptId = PaymentAttemptId
+            });
 
         var result = await fixture.Sut.HandleAsync(DefaultRequest("QRPH"), CancellationToken.None);
 
@@ -238,6 +245,55 @@ public sealed class WebPayPaymentIntentHandlerTests
         Assert.Equal(new[] { "PAYMONGO", "AUB" }, fixture.Handoff.CapturedRequests.Select(item => item.ProviderCode));
         Assert.Equal(1, fixture.CentralPms.FinalizePaymentAttemptCallCount);
         Assert.Equal(PaymentAttemptId, fixture.CentralPms.FinalizedPaymentAttemptId);
+    }
+
+    [Fact]
+    public async Task WebPayPaymentIntent_WhenConfirmedCreateRejectionCannotBeReadBack_CreatesNoSecondaryOrder()
+    {
+        var fixture = CreateFixture("QRPH", "PAYMONGO", "AUB");
+        fixture.Handoff.EnqueueException(new ProviderSessionInitiationPendingException(
+            "PAYMENT_PROVIDER_CREATE_REJECTED_NO_ORDER",
+            "The provider rejected the create request without creating an order.",
+            retryable: false,
+            PaymentAttemptId,
+            "FAILED",
+            ProviderPaymentInitiationFailureClassification.VerifiedCreateRejectedNoOrder));
+
+        var result = await fixture.Sut.HandleAsync(DefaultRequest("QRPH"), CancellationToken.None);
+
+        Assert.False(result.Succeeded);
+        Assert.Equal(409, result.Error!.StatusCode);
+        Assert.Equal("PAYMENT_PROVIDER_HANDOFF_RECONCILIATION_REQUIRED", result.Error.ErrorCode);
+        Assert.Single(fixture.Handoff.CapturedRequests);
+        Assert.Equal("PAYMONGO", fixture.Handoff.CapturedRequests[0].ProviderCode);
+        Assert.Equal(0, fixture.CentralPms.FinalizePaymentAttemptCallCount);
+        Assert.Equal(1, fixture.CentralPms.CreatePaymentAttemptCallCount);
+    }
+
+    [Fact]
+    public async Task WebPayPaymentIntent_WhenConfirmedCreateRejectionReadbackBelongsToAnotherAttempt_CreatesNoSecondaryOrder()
+    {
+        var fixture = CreateFixture("QRPH", "PAYMONGO", "AUB");
+        fixture.Handoff.EnqueueException(new ProviderSessionInitiationPendingException(
+            "PAYMENT_PROVIDER_CREATE_REJECTED_NO_ORDER",
+            "The provider rejected the create request without creating an order.",
+            retryable: false,
+            PaymentAttemptId,
+            "FAILED",
+            ProviderPaymentInitiationFailureClassification.VerifiedCreateRejectedNoOrder));
+        fixture.ProviderSessions.EnqueueLatestProviderSessionByParking(null);
+        fixture.ProviderSessions.EnqueueLatestProviderSessionByParking(null);
+        fixture.ProviderSessions.EnqueueLatestProviderSessionByParking(
+            VerifiedCreateRejectedProviderSession("PAYMONGO", "AUB"));
+
+        var result = await fixture.Sut.HandleAsync(DefaultRequest("QRPH"), CancellationToken.None);
+
+        Assert.False(result.Succeeded);
+        Assert.Equal(409, result.Error!.StatusCode);
+        Assert.Equal("PAYMENT_PROVIDER_HANDOFF_RECONCILIATION_REQUIRED", result.Error.ErrorCode);
+        Assert.Single(fixture.Handoff.CapturedRequests);
+        Assert.Equal(0, fixture.CentralPms.FinalizePaymentAttemptCallCount);
+        Assert.Equal(1, fixture.CentralPms.CreatePaymentAttemptCallCount);
     }
 
     [Fact]
@@ -257,7 +313,6 @@ public sealed class WebPayPaymentIntentHandlerTests
             PaymentAttemptId,
             "FAILED",
             ProviderPaymentInitiationFailureClassification.VerifiedCreateRejectedNoOrder));
-
         var result = await fixture.Sut.HandleAsync(DefaultRequest("QRPH"), CancellationToken.None);
 
         Assert.False(result.Succeeded);
@@ -331,6 +386,44 @@ public sealed class WebPayPaymentIntentHandlerTests
         Assert.Equal(1, fixture.Handoff.InitiateCallCount);
         Assert.Equal(0, fixture.CentralPms.FinalizePaymentAttemptCallCount);
         Assert.Single(fixture.CentralPms.CapturedPaymentProviders);
+    }
+
+    [Fact]
+    public async Task WebPayPaymentIntent_WhenPayMongoSecondaryConfirmsCreateRejected_DoesNotLoopOrMisreportPreDispatch()
+    {
+        var fixture = CreateFixture("QRPH", "AUB", "PAYMONGO");
+        var replacementAttemptId = Guid.Parse("88888888-8888-8888-8888-888888888888");
+        fixture.CentralPms.EnqueueCreateAttemptResult(CentralPmsWebPayResult<CentralPmsPaymentAttempt>.Success(
+            new CentralPmsPaymentAttempt(PaymentAttemptId, "PENDING_PROVIDER", "AUB_QRPH", false)));
+        fixture.CentralPms.EnqueueCreateAttemptResult(CentralPmsWebPayResult<CentralPmsPaymentAttempt>.Success(
+            new CentralPmsPaymentAttempt(replacementAttemptId, "PENDING_PROVIDER", "PAYMONGO_CHECKOUT_SESSION", false)));
+        fixture.Handoff.EnqueueException(new ProviderSessionInitiationPendingException(
+            "PAYMENT_PROVIDER_UNAVAILABLE",
+            "The selected payment provider is unavailable before dispatch.",
+            retryable: true,
+            PaymentAttemptId,
+            "FAILED",
+            ProviderPaymentInitiationFailureClassification.ConclusivePreDispatchUnavailable));
+        fixture.Handoff.EnqueueException(new ProviderSessionInitiationPendingException(
+            "PAYMENT_PROVIDER_CREATE_REJECTED_NO_ORDER",
+            "The provider rejected the create request and verified that no payment order was created.",
+            retryable: false,
+            replacementAttemptId,
+            "FAILED",
+            ProviderPaymentInitiationFailureClassification.VerifiedCreateRejectedNoOrder));
+
+        var result = await fixture.Sut.HandleAsync(DefaultRequest("QRPH"), CancellationToken.None);
+
+        Assert.False(result.Succeeded);
+        Assert.Equal(503, result.Error!.StatusCode);
+        Assert.Equal("PAYMENT_PROVIDER_CREATE_REJECTED_NO_ORDER", result.Error.ErrorCode);
+        Assert.DoesNotContain("before dispatch", result.Error.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal("PAYMONGO", result.Error.SelectedProviderCode);
+        Assert.Equal(replacementAttemptId, result.Error.PaymentAttemptId);
+        Assert.Equal(2, fixture.Handoff.InitiateCallCount);
+        Assert.Equal(new[] { "AUB", "PAYMONGO" }, fixture.Handoff.CapturedRequests.Select(item => item.ProviderCode));
+        Assert.Equal(1, fixture.CentralPms.FinalizePaymentAttemptCallCount);
+        Assert.Equal(2, fixture.CentralPms.CreatePaymentAttemptCallCount);
     }
 
     [Fact]
@@ -2367,11 +2460,16 @@ public sealed class WebPayPaymentIntentHandlerTests
 
     private sealed class FakeProviderSessionRepository : IProviderSessionRepository
     {
+        private readonly Queue<ProviderSessionRecord?> _latestProviderSessionsByParking = new();
+
         public ProviderSessionRecord? LatestActiveProviderSession { get; set; }
 
         public ProviderSessionRecord? LatestProviderSessionByParking { get; set; }
 
         public ProviderSessionRecord? LatestProviderSessionByPaymentAttempt { get; set; }
+
+        public void EnqueueLatestProviderSessionByParking(ProviderSessionRecord? providerSession) =>
+            _latestProviderSessionsByParking.Enqueue(providerSession);
 
         public Task<ProviderSessionInitiationReservationResult> TryReserveInitiationAsync(
             ProviderSessionInitiationReservation reservation,
@@ -2416,7 +2514,9 @@ public sealed class WebPayPaymentIntentHandlerTests
         public Task<ProviderSessionRecord?> FindLatestByParkingSessionIdAsync(
             Guid parkingSessionId,
             CancellationToken cancellationToken) =>
-            Task.FromResult(LatestProviderSessionByParking);
+            Task.FromResult(_latestProviderSessionsByParking.Count > 0
+                ? _latestProviderSessionsByParking.Dequeue()
+                : LatestProviderSessionByParking);
 
         public Task<ProviderSessionRecord?> FindLatestByPaymentAttemptIdAsync(
             Guid paymentAttemptId,
