@@ -35,6 +35,11 @@ type AutomaticPollingControl = {
   stop: () => void;
 };
 
+type StatusRequestOwnership = {
+  generation: number;
+  token: symbol;
+};
+
 export function PaymentQrHandoffPanel({
   initialPresentation,
   onStatusChange,
@@ -46,7 +51,8 @@ export function PaymentQrHandoffPanel({
   const [isChecking, setIsChecking] = useState(false);
   const [statusError, setStatusError] = useState("");
   const [automaticChecksComplete, setAutomaticChecksComplete] = useState(false);
-  const requestInFlight = useRef(false);
+  const requestInFlight = useRef<StatusRequestOwnership | null>(null);
+  const requestGeneration = useRef(0);
   const automaticPollingControl = useRef<AutomaticPollingControl | null>(null);
   const onStatusChangeRef = useRef(onStatusChange);
 
@@ -93,6 +99,9 @@ export function PaymentQrHandoffPanel({
   }, [qrPayload]);
 
   useEffect(() => {
+    const generation = requestGeneration.current + 1;
+    requestGeneration.current = generation;
+    requestInFlight.current = null;
     let active = true;
     let timer: number | undefined;
     let completedChecks = 0;
@@ -134,12 +143,13 @@ export function PaymentQrHandoffPanel({
         return;
       }
 
-      if (requestInFlight.current) {
+      if (requestInFlight.current !== null) {
         scheduleNext();
         return;
       }
 
-      requestInFlight.current = true;
+      const ownership = { generation, token: Symbol("qr-status-request") };
+      requestInFlight.current = ownership;
       setIsChecking(true);
       try {
         const response = await retrievePaymentStatus(
@@ -172,9 +182,11 @@ export function PaymentQrHandoffPanel({
           stop();
         }
       } finally {
-        requestInFlight.current = false;
-        if (active) {
-          setIsChecking(false);
+        if (requestInFlight.current === ownership) {
+          requestInFlight.current = null;
+          if (active) {
+            setIsChecking(false);
+          }
         }
       }
     }
@@ -188,22 +200,27 @@ export function PaymentQrHandoffPanel({
       if (automaticPollingControl.current === control) {
         automaticPollingControl.current = null;
       }
-      requestInFlight.current = false;
     };
   }, [initialPresentation.correlationId, initialPresentation.paymentAttemptId]);
 
   const refreshStatus = async () => {
-    if (requestInFlight.current) {
+    if (requestInFlight.current !== null) {
       return;
     }
 
-    requestInFlight.current = true;
+    const generation = requestGeneration.current;
+    const ownership = { generation, token: Symbol("qr-status-request") };
+    requestInFlight.current = ownership;
     setIsChecking(true);
     try {
       const response = await retrievePaymentStatus(
         presentation.paymentAttemptId,
         presentation.correlationId ?? undefined
       );
+      if (requestGeneration.current !== generation) {
+        return;
+      }
+
       setPresentation((current) => mergeQrPaymentPresentation(current, response));
       setStatusError("");
       onStatusChangeRef.current?.(response);
@@ -213,11 +230,17 @@ export function PaymentQrHandoffPanel({
         automaticPollingControl.current?.stop();
       }
     } catch (error) {
+      if (requestGeneration.current !== generation) {
+        return;
+      }
+
       setStatusError(error instanceof Error ? error.message : "Payment status is temporarily unavailable.");
       automaticPollingControl.current?.rearm();
     } finally {
-      requestInFlight.current = false;
-      setIsChecking(false);
+      if (requestInFlight.current === ownership) {
+        requestInFlight.current = null;
+        setIsChecking(false);
+      }
     }
   };
 

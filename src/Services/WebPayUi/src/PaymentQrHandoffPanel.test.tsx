@@ -168,6 +168,75 @@ describe("PaymentQrHandoffPanel", () => {
     expect(fetchMock).toHaveBeenCalledTimes(3);
   });
 
+  it("does not let a stale attempt request clear ownership of a newer in-flight request", async () => {
+    vi.useFakeTimers();
+    let resolveOldRequest!: (value: unknown) => void;
+    let resolveNewRequest!: (value: unknown) => void;
+    const oldRequest = new Promise((resolve) => {
+      resolveOldRequest = resolve;
+    });
+    const newRequest = new Promise((resolve) => {
+      resolveNewRequest = resolve;
+    });
+    const response = (body: unknown) => ({
+      ok: true,
+      status: 200,
+      json: async () => body
+    });
+    const fetchMock = vi.fn()
+      .mockReturnValueOnce(oldRequest)
+      .mockReturnValueOnce(newRequest)
+      .mockResolvedValue(response(statusResponse()));
+    vi.stubGlobal("fetch", fetchMock);
+    const onStatusChange = vi.fn();
+    const nextPresentation = {
+      ...initialPresentation,
+      paymentAttemptId: "88888888-8888-4888-8888-888888888888",
+      correlationId: "99999999-9999-4999-8999-999999999999"
+    };
+
+    const { rerender } = render(
+      <PaymentQrHandoffPanel initialPresentation={initialPresentation} onStatusChange={onStatusChange} />
+    );
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    rerender(<PaymentQrHandoffPanel initialPresentation={nextPresentation} onStatusChange={onStatusChange} />);
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+
+    await act(async () => {
+      resolveOldRequest(response(statusResponse({ paymentStatus: "PAID" })));
+      await Promise.resolve();
+      await Promise.resolve();
+      await vi.advanceTimersByTimeAsync(qrStatusPollIntervalMs * 2);
+    });
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(onStatusChange).not.toHaveBeenCalled();
+    expect(screen.getByRole("heading", { name: /scan to pay with qrph/i })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /checking status/i })).toBeDisabled();
+
+    await act(async () => {
+      resolveNewRequest(response(statusResponse({
+        paymentAttemptId: nextPresentation.paymentAttemptId,
+        correlationId: nextPresentation.correlationId
+      })));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(onStatusChange).toHaveBeenCalledTimes(1);
+    expect(onStatusChange).toHaveBeenLastCalledWith(expect.objectContaining({
+      paymentAttemptId: nextPresentation.paymentAttemptId
+    }));
+  });
+
   it("shows reconciliation without offering a replacement", async () => {
     stubStatus(statusResponse({ recoveryState: "RECONCILIATION_REQUIRED", replacementAllowed: false }));
     render(<PaymentQrHandoffPanel initialPresentation={initialPresentation} onRequestReplacement={vi.fn()} />);
