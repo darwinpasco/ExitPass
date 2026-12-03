@@ -183,12 +183,11 @@ public sealed class QueryProviderSessionStatusHandler
         var correlationId = command.CorrelationId ?? providerSession.CorrelationId;
         var providerCommand = new ProviderStatusQueryCommand(
             providerSession.ProviderSessionId,
-            isAubLostCreateScope
-                ? providerSession.MerchantOrderReference
-                : providerSession.ProviderReference,
+            providerSession.ProviderReference,
             providerSession.AmountMinorUnits,
             providerSession.CurrencyCode,
-            correlationId);
+            correlationId,
+            providerSession.MerchantOrderReference);
 
         _logger.LogInformation(
             "Querying provider session status. ProviderCode {ProviderCode}, ProviderProduct {ProviderProduct}, ProviderSessionId {ProviderSessionId}",

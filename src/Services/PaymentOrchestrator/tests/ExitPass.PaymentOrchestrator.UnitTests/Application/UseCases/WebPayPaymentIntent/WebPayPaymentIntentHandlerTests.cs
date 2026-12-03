@@ -1,6 +1,7 @@
 using ExitPass.PaymentOrchestrator.Application.Abstractions.Integrations;
 using ExitPass.PaymentOrchestrator.Application.Abstractions.Persistence;
 using ExitPass.PaymentOrchestrator.Application.Abstractions.Providers;
+using ExitPass.PaymentOrchestrator.Application.UseCases.InitiateProviderPayment;
 using ExitPass.PaymentOrchestrator.Application.UseCases.WebPayPaymentIntents;
 using ExitPass.PaymentOrchestrator.Contracts.Internal;
 using ExitPass.PaymentOrchestrator.Contracts.Payments;
@@ -174,8 +175,71 @@ public sealed class WebPayPaymentIntentHandlerTests
     }
 
     [Theory]
+    [InlineData("PAYMONGO", "AUB", "AUB_QRPH", "AUB_QRPH_DEV")]
+    [InlineData("AUB", "PAYMONGO", "PAYMONGO_CHECKOUT_SESSION", "PAYMONGO_CHECKOUT_SESSION")]
+    public async Task WebPayPaymentIntent_WhenEnabledPrimaryFailsConclusivelyBeforeDispatch_CreatesSecondaryOrderOnce(
+        string primary,
+        string secondary,
+        string expectedCentralRail,
+        string expectedProduct)
+    {
+        var fixture = CreateFixture("QRPH", primary, secondary);
+        var replacementAttemptId = Guid.Parse("88888888-8888-8888-8888-888888888888");
+        fixture.CentralPms.EnqueueCreateAttemptResult(CentralPmsWebPayResult<CentralPmsPaymentAttempt>.Success(
+            new CentralPmsPaymentAttempt(PaymentAttemptId, "PENDING_PROVIDER", ResolveExpectedRail(primary), false)));
+        fixture.CentralPms.EnqueueCreateAttemptResult(CentralPmsWebPayResult<CentralPmsPaymentAttempt>.Success(
+            new CentralPmsPaymentAttempt(replacementAttemptId, "PENDING_PROVIDER", expectedCentralRail, false)));
+        fixture.Handoff.EnqueueException(new ProviderSessionInitiationPendingException(
+            "PAYMENT_PROVIDER_UNAVAILABLE",
+            "The selected payment provider is unavailable before dispatch.",
+            retryable: true,
+            PaymentAttemptId,
+            "FAILED",
+            ProviderPaymentInitiationFailureClassification.ConclusivePreDispatchUnavailable));
+
+        var result = await fixture.Sut.HandleAsync(DefaultRequest("QRPH"), CancellationToken.None);
+
+        Assert.True(result.Succeeded);
+        Assert.Equal(secondary, result.Response!.SelectedProviderCode);
+        Assert.Equal("FALLBACK_PROVIDER_SELECTED_RUNTIME_PRE_DISPATCH_UNAVAILABLE", result.Response.RoutingReason);
+        Assert.Equal(replacementAttemptId, result.Response.PaymentAttemptId);
+        Assert.Equal(2, fixture.Handoff.InitiateCallCount);
+        Assert.Equal(new[] { primary, secondary }, fixture.Handoff.CapturedRequests.Select(item => item.ProviderCode));
+        Assert.Equal(expectedProduct, fixture.Handoff.CapturedRequests[1].ProviderProduct);
+        Assert.Equal(new[] { ResolveExpectedRail(primary), expectedCentralRail }, fixture.CentralPms.CapturedPaymentProviders);
+        Assert.Equal(1, fixture.CentralPms.FinalizePaymentAttemptCallCount);
+        Assert.Equal(PaymentAttemptId, fixture.CentralPms.FinalizedPaymentAttemptId);
+    }
+
+    [Fact]
+    public async Task WebPayPaymentIntent_WhenPrimaryCreateResponseIsLost_DoesNotCreateSecondaryOrder()
+    {
+        var fixture = CreateFixture("QRPH", "PAYMONGO", "AUB");
+        fixture.Handoff.EnqueueException(new ProviderSessionInitiationPendingException(
+            "PAYMENT_PROVIDER_HANDOFF_RECONCILIATION_REQUIRED",
+            "The provider create result is uncertain.",
+            retryable: true,
+            PaymentAttemptId,
+            "DISPATCHING",
+            ProviderPaymentInitiationFailureClassification.DispatchUncertain));
+
+        var result = await fixture.Sut.HandleAsync(DefaultRequest("QRPH"), CancellationToken.None);
+
+        Assert.False(result.Succeeded);
+        Assert.Equal(409, result.Error!.StatusCode);
+        Assert.Equal("PAYMENT_PROVIDER_HANDOFF_RECONCILIATION_REQUIRED", result.Error.ErrorCode);
+        Assert.Equal(1, fixture.Handoff.InitiateCallCount);
+        Assert.Equal(0, fixture.CentralPms.FinalizePaymentAttemptCallCount);
+        Assert.Single(fixture.CentralPms.CapturedPaymentProviders);
+    }
+
+    private static string ResolveExpectedRail(string provider) =>
+        string.Equals(provider, "AUB", StringComparison.OrdinalIgnoreCase)
+            ? "AUB_QRPH"
+            : "PAYMONGO_CHECKOUT_SESSION";
+
+    [Theory]
     [InlineData("PAYMONGO", "AUB", "AUB", "AUB_QRPH_DEV")]
-    [InlineData("AUB", "PAYMONGO", "PAYMONGO", "PAYMONGO_CHECKOUT_SESSION")]
     public async Task WebPayPaymentIntent_WhenPreviousPrimaryIsVerifiedNonCollectible_SelectsSecondaryForNewAttempt(
         string primary,
         string secondary,
@@ -238,9 +302,7 @@ public sealed class WebPayPaymentIntentHandlerTests
     }
 
     [Theory]
-    [InlineData("PAYMONGO", "AUB", null)]
     [InlineData("AUB", "PAYMONGO", null)]
-    [InlineData("PAYMONGO", "AUB", "AUB")]
     [InlineData("AUB", "PAYMONGO", "PAYMONGO")]
     public async Task WebPayPaymentIntent_WhenSecondaryIsVerifiedNonCollectible_ReturnsProviderOrderExhausted(
         string primary,
@@ -261,6 +323,24 @@ public sealed class WebPayPaymentIntentHandlerTests
         Assert.Equal(persistedFallback, result.Error.FallbackProviderCode);
         Assert.False(fixture.CreatePaymentAttemptWasCalled);
         Assert.Null(fixture.CapturedInitiateRequest);
+    }
+
+    [Fact]
+    public async Task WebPayPaymentIntent_WhenAubFailureDoesNotProveOrderNoncollectible_RefusesSecondaryOrder()
+    {
+        var fixture = CreateFixture("QRPH", "PAYMONGO", "AUB");
+        fixture.ProviderSessions.LatestProviderSessionByParking = TerminalProviderSession("AUB", null) with
+        {
+            SessionStatus = "FAILED"
+        };
+
+        var result = await fixture.Sut.HandleAsync(DefaultRequest("QRPH"), CancellationToken.None);
+
+        Assert.False(result.Succeeded);
+        Assert.Equal(409, result.Error!.StatusCode);
+        Assert.Equal("PAYMENT_PROVIDER_HANDOFF_RECONCILIATION_REQUIRED", result.Error.ErrorCode);
+        Assert.Equal(0, fixture.Handoff.InitiateCallCount);
+        Assert.False(fixture.CreatePaymentAttemptWasCalled);
     }
 
     /// <summary>
@@ -1780,6 +1860,7 @@ public sealed class WebPayPaymentIntentHandlerTests
         private readonly Queue<CentralPmsWebPayResult<CentralPmsPaymentAttempt>> _createAttemptResults = new();
         private readonly Queue<CentralPmsWebPayResult<CentralPmsResolvedParking>> _resolveResults = new();
         private readonly List<Guid> _capturedTariffSnapshotIds = new();
+        private readonly List<string> _capturedPaymentProviders = new();
 
         public bool ResolveVendorParkingWasCalled { get; private set; }
 
@@ -1810,6 +1891,8 @@ public sealed class WebPayPaymentIntentHandlerTests
         public string? CapturedTicketReference { get; private set; }
 
         public IReadOnlyList<Guid> CapturedTariffSnapshotIds => _capturedTariffSnapshotIds;
+
+        public IReadOnlyList<string> CapturedPaymentProviders => _capturedPaymentProviders;
 
         public void EnqueueCreateAttemptResult(CentralPmsWebPayResult<CentralPmsPaymentAttempt> result)
         {
@@ -1854,6 +1937,7 @@ public sealed class WebPayPaymentIntentHandlerTests
             CreatePaymentAttemptWasCalled = true;
             CreatePaymentAttemptCallCount++;
             CapturedPaymentProvider = paymentProvider;
+            _capturedPaymentProviders.Add(paymentProvider);
             CapturedPaymentMethod = paymentMethod;
             CapturedInvoiceCustomerInformation = invoiceCustomerInformation;
             _capturedTariffSnapshotIds.Add(tariffSnapshotId);
@@ -2070,11 +2154,18 @@ public sealed class WebPayPaymentIntentHandlerTests
 
     private sealed class CapturingProviderPaymentHandoffInitiator : IProviderPaymentHandoffInitiator
     {
+        private readonly Queue<Exception> _exceptions = new();
+        private readonly List<InitiateProviderPaymentRequest> _capturedRequests = new();
+
         public InitiateProviderPaymentRequest? CapturedRequest { get; private set; }
+
+        public IReadOnlyList<InitiateProviderPaymentRequest> CapturedRequests => _capturedRequests;
 
         public int InitiateCallCount { get; private set; }
 
-        public InvalidOperationException? ExceptionToThrow { get; set; }
+        public Exception? ExceptionToThrow { get; set; }
+
+        public void EnqueueException(Exception exception) => _exceptions.Enqueue(exception);
 
         public Task<InitiateProviderPaymentResponse> InitiateAsync(
             InitiateProviderPaymentRequest request,
@@ -2082,6 +2173,12 @@ public sealed class WebPayPaymentIntentHandlerTests
         {
             InitiateCallCount++;
             CapturedRequest = request;
+            _capturedRequests.Add(request);
+            if (_exceptions.Count > 0)
+            {
+                throw _exceptions.Dequeue();
+            }
+
             if (ExceptionToThrow is not null)
             {
                 throw ExceptionToThrow;

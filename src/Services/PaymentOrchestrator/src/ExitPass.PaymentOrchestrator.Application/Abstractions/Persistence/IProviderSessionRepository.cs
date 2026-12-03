@@ -38,6 +38,17 @@ public interface IProviderSessionRepository
         CancellationToken cancellationToken) => Task.CompletedTask;
 
     /// <summary>
+    /// Records verified evidence that a create operation failed before any provider order was
+    /// dispatched. This transition is the only initiation failure that may authorize the caller
+    /// to retire the attempt and select its configured secondary provider.
+    /// </summary>
+    Task MarkInitiationFailedBeforeDispatchAsync(
+        Guid providerSessionRecordId,
+        Guid paymentAttemptId,
+        string failureEvidenceCode,
+        CancellationToken cancellationToken) => Task.CompletedTask;
+
+    /// <summary>
     /// Completes a previously reserved provider-session initiation with the provider handoff result.
     /// </summary>
     /// <param name="providerSessionRecordId">The reserved provider-session record identifier.</param>

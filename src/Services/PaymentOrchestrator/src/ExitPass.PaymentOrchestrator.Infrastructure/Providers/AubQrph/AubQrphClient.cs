@@ -170,13 +170,24 @@ public sealed class AubQrphClient
             throw new AubQrphProtocolException("AUB_QRPH_INVALID_PAYMENT_EVIDENCE", "AUB QRPh query response did not contain valid payment evidence.");
         }
 
+        // AUB documents fee_type as optional for the specific Instapay inquiry as well.
+        // This integration is explicitly PHP-only; omission therefore uses the persisted
+        // product currency, while any explicit non-PHP value remains a hard mismatch.
+        var currency = GetOptional(responseFields, "fee_type") ?? "PHP";
+        if (!string.Equals(currency, "PHP", StringComparison.Ordinal))
+        {
+            throw new AubQrphProtocolException(
+                "AUB_QRPH_STATUS_CURRENCY_MISMATCH",
+                "AUB QRPh query currency did not match the configured QRPh currency.");
+        }
+
         return new AubQrphQueryResponse(
             invoiceId,
             outTradeNo,
             transactionId,
             PaymentCompleted: true,
             totalFee,
-            GetOptional(responseFields, "fee_type"),
+            currency,
             completedAt,
             responseFields);
     }
@@ -336,6 +347,13 @@ public sealed class AubQrphClient
                 "AUB_QRPH_DISPATCH_TIMEOUT",
                 "AUB QRPh dispatch result is uncertain after a transport timeout.",
                 AubQrphFailureClassification.DispatchUncertain);
+        }
+        catch (HttpRequestException ex) when (ex.HttpRequestError == HttpRequestError.NameResolutionError)
+        {
+            throw new AubQrphProtocolException(
+                "AUB_QRPH_NAME_RESOLUTION_FAILED",
+                "AUB QRPh was unavailable before a provider order could be dispatched.",
+                AubQrphFailureClassification.ConclusivePreDispatchUnavailable);
         }
         catch (HttpRequestException)
         {

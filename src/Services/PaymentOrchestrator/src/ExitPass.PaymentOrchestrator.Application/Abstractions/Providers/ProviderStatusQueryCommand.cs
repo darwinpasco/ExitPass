@@ -22,9 +22,11 @@ namespace ExitPass.PaymentOrchestrator.Application.Abstractions.Providers;
 /// <param name="ExpectedAmountMinor">Optional expected amount in minor currency units.</param>
 /// <param name="ExpectedCurrencyCode">Optional expected ISO currency code.</param>
 /// <param name="CorrelationId">Optional cross-service correlation identifier.</param>
+/// <param name="MerchantOrderReference">Immutable merchant order identity, when the provider contract distinguishes it from a provider transaction reference.</param>
 public sealed record ProviderStatusQueryCommand(
     string ProviderSessionId,
     string? ProviderReference,
     long? ExpectedAmountMinor,
     string? ExpectedCurrencyCode,
-    Guid? CorrelationId);
+    Guid? CorrelationId,
+    string? MerchantOrderReference = null);

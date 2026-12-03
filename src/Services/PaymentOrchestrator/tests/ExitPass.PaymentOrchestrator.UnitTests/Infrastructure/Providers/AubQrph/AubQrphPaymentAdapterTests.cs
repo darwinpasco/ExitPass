@@ -128,10 +128,11 @@ public sealed class AubQrphPaymentAdapterTests
         var result = await adapter.QueryProviderSessionStatusAsync(
             new ProviderStatusQueryCommand(
                 "1234567890123456",
-                "EP_ORDER_0001",
+                null,
                 5000,
                 "PHP",
-                Guid.NewGuid()),
+                Guid.NewGuid(),
+                "EP_ORDER_0001"),
             CancellationToken.None);
 
         Assert.False(result.ReportableToCentralPms);
@@ -147,7 +148,7 @@ public sealed class AubQrphPaymentAdapterTests
         var adapter = CreateAdapter(fixture, (_, _) => CapturingHandler.Xml(response));
 
         var result = await adapter.QueryProviderSessionStatusAsync(
-            new ProviderStatusQueryCommand("1234567890123456", "EP_ORDER_0001", 5000, "PHP", Guid.NewGuid()),
+            new ProviderStatusQueryCommand("1234567890123456", null, 5000, "PHP", Guid.NewGuid(), "EP_ORDER_0001"),
             CancellationToken.None);
 
         Assert.True(result.ReportableToCentralPms);
@@ -182,7 +183,7 @@ public sealed class AubQrphPaymentAdapterTests
             fixture.SignatureService);
 
         var result = await adapter.QueryProviderSessionStatusAsync(
-            new ProviderStatusQueryCommand(string.Empty, "EP_ORDER_0001", 5000, "PHP", Guid.NewGuid()),
+            new ProviderStatusQueryCommand(string.Empty, null, 5000, "PHP", Guid.NewGuid(), "EP_ORDER_0001"),
             CancellationToken.None);
 
         Assert.True(result.ReportableToCentralPms);
@@ -300,7 +301,7 @@ public sealed class AubQrphPaymentAdapterTests
     }
 
     [Fact]
-    public async Task VerifyWebhookAsync_WithAuthenticatedNonzeroPaymentResult_MapsVerifiedTerminalNoncollectibleEvidence()
+    public async Task VerifyWebhookAsync_WithAuthenticatedNonzeroPaymentResult_RemainsReconciliationOwned()
     {
         using var fixture = new AubQrphTestFixture();
         var adapter = CreateAdapter(fixture, (_, _) => CapturingHandler.Xml(string.Empty));
@@ -312,12 +313,38 @@ public sealed class AubQrphPaymentAdapterTests
             CancellationToken.None);
 
         Assert.True(result.IsAuthentic);
-        Assert.True(result.IsTerminal);
+        Assert.False(result.IsTerminal);
         Assert.False(result.IsSuccess);
-        Assert.Equal(CanonicalPaymentOutcomeStatus.Failed, result.CanonicalStatus);
+        Assert.Equal(CanonicalPaymentOutcomeStatus.PendingProvider, result.CanonicalStatus);
         Assert.Equal(
-            AubQrphFailureClassification.VerifiedTerminalNonCollectible.ToString(),
+            "PAYMENT_FAILED_ORDER_COLLECTIBILITY_UNRESOLVED",
             result.RawAttributes["failure_classification"]);
+    }
+
+    [Fact]
+    public async Task VerifyWebhookAsync_SignedFailureFollowedBySignedSuccess_PreservesLateSuccessEvidence()
+    {
+        using var fixture = new AubQrphTestFixture();
+        var adapter = CreateAdapter(fixture, (_, _) => CapturingHandler.Xml(string.Empty));
+        var failedFields = NotificationFields(fixture);
+        failedFields["pay_result"] = "1";
+        var succeededFields = NotificationFields(fixture);
+        succeededFields["pay_result"] = "0";
+        succeededFields["time_end"] = "20261202204630";
+
+        var failed = await adapter.VerifyWebhookAsync(
+            new ProviderWebhookRequest(new Dictionary<string, string>(), fixture.SignProviderFields(failedFields)),
+            CancellationToken.None);
+        var succeeded = await adapter.VerifyWebhookAsync(
+            new ProviderWebhookRequest(new Dictionary<string, string>(), fixture.SignProviderFields(succeededFields)),
+            CancellationToken.None);
+
+        Assert.True(failed.IsAuthentic);
+        Assert.False(failed.IsTerminal);
+        Assert.True(succeeded.IsAuthentic);
+        Assert.True(succeeded.IsTerminal);
+        Assert.True(succeeded.IsSuccess);
+        Assert.NotEqual(failed.EventId, succeeded.EventId);
     }
 
     [Theory]

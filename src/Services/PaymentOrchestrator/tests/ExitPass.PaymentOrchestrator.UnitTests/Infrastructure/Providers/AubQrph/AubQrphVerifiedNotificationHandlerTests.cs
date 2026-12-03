@@ -63,6 +63,37 @@ public sealed class AubQrphVerifiedNotificationHandlerTests
     }
 
     [Fact]
+    public async Task ProcessAsync_SignedFailureThenLateSuccess_AcknowledgesBothAndReportsOnlySuccess()
+    {
+        using var fixture = new AubQrphTestFixture();
+        var dependencies = CreateDependencies(fixture, PersistedSession());
+        var processor = CreateProcessor(fixture, dependencies);
+        var failureFields = AubQrphPaymentAdapterTests.NotificationFields(fixture);
+        failureFields["pay_result"] = "1";
+        var successFields = AubQrphPaymentAdapterTests.NotificationFields(fixture);
+        successFields["pay_result"] = "0";
+        successFields["time_end"] = "20261202204630";
+
+        var failure = await processor.ProcessAsync(
+            new ProviderWebhookRequest(new Dictionary<string, string>(), fixture.SignProviderFields(failureFields)),
+            CancellationToken.None);
+        var success = await processor.ProcessAsync(
+            new ProviderWebhookRequest(new Dictionary<string, string>(), fixture.SignProviderFields(successFields)),
+            CancellationToken.None);
+
+        Assert.True(failure.Acknowledged, failure.Code);
+        Assert.True(success.Acknowledged, success.Code);
+        dependencies.ProviderSessions.Verify(repository => repository.MarkWebhookOutcomeAsync(
+            "AUB", "1234567890123456", "AUB-TXN-1", "PENDINGPROVIDER", It.IsAny<CancellationToken>()), Times.Once);
+        dependencies.ProviderSessions.Verify(repository => repository.MarkWebhookOutcomeAsync(
+            "AUB", "1234567890123456", "AUB-TXN-1", "SUCCEEDED", It.IsAny<CancellationToken>()), Times.Once);
+        dependencies.Reporter.Verify(reporter => reporter.ReportVerifiedOutcomeAsync(
+            It.IsAny<VerifiedPaymentOutcomeReport>(), It.IsAny<CancellationToken>()), Times.Once);
+        dependencies.WebhookEvents.Verify(repository => repository.AddAsync(
+            It.IsAny<ProviderWebhookEventRecord>(), It.IsAny<CancellationToken>()), Times.Exactly(2));
+    }
+
+    [Fact]
     public async Task ProcessAsync_WhenOptionalAttachIsPresentButMismatched_RejectsPersistedBinding()
     {
         using var fixture = new AubQrphTestFixture();
@@ -175,10 +206,13 @@ public sealed class AubQrphVerifiedNotificationHandlerTests
         providerSessions.Setup(repository => repository.MarkWebhookOutcomeAsync(
                 "AUB", "1234567890123456", "AUB-TXN-1", "SUCCEEDED", It.IsAny<CancellationToken>()))
             .Returns(Task.CompletedTask);
+        providerSessions.Setup(repository => repository.MarkWebhookOutcomeAsync(
+                "AUB", "1234567890123456", "AUB-TXN-1", "PENDINGPROVIDER", It.IsAny<CancellationToken>()))
+            .Returns(Task.CompletedTask);
 
         var webhookEvents = new Mock<IProviderWebhookEventRepository>(MockBehavior.Strict);
         webhookEvents.Setup(repository => repository.ExistsByProviderEventIdAsync(
-                "AUB", "AUB-TXN-1", It.IsAny<CancellationToken>()))
+                "AUB", It.Is<string>(value => value.Length == 64), It.IsAny<CancellationToken>()))
             .ReturnsAsync(false);
         webhookEvents.Setup(repository => repository.AddAsync(
                 It.IsAny<ProviderWebhookEventRecord>(), It.IsAny<CancellationToken>()))
@@ -197,7 +231,7 @@ public sealed class AubQrphVerifiedNotificationHandlerTests
         "AUB",
         "AUB_QRPH_DEV",
         "1234567890123456",
-        "EP_ORDER_0001",
+        null,
         "PENDING",
         null,
         "000201010212qr-payload",

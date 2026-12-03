@@ -133,8 +133,72 @@ public sealed class RecoverProviderPaymentOutcomeHandlerTests
         await adapter.Received(1).QueryProviderSessionStatusAsync(
             Arg.Is<ProviderStatusQueryCommand>(query =>
                 query.ProviderSessionId == string.Empty &&
-                query.ProviderReference == "EP_ORDER_0001"),
+                query.ProviderReference == null &&
+                query.MerchantOrderReference == "EP_ORDER_0001"),
             Arg.Any<CancellationToken>());
+    }
+
+    [Fact]
+    public async Task HandleAsync_WhenCentralReportingTemporarilyFails_RetryKeepsMerchantOrderAndProviderTransactionDistinct()
+    {
+        var repository = Substitute.For<IProviderSessionRepository>();
+        var session = CreateAubProviderSession(providerReference: null);
+        repository.FindLatestByPaymentAttemptIdAsync(PaymentAttemptId, Arg.Any<CancellationToken>())
+            .Returns(_ => session);
+        repository.FindByProviderSessionIdAsync("AUB", session.ProviderSessionId, Arg.Any<CancellationToken>())
+            .Returns(_ => session);
+        repository.MarkWebhookOutcomeAsync(
+                "AUB",
+                session.ProviderSessionId,
+                "AUB-TXN-1",
+                "PAID",
+                Arg.Any<CancellationToken>())
+            .Returns(_ =>
+            {
+                session = session with { ProviderReference = "AUB-TXN-1", SessionStatus = "PAID" };
+                return Task.CompletedTask;
+            });
+
+        var commands = new List<ProviderStatusQueryCommand>();
+        var adapter = Substitute.For<IProviderStatusQueryAdapter>();
+        adapter.ProviderCode.Returns("AUB");
+        adapter.ProviderProduct.Returns("AUB_QRPH_DEV");
+        adapter.QueryProviderSessionStatusAsync(Arg.Any<ProviderStatusQueryCommand>(), Arg.Any<CancellationToken>())
+            .Returns(call =>
+            {
+                commands.Add(call.Arg<ProviderStatusQueryCommand>());
+                return new ProviderStatusQueryResult(
+                    "AUB",
+                    "AUB_QRPH_DEV",
+                    session.ProviderSessionId,
+                    "AUB-TXN-1",
+                    "SUCCESS",
+                    CanonicalPaymentOutcomeStatus.Succeeded,
+                    IsTerminal: true,
+                    IsSuccess: true,
+                    Retryable: false,
+                    ReportableToCentralPms: true,
+                    AmountMinor: 5000,
+                    CurrencyCode: "PHP",
+                    ProviderObservedAtUtc: DateTimeOffset.Parse("2026-12-02T12:45:30Z"),
+                    CorrelationId,
+                    ErrorCode: null,
+                    ErrorMessage: null,
+                    Diagnostics: new Dictionary<string, string>());
+            });
+        var reporter = new FailOnceOutcomeReporter();
+        var handler = CreateHandler(repository, adapter, reporter);
+
+        await Assert.ThrowsAsync<HttpRequestException>(() =>
+            handler.HandleAsync(CreateCommand(), CancellationToken.None));
+        var retry = await handler.HandleAsync(CreateCommand(), CancellationToken.None);
+
+        Assert.True(retry.Reported);
+        Assert.Equal(2, commands.Count);
+        Assert.All(commands, command => Assert.Equal("EP_ORDER_0001", command.MerchantOrderReference));
+        Assert.Null(commands[0].ProviderReference);
+        Assert.Equal("AUB-TXN-1", commands[1].ProviderReference);
+        Assert.Equal(2, reporter.Attempts);
     }
 
     private static PayMongoCheckoutAdapter CreatePayMongoAdapter(HttpMessageHandler handler)
@@ -201,7 +265,7 @@ public sealed class RecoverProviderPaymentOutcomeHandlerTests
             "AUB",
             "AUB_QRPH_DEV",
             string.Empty,
-            "EP_ORDER_0001",
+            null,
             "PENDING",
             null,
             null,
@@ -218,6 +282,46 @@ public sealed class RecoverProviderPaymentOutcomeHandlerTests
             MerchantOrderReference: "EP_ORDER_0001",
             DispatchState: "DISPATCHING",
             ParkingSessionId: ParkingSessionId);
+
+    private static ProviderSessionRecord CreateAubProviderSession(string? providerReference) =>
+        new(
+            Guid.Parse("fe7e9805-c355-49b5-a775-bcded171c6b0"),
+            PaymentAttemptId,
+            "AUB",
+            "AUB_QRPH_DEV",
+            "1234567890123456",
+            providerReference,
+            "PENDING",
+            null,
+            "000201010212",
+            DateTimeOffset.Parse("2026-12-02T13:00:00Z"),
+            "webpay:test:aub-recovery",
+            CorrelationId,
+            "{}",
+            "{}",
+            DateTimeOffset.Parse("2026-12-02T10:00:00Z"),
+            5000,
+            "PHP",
+            MerchantProfileCode: "AUB_DEV",
+            ProviderEnvironment: "TEST",
+            MerchantOrderReference: "EP_ORDER_0001",
+            DispatchState: "DISPATCH_CONFIRMED",
+            ParkingSessionId: ParkingSessionId);
+
+    private sealed class FailOnceOutcomeReporter : ICentralPmsPaymentOutcomeReporter
+    {
+        public int Attempts { get; private set; }
+
+        public Task ReportVerifiedOutcomeAsync(
+            VerifiedPaymentOutcomeReport report,
+            CancellationToken cancellationToken)
+        {
+            Attempts++;
+            return Attempts == 1
+                ? Task.FromException(new HttpRequestException("synthetic Central PMS outage"))
+                : Task.CompletedTask;
+        }
+    }
 
     private static string PaidCheckoutStatusResponse() =>
         $$"""

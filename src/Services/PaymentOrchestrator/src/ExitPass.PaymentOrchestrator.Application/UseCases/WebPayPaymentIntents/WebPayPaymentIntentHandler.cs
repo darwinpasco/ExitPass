@@ -10,6 +10,7 @@ using ExitPass.PaymentOrchestrator.Application.Observability;
 using ExitPass.PaymentOrchestrator.Application.UseCases.InitiateProviderPayment;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
+using System.Text.Json;
 
 namespace ExitPass.PaymentOrchestrator.Application.UseCases.WebPayPaymentIntents;
 
@@ -384,6 +385,19 @@ public sealed class WebPayPaymentIntentHandler
         }
         catch (ProviderSessionInitiationPendingException exception)
         {
+            if (exception.FailureClassification ==
+                    ProviderPaymentInitiationFailureClassification.ConclusivePreDispatchUnavailable)
+            {
+                return await TryRuntimePreDispatchFallbackAsync(
+                    request,
+                    route,
+                    attempt,
+                    resolvedParking,
+                    paymentMethod,
+                    correlationId,
+                    cancellationToken);
+            }
+
             _logger.LogWarning(
                 exception,
                 "Provider handoff cannot be initiated because durable initiation state already exists. PaymentMethod {PaymentMethod}, SelectedProviderCode {SelectedProviderCode}, PaymentAttemptId {PaymentAttemptId}, ProviderSessionStatus {ProviderSessionStatus}, CorrelationId {CorrelationId}",
@@ -446,6 +460,280 @@ public sealed class WebPayPaymentIntentHandler
             handoff,
             correlationId));
     }
+
+    private async Task<WebPayPaymentIntentResult> TryRuntimePreDispatchFallbackAsync(
+        WebPayPaymentIntentRequest request,
+        ResolvePaymentProviderRouteResponse primaryRoute,
+        CentralPmsPaymentAttempt primaryAttempt,
+        CentralPmsResolvedParking resolvedParking,
+        string paymentMethod,
+        Guid correlationId,
+        CancellationToken cancellationToken)
+    {
+        var primaryProvider = primaryRoute.SelectedProviderCode ?? string.Empty;
+        var secondaryProvider = primaryRoute.FallbackProviderCode;
+        if (!primaryRoute.IsFallbackEligible ||
+            string.IsNullOrWhiteSpace(secondaryProvider) ||
+            string.Equals(primaryProvider, secondaryProvider, StringComparison.OrdinalIgnoreCase))
+        {
+            return WebPayPaymentIntentResult.Failure(BuildRuntimeProviderUnavailableError(
+                resolvedParking,
+                paymentMethod,
+                primaryProvider,
+                secondaryProvider,
+                primaryAttempt.PaymentAttemptId,
+                correlationId));
+        }
+
+        if (_preDispatchAvailabilityResolver is not null &&
+            !_preDispatchAvailabilityResolver.Resolve(secondaryProvider, paymentMethod).IsAvailable)
+        {
+            return WebPayPaymentIntentResult.Failure(BuildRuntimeProviderUnavailableError(
+                resolvedParking,
+                paymentMethod,
+                primaryProvider,
+                secondaryProvider,
+                primaryAttempt.PaymentAttemptId,
+                correlationId));
+        }
+
+        var latest = await _providerSessionRepository.FindLatestByParkingSessionIdAsync(
+            resolvedParking.ParkingSessionId!.Value,
+            cancellationToken);
+        if (latest is not null &&
+            (latest.PaymentAttemptId != primaryAttempt.PaymentAttemptId ||
+             !IsConclusivePreDispatchFailure(latest)))
+        {
+            return WebPayPaymentIntentResult.Failure(BuildProviderReconciliationError(
+                latest,
+                resolvedParking,
+                paymentMethod,
+                resolvedParking.NetPayableMinorUnits!.Value,
+                resolvedParking.Currency!,
+                correlationId));
+        }
+
+        var finalized = await _centralPmsClient.FinalizePaymentAttemptAsync(
+            primaryAttempt.PaymentAttemptId,
+            "FAILED",
+            RequestedBy,
+            $"webpay-runtime-fallback:{primaryAttempt.PaymentAttemptId:N}:{correlationId:N}",
+            correlationId,
+            cancellationToken);
+        if (!finalized.Succeeded)
+        {
+            return WebPayPaymentIntentResult.Failure(MapCentralPmsError(finalized.Error, correlationId));
+        }
+
+        var refreshed = await _centralPmsClient.ResolveVendorParkingAsync(
+            resolvedParking.SiteGroupId,
+            resolvedParking.SiteId,
+            resolvedParking.VendorSystemId,
+            resolvedParking.PlateNumber,
+            resolvedParking.TicketReference,
+            correlationId,
+            cancellationToken);
+        if (!refreshed.Succeeded || refreshed.Value is null)
+        {
+            return WebPayPaymentIntentResult.Failure(MapCentralPmsError(refreshed.Error, correlationId));
+        }
+
+        var fallbackParking = refreshed.Value;
+        if (!HasAuthoritativePayableBasis(fallbackParking) ||
+            fallbackParking.ParkingSessionId != resolvedParking.ParkingSessionId ||
+            fallbackParking.TariffSnapshotId != resolvedParking.TariffSnapshotId ||
+            fallbackParking.NetPayableMinorUnits != resolvedParking.NetPayableMinorUnits ||
+            !string.Equals(fallbackParking.Currency, resolvedParking.Currency, StringComparison.OrdinalIgnoreCase))
+        {
+            return WebPayPaymentIntentResult.Failure(new WebPayPaymentIntentError(
+                409,
+                "PAYABLE_BASIS_CHANGED_DURING_PROVIDER_FALLBACK",
+                "The payable basis changed while selecting the secondary payment provider. Refresh parking details before retrying.",
+                true,
+                correlationId,
+                resolvedParking.ParkingSessionId,
+                primaryAttempt.PaymentAttemptId,
+                PaymentMethod: paymentMethod,
+                AmountMinorUnits: fallbackParking.NetPayableMinorUnits,
+                Currency: fallbackParking.Currency,
+                SiteName: WebPayDisplayNameSanitizer.ResolveSiteName(fallbackParking.SiteName),
+                TicketReference: BlankToNull(fallbackParking.TicketReference),
+                PlateNumber: BlankToNull(fallbackParking.PlateNumber),
+                SelectedProviderCode: primaryProvider,
+                FallbackProviderCode: secondaryProvider));
+        }
+
+        var fallbackRail = ResolveCentralPmsPaymentProviderRail(secondaryProvider, paymentMethod);
+        if (fallbackRail is null)
+        {
+            return WebPayPaymentIntentResult.Failure(BuildRuntimeProviderUnavailableError(
+                fallbackParking,
+                paymentMethod,
+                primaryProvider,
+                secondaryProvider,
+                primaryAttempt.PaymentAttemptId,
+                correlationId));
+        }
+
+        var fallbackRoute = primaryRoute with
+        {
+            SelectedProviderCode = secondaryProvider,
+            FallbackProviderCode = null,
+            RoutingReason = "FALLBACK_PROVIDER_SELECTED_RUNTIME_PRE_DISPATCH_UNAVAILABLE",
+            IsFallbackEligible = false
+        };
+        var fallbackIdempotencyKey =
+            $"webpay-runtime-fallback:{primaryAttempt.PaymentAttemptId:N}:{Normalize(secondaryProvider)}:{correlationId:N}";
+        var fallbackAttemptResolution = await CreatePaymentAttemptWithOrphanRecoveryAsync(
+            fallbackParking,
+            fallbackRail,
+            paymentMethod,
+            MapInvoiceCustomerInformation(request.InvoiceCustomerInformation),
+            fallbackIdempotencyKey,
+            correlationId,
+            cancellationToken);
+        if (fallbackAttemptResolution.Error is not null)
+        {
+            return WebPayPaymentIntentResult.Failure(fallbackAttemptResolution.Error);
+        }
+
+        var fallbackAttempt = fallbackAttemptResolution.Attempt
+            ?? throw new InvalidOperationException("Fallback payment attempt resolution returned no attempt and no error.");
+        fallbackParking = fallbackAttemptResolution.Parking ?? fallbackParking;
+
+        string fallbackProduct;
+        try
+        {
+            fallbackProduct = _providerProductResolver.ResolveProviderProduct(secondaryProvider, paymentMethod);
+        }
+        catch (InvalidOperationException exception)
+        {
+            return WebPayPaymentIntentResult.Failure(BuildProviderConfigurationError(
+                exception,
+                fallbackParking,
+                paymentMethod,
+                secondaryProvider,
+                null,
+                null,
+                correlationId,
+                fallbackAttempt.PaymentAttemptId));
+        }
+
+        var metadata = BuildProviderMetadata(
+            fallbackAttempt.PaymentAttemptId,
+            fallbackParking,
+            paymentMethod,
+            fallbackRoute,
+            fallbackProduct,
+            correlationId);
+        try
+        {
+            var successUrl = BuildReturnUrl(
+                _returnUrlOptions.PublicBaseUrl,
+                _returnUrlOptions.PaymentSuccessPath,
+                fallbackAttempt.PaymentAttemptId,
+                correlationId,
+                "success");
+            var cancelUrl = BuildReturnUrl(
+                _returnUrlOptions.PublicBaseUrl,
+                _returnUrlOptions.PaymentCancelPath,
+                fallbackAttempt.PaymentAttemptId,
+                correlationId,
+                "cancelled");
+            var fallbackHandoff = await _handoffInitiator.InitiateAsync(
+                new InitiateProviderPaymentRequest(
+                    fallbackAttempt.PaymentAttemptId,
+                    secondaryProvider,
+                    fallbackProduct,
+                    paymentMethod,
+                    fallbackParking.NetPayableMinorUnits!.Value,
+                    fallbackParking.Currency!,
+                    BuildCustomerDescription(fallbackParking),
+                    fallbackIdempotencyKey,
+                    successUrl,
+                    "/webpay/payment/failed",
+                    cancelUrl,
+                    "/v1/provider/webhooks",
+                    metadata,
+                    BuildCustomerDisplayName()),
+                cancellationToken);
+
+            _metrics.WebPayPaymentIntentCreated(paymentMethod, secondaryProvider);
+            _logger.LogWarning(
+                "Selected configured secondary after conclusive runtime non-dispatch. PrimaryProviderCode {PrimaryProviderCode}, SecondaryProviderCode {SecondaryProviderCode}, PrimaryPaymentAttemptId {PrimaryPaymentAttemptId}, SecondaryPaymentAttemptId {SecondaryPaymentAttemptId}, CorrelationId {CorrelationId}",
+                primaryProvider,
+                secondaryProvider,
+                primaryAttempt.PaymentAttemptId,
+                fallbackAttempt.PaymentAttemptId,
+                correlationId);
+            return WebPayPaymentIntentResult.Success(BuildPaymentIntentResponse(
+                fallbackAttempt.PaymentAttemptId,
+                fallbackParking,
+                paymentMethod,
+                fallbackRoute,
+                fallbackHandoff,
+                correlationId));
+        }
+        catch (ProviderSessionInitiationPendingException exception)
+        {
+            var conclusivelyUnavailable = exception.FailureClassification ==
+                ProviderPaymentInitiationFailureClassification.ConclusivePreDispatchUnavailable;
+            return WebPayPaymentIntentResult.Failure(new WebPayPaymentIntentError(
+                conclusivelyUnavailable ? 503 : 409,
+                conclusivelyUnavailable ? "PAYMENT_PROVIDER_UNAVAILABLE_BEFORE_DISPATCH" : exception.ErrorCode,
+                conclusivelyUnavailable
+                    ? "Both configured WebPay providers are currently unavailable to accept a new payment order."
+                    : exception.Message,
+                exception.Retryable,
+                correlationId,
+                fallbackParking.ParkingSessionId,
+                exception.PaymentAttemptId,
+                exception.Status,
+                PaymentMethod: paymentMethod,
+                AmountMinorUnits: fallbackParking.NetPayableMinorUnits,
+                Currency: fallbackParking.Currency,
+                SiteName: WebPayDisplayNameSanitizer.ResolveSiteName(fallbackParking.SiteName),
+                TicketReference: BlankToNull(fallbackParking.TicketReference),
+                PlateNumber: BlankToNull(fallbackParking.PlateNumber),
+                SelectedProviderCode: secondaryProvider,
+                ProviderProduct: fallbackProduct));
+        }
+        catch (InvalidOperationException exception)
+        {
+            return WebPayPaymentIntentResult.Failure(BuildProviderConfigurationError(
+                exception,
+                fallbackParking,
+                paymentMethod,
+                secondaryProvider,
+                null,
+                fallbackProduct,
+                correlationId,
+                fallbackAttempt.PaymentAttemptId));
+        }
+    }
+
+    private static WebPayPaymentIntentError BuildRuntimeProviderUnavailableError(
+        CentralPmsResolvedParking parking,
+        string paymentMethod,
+        string primaryProvider,
+        string? secondaryProvider,
+        Guid paymentAttemptId,
+        Guid correlationId) => new(
+            503,
+            "PAYMENT_PROVIDER_UNAVAILABLE_BEFORE_DISPATCH",
+            "No configured WebPay provider is currently available to accept a new payment order.",
+            true,
+            correlationId,
+            parking.ParkingSessionId,
+            paymentAttemptId,
+            PaymentMethod: paymentMethod,
+            AmountMinorUnits: parking.NetPayableMinorUnits,
+            Currency: parking.Currency,
+            SiteName: WebPayDisplayNameSanitizer.ResolveSiteName(parking.SiteName),
+            TicketReference: BlankToNull(parking.TicketReference),
+            PlateNumber: BlankToNull(parking.PlateNumber),
+            SelectedProviderCode: primaryProvider,
+            FallbackProviderCode: secondaryProvider);
 
     private async Task<WebPayPaymentIntentResult?> TryBuildExistingProviderSessionResultAsync(
         CentralPmsPaymentAttempt attempt,
@@ -1664,9 +1952,42 @@ public sealed class WebPayPaymentIntentHandler
             FallbackProviderCode: previous.FallbackProviderCode,
             ProviderProduct: previous.ProviderProduct);
 
-    private static bool IsVerifiedTerminalNonCollectible(ProviderSessionRecord session) =>
-        string.Equals(session.DispatchState, "DISPATCH_CONFIRMED", StringComparison.Ordinal) &&
-        Normalize(session.SessionStatus) is "FAILED" or "EXPIRED" or "CANCELLED";
+    private static bool IsVerifiedTerminalNonCollectible(ProviderSessionRecord session)
+    {
+        // AUB Instapay QR does not expose the documented close capability needed to prove
+        // that a failed/expired-looking order can no longer collect. Keep it reconciliation-
+        // owned so a late authenticated success remains possible.
+        if (string.Equals(session.ProviderCode, ProviderCode.Aub, StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        return string.Equals(session.DispatchState, "DISPATCH_CONFIRMED", StringComparison.Ordinal) &&
+            Normalize(session.SessionStatus) is "FAILED" or "EXPIRED" or "CANCELLED";
+    }
+
+    private static bool IsConclusivePreDispatchFailure(ProviderSessionRecord session)
+    {
+        if (!string.Equals(session.DispatchState, "NOT_DISPATCHED", StringComparison.Ordinal) ||
+            !string.Equals(Normalize(session.SessionStatus), "FAILED", StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        try
+        {
+            using var document = JsonDocument.Parse(session.ResponsePayloadJson);
+            return document.RootElement.TryGetProperty("failure_classification", out var classification) &&
+                string.Equals(
+                    classification.GetString(),
+                    "CONCLUSIVE_PRE_DISPATCH_UNAVAILABLE",
+                    StringComparison.Ordinal);
+        }
+        catch (JsonException)
+        {
+            return false;
+        }
+    }
 
     private static bool IsUnsupportedWebPayRoute(string selectedProviderCode, string paymentMethod)
     {

@@ -1,4 +1,6 @@
 using System.Globalization;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using ExitPass.PaymentOrchestrator.Application.Abstractions.Providers;
 using ExitPass.PaymentOrchestrator.Contracts.Payments;
@@ -114,7 +116,7 @@ public sealed class AubQrphPaymentAdapter : IPaymentProviderAdapter, IProviderSt
         CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(command);
-        if (string.IsNullOrWhiteSpace(command.ProviderReference))
+        if (string.IsNullOrWhiteSpace(command.MerchantOrderReference))
         {
             return StatusFailure(command, "AUB_QRPH_STATUS_MISSING_ORDER", "AUB QRPh persisted merchant order reference is required.", retryable: false);
         }
@@ -125,7 +127,9 @@ public sealed class AubQrphPaymentAdapter : IPaymentProviderAdapter, IProviderSt
             if (string.IsNullOrWhiteSpace(command.ProviderSessionId))
             {
                 var generic = await _client.QueryByMerchantOrderAsync(
-                    new AubQrphMerchantOrderQueryRequest(command.ProviderReference),
+                    new AubQrphMerchantOrderQueryRequest(
+                        command.MerchantOrderReference,
+                        command.ProviderReference),
                     cancellationToken);
                 response = new AubQrphStatusEvidence(
                     ProviderSessionId: string.Empty,
@@ -140,7 +144,10 @@ public sealed class AubQrphPaymentAdapter : IPaymentProviderAdapter, IProviderSt
             else
             {
                 var specific = await _client.QueryAsync(
-                    new AubQrphQueryRequest(command.ProviderSessionId, command.ProviderReference, null),
+                    new AubQrphQueryRequest(
+                        command.ProviderSessionId,
+                        command.MerchantOrderReference,
+                        command.ProviderReference),
                     cancellationToken);
                 response = new AubQrphStatusEvidence(
                     specific.InvoiceId,
@@ -290,20 +297,20 @@ public sealed class AubQrphPaymentAdapter : IPaymentProviderAdapter, IProviderSt
             attributes["provider_order_reference"] = outTradeNo;
             attributes["failure_classification"] = paid
                 ? "NONE"
-                : AubQrphFailureClassification.VerifiedTerminalNonCollectible.ToString();
+                : "PAYMENT_FAILED_ORDER_COLLECTIBILITY_UNRESOLVED";
 
             return Task.FromResult(new ProviderWebhookVerificationResult(
                 IsAuthentic: true,
-                EventId: transactionId,
+                EventId: BuildNotificationEventId(fields),
                 EventType: "aub.qrph.notification",
                 PaymentAttemptId: paymentAttemptId,
                 ProviderReference: transactionId,
                 ProviderSessionId: invoiceId,
-                CanonicalStatus: paid ? CanonicalPaymentOutcomeStatus.Succeeded : CanonicalPaymentOutcomeStatus.Failed,
+                CanonicalStatus: paid ? CanonicalPaymentOutcomeStatus.Succeeded : CanonicalPaymentOutcomeStatus.PendingProvider,
                 OccurredAtUtc: occurredAtUtc,
                 AmountMinor: amount,
                 Currency: currency,
-                IsTerminal: true,
+                IsTerminal: paid,
                 IsSuccess: paid,
                 RawAttributes: attributes));
         }
@@ -424,6 +431,13 @@ public sealed class AubQrphPaymentAdapter : IPaymentProviderAdapter, IProviderSt
 
     private static bool Matches(IReadOnlyDictionary<string, string> fields, string name, string expected) =>
         fields.TryGetValue(name, out var value) && string.Equals(value, expected, StringComparison.Ordinal);
+
+    private static string BuildNotificationEventId(IReadOnlyDictionary<string, string> fields)
+    {
+        var canonical = AubQrphCanonicalizer.Canonicalize(
+            fields.Select(pair => new KeyValuePair<string, string?>(pair.Key, pair.Value)));
+        return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(canonical)));
+    }
 
     private static string Required(IReadOnlyDictionary<string, string> fields, string name)
     {

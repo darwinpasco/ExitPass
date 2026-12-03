@@ -162,13 +162,25 @@ public sealed class InitiateProviderPaymentHandler
                     exception.Classification,
                     exception.ErrorCode);
 
+                if (exception.Classification == ProviderPaymentInitiationFailureClassification.ConclusivePreDispatchUnavailable)
+                {
+                    await _providerSessionRepository.MarkInitiationFailedBeforeDispatchAsync(
+                        reservation.ProviderSession.ProviderSessionRecordId,
+                        request.PaymentAttemptId,
+                        exception.ErrorCode,
+                        cancellationToken);
+                }
+
                 var controlled = MapControlledInitiationFailure(exception.Classification);
                 throw new ProviderSessionInitiationPendingException(
                     controlled.ErrorCode,
                     controlled.Message,
                     controlled.Retryable,
                     request.PaymentAttemptId,
-                    "DISPATCHING");
+                    exception.Classification == ProviderPaymentInitiationFailureClassification.ConclusivePreDispatchUnavailable
+                        ? "FAILED"
+                        : "DISPATCHING",
+                    exception.Classification);
             }
             catch (Exception exception)
             {
@@ -400,13 +412,15 @@ public sealed class ProviderSessionInitiationPendingException : Exception
         string message,
         bool retryable,
         Guid paymentAttemptId,
-        string? status)
+        string? status,
+        ProviderPaymentInitiationFailureClassification? failureClassification = null)
         : base(message)
     {
         ErrorCode = errorCode;
         Retryable = retryable;
         PaymentAttemptId = paymentAttemptId;
         Status = status;
+        FailureClassification = failureClassification;
     }
 
     /// <summary>
@@ -428,4 +442,10 @@ public sealed class ProviderSessionInitiationPendingException : Exception
     /// Gets the durable provider-session status.
     /// </summary>
     public string? Status { get; }
+
+    /// <summary>
+    /// Gets the controlled provider failure classification, when this exception originated
+    /// from a provider create attempt rather than an existing durable reservation.
+    /// </summary>
+    public ProviderPaymentInitiationFailureClassification? FailureClassification { get; }
 }

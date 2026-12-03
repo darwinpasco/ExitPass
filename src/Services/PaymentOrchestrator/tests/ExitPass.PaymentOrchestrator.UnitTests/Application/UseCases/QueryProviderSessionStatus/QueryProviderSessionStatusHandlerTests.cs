@@ -389,7 +389,7 @@ public sealed class QueryProviderSessionStatusHandlerTests
             "AUB",
             "AUB_QRPH_DEV",
             string.Empty,
-            "EP_ORDER_0001",
+            null,
             "PENDING",
             null,
             null,
@@ -443,7 +443,8 @@ public sealed class QueryProviderSessionStatusHandlerTests
         await adapter.Received(1).QueryProviderSessionStatusAsync(
             Arg.Is<ProviderStatusQueryCommand>(query =>
                 query.ProviderSessionId == string.Empty &&
-                query.ProviderReference == "EP_ORDER_0001" &&
+                query.ProviderReference == null &&
+                query.MerchantOrderReference == "EP_ORDER_0001" &&
                 query.ExpectedAmountMinor == 5000 &&
                 query.ExpectedCurrencyCode == "PHP"),
             Arg.Any<CancellationToken>());
@@ -454,6 +455,70 @@ public sealed class QueryProviderSessionStatusHandlerTests
             Arg.Any<CancellationToken>());
         await repository.DidNotReceiveWithAnyArgs().MarkWebhookOutcomeAsync(
             default!, default!, default, default!, default);
+    }
+
+    [Fact]
+    public async Task HandleAsync_WhenAubTransactionWasPersistedByNotification_KeepsMerchantOrderForInquiry()
+    {
+        var repository = Substitute.For<IProviderSessionRepository>();
+        var session = new ProviderSessionRecord(
+            Guid.Parse("30000000-0000-0000-0000-000000000003"),
+            Guid.Parse("be88ff8e-90a7-45a7-bb7d-3505cfce9076"),
+            "AUB",
+            "AUB_QRPH_DEV",
+            "1234567890123456",
+            "AUB-TXN-1",
+            "PENDING",
+            null,
+            "000201010212",
+            DateTimeOffset.Parse("2026-12-02T13:00:00Z"),
+            "aub-inquiry",
+            CorrelationId,
+            "{}",
+            "{}",
+            DateTimeOffset.Parse("2026-12-02T10:00:00Z"),
+            5000,
+            "PHP",
+            MerchantProfileCode: "AUB_DEV",
+            ProviderEnvironment: "TEST",
+            MerchantOrderReference: "EP_ORDER_0001",
+            DispatchState: "DISPATCH_CONFIRMED");
+        repository.FindByProviderSessionIdAsync("AUB", session.ProviderSessionId, Arg.Any<CancellationToken>())
+            .Returns(session);
+        var adapter = Substitute.For<IProviderStatusQueryAdapter>();
+        adapter.ProviderCode.Returns("AUB");
+        adapter.ProviderProduct.Returns("AUB_QRPH_DEV");
+        adapter.QueryProviderSessionStatusAsync(Arg.Any<ProviderStatusQueryCommand>(), Arg.Any<CancellationToken>())
+            .Returns(new ProviderStatusQueryResult(
+                "AUB",
+                "AUB_QRPH_DEV",
+                session.ProviderSessionId,
+                "AUB-TXN-1",
+                "PENDING",
+                CanonicalPaymentOutcomeStatus.PendingProvider,
+                IsTerminal: false,
+                IsSuccess: false,
+                Retryable: true,
+                ReportableToCentralPms: false,
+                AmountMinor: 5000,
+                CurrencyCode: "PHP",
+                ProviderObservedAtUtc: null,
+                CorrelationId,
+                ErrorCode: null,
+                ErrorMessage: null,
+                Diagnostics: new Dictionary<string, string>()));
+        var handler = CreateHandler(repository, adapter);
+
+        await handler.HandleAsync(
+            new QueryProviderSessionStatusCommand("AUB", "AUB_QRPH_DEV", session.ProviderSessionId, CorrelationId),
+            CancellationToken.None);
+
+        await adapter.Received(1).QueryProviderSessionStatusAsync(
+            Arg.Is<ProviderStatusQueryCommand>(query =>
+                query.ProviderSessionId == session.ProviderSessionId &&
+                query.MerchantOrderReference == "EP_ORDER_0001" &&
+                query.ProviderReference == "AUB-TXN-1"),
+            Arg.Any<CancellationToken>());
     }
 
     [Fact]

@@ -339,6 +339,35 @@ public sealed class InitiateProviderPaymentHandlerTests
         Assert.Equal(0, repository.CompleteCallCount);
     }
 
+    [Fact]
+    public async Task HandleAsync_WhenProviderIsConclusivelyUnavailableBeforeDispatch_PersistsNotDispatchedFailure()
+    {
+        var adapter = new CapturingPaymentProviderAdapter
+        {
+            InitiationFailure = new ProviderPaymentInitiationException(
+                "PROVIDER_NAME_RESOLUTION_FAILED",
+                "safe provider message",
+                ProviderPaymentInitiationFailureClassification.ConclusivePreDispatchUnavailable)
+        };
+        var repository = new InMemoryProviderSessionRepository();
+        var handler = new InitiateProviderPaymentHandler(
+            NullLogger<InitiateProviderPaymentHandler>.Instance,
+            new FakePaymentProviderRegistry(adapter),
+            repository);
+
+        var exception = await Assert.ThrowsAsync<ProviderSessionInitiationPendingException>(
+            () => handler.HandleAsync(DefaultRequest(), CancellationToken.None));
+
+        Assert.Equal(ProviderPaymentInitiationFailureClassification.ConclusivePreDispatchUnavailable, exception.FailureClassification);
+        Assert.Equal("FAILED", exception.Status);
+        var persisted = Assert.Single(repository.Records);
+        Assert.Equal("FAILED", persisted.SessionStatus);
+        Assert.Equal("NOT_DISPATCHED", persisted.DispatchState);
+        Assert.Contains("CONCLUSIVE_PRE_DISPATCH_UNAVAILABLE", persisted.ResponsePayloadJson, StringComparison.Ordinal);
+        Assert.Equal(1, repository.FailedBeforeDispatchCallCount);
+        Assert.Equal(0, repository.CompleteCallCount);
+    }
+
     /// <summary>
     /// Verifies a crash-window reservation without provider handoff fails closed without calling the provider.
     /// </summary>
@@ -567,6 +596,8 @@ public sealed class InitiateProviderPaymentHandlerTests
 
         public int ExistingReservationCount { get; private set; }
 
+        public int FailedBeforeDispatchCallCount { get; private set; }
+
         public IReadOnlyList<ProviderSessionRecord> Records
         {
             get
@@ -646,6 +677,35 @@ public sealed class InitiateProviderPaymentHandlerTests
                 }
 
                 _records[index] = _records[index] with { DispatchState = "DISPATCHING" };
+            }
+
+            return Task.CompletedTask;
+        }
+
+        public Task MarkInitiationFailedBeforeDispatchAsync(
+            Guid providerSessionRecordId,
+            Guid paymentAttemptId,
+            string failureEvidenceCode,
+            CancellationToken cancellationToken)
+        {
+            lock (_gate)
+            {
+                var index = _records.FindIndex(record =>
+                    record.ProviderSessionRecordId == providerSessionRecordId &&
+                    record.PaymentAttemptId == paymentAttemptId);
+                if (index < 0)
+                {
+                    throw new InvalidOperationException("Reservation not found.");
+                }
+
+                FailedBeforeDispatchCallCount++;
+                _records[index] = _records[index] with
+                {
+                    SessionStatus = "FAILED",
+                    DispatchState = "NOT_DISPATCHED",
+                    ResponsePayloadJson =
+                        $"{{\"failure_classification\":\"CONCLUSIVE_PRE_DISPATCH_UNAVAILABLE\",\"failure_evidence_code\":\"{failureEvidenceCode}\"}}"
+                };
             }
 
             return Task.CompletedTask;

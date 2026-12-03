@@ -156,6 +156,22 @@ public sealed class AubQrphClientTests
     }
 
     [Fact]
+    public async Task CreateAsync_WhenNameResolutionFails_ClassifiesConclusiveNonDispatch()
+    {
+        using var fixture = new AubQrphTestFixture();
+        var handler = new ThrowingHandler(new HttpRequestException(
+            HttpRequestError.NameResolutionError,
+            "synthetic name resolution failure"));
+
+        var exception = await Assert.ThrowsAsync<AubQrphProtocolException>(() => fixture.CreateClient(handler).CreateAsync(
+            new AubQrphCreateRequest("EP_ORDER_0001", "Parking", 5000, Guid.NewGuid().ToString(), DateTimeOffset.UtcNow.AddMinutes(15)),
+            CancellationToken.None));
+
+        Assert.Equal("AUB_QRPH_NAME_RESOLUTION_FAILED", exception.Code);
+        Assert.Equal(AubQrphFailureClassification.ConclusivePreDispatchUnavailable, exception.Classification);
+    }
+
+    [Fact]
     public async Task CreateAsync_WhenGatewayRejectsAuthentication_DoesNotClassifyAsProviderOutage()
     {
         using var fixture = new AubQrphTestFixture();
@@ -262,6 +278,33 @@ public sealed class AubQrphClientTests
         var request = fixture.Codec.Parse(handler.LastRequestBody!).Fields;
         Assert.Equal(AubQrphClient.QueryService, request["service"]);
         Assert.True(VerifyMerchantSignature(fixture, request));
+    }
+
+    [Fact]
+    public async Task QueryAsync_WhenOptionalFeeTypeIsAbsent_UsesPersistedPhpProductCurrency()
+    {
+        using var fixture = new AubQrphTestFixture();
+        var responseFields = new Dictionary<string, string?>
+        {
+            ["status"] = "0",
+            ["result_code"] = "0",
+            ["mch_id"] = fixture.Options.MerchantId,
+            ["trade_type"] = AubQrphClient.CreateService,
+            ["invoice_id"] = "1234567890123456",
+            ["out_trade_no"] = "EP_ORDER_0001",
+            ["transaction_id"] = "AUB-TXN-1",
+            ["total_fee"] = "5000",
+            ["time_end"] = "20261202204530"
+        };
+        var handler = new CapturingHandler((_, _) =>
+            CapturingHandler.Xml(fixture.SignProviderFields(responseFields)));
+
+        var result = await fixture.CreateClient(handler).QueryAsync(
+            new AubQrphQueryRequest("1234567890123456", "EP_ORDER_0001", "AUB-TXN-1"),
+            CancellationToken.None);
+
+        Assert.True(result.PaymentCompleted);
+        Assert.Equal("PHP", result.Currency);
     }
 
     [Fact]
