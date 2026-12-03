@@ -216,9 +216,57 @@ public sealed class PayMongoClientCheckoutRequestTests
             client.CreateCheckoutSessionAsync(CreateDefaultCommand(), CancellationToken.None));
 
         Assert.Equal(HttpStatusCode.BadRequest, exception.StatusCode);
-        Assert.Equal("parameter_invalid", exception.ReasonCode);
+        Assert.Equal("PAYMONGO_ERROR_ENVELOPE_VALID", exception.ReasonCode);
+        Assert.True(exception.HasCompleteErrorEnvelope);
+        Assert.False(exception.HasContradictoryProviderOrderEvidence);
         Assert.DoesNotContain("sk_live_secret", exception.Message);
         Assert.DoesNotContain("secret body detail", exception.Message);
+        Assert.DoesNotContain("parameter_invalid", exception.Message);
+    }
+
+    [Fact]
+    public async Task CreateCheckoutSessionAsync_WhenOneErrorMemberIsMalformed_InvalidatesEntireEnvelope()
+    {
+        var handler = new CapturingHttpMessageHandler(HttpStatusCode.Unauthorized, """
+            { "errors": [ { "code": "api_key_not_found" }, {} ] }
+            """);
+        var client = CreateClient(handler);
+
+        var exception = await Assert.ThrowsAsync<PayMongoProviderApiException>(() =>
+            client.CreateCheckoutSessionAsync(CreateDefaultCommand(), CancellationToken.None));
+
+        Assert.Equal("PAYMONGO_INVALID_ERROR_ENVELOPE", exception.ReasonCode);
+        Assert.False(exception.HasCompleteErrorEnvelope);
+        Assert.False(exception.HasContradictoryProviderOrderEvidence);
+        Assert.DoesNotContain("api_key_not_found", exception.Message);
+    }
+
+    [Fact]
+    public async Task CreateCheckoutSessionAsync_WhenErrorCarriesCheckoutEvidence_InvalidatesNoOrderClaim()
+    {
+        var handler = new CapturingHttpMessageHandler(HttpStatusCode.Unauthorized, """
+            {
+              "errors": [ { "code": "api_key_not_found" } ],
+              "data": {
+                "id": "cs_review_fixture",
+                "type": "checkout_session",
+                "attributes": {
+                  "checkout_url": "https://checkout.paymongo.com/review-fixture",
+                  "payment_intent": { "id": "pi_review_fixture" }
+                }
+              }
+            }
+            """);
+        var client = CreateClient(handler);
+
+        var exception = await Assert.ThrowsAsync<PayMongoProviderApiException>(() =>
+            client.CreateCheckoutSessionAsync(CreateDefaultCommand(), CancellationToken.None));
+
+        Assert.Equal("PAYMONGO_CONTRADICTORY_ORDER_EVIDENCE", exception.ReasonCode);
+        Assert.True(exception.HasCompleteErrorEnvelope);
+        Assert.True(exception.HasContradictoryProviderOrderEvidence);
+        Assert.DoesNotContain("cs_review_fixture", exception.Message);
+        Assert.DoesNotContain("pi_review_fixture", exception.Message);
     }
 
     private static PayMongoClient CreateClient(

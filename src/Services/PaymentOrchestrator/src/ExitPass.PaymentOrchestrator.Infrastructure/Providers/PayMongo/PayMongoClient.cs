@@ -82,7 +82,7 @@ public sealed class PayMongoClient
         {
             throw new PayMongoProviderApiException(
                 response.StatusCode,
-                ResolveProviderFailureReason(responseJson));
+                AnalyzeProviderFailureResponse(responseJson));
         }
 
         using var document = JsonDocument.Parse(responseJson);
@@ -173,7 +173,7 @@ public sealed class PayMongoClient
         {
             throw new PayMongoProviderApiException(
                 response.StatusCode,
-                ResolveProviderFailureReason(responseJson));
+                AnalyzeProviderFailureResponse(responseJson));
         }
 
         return ParseCheckoutSessionStatusResponse(responseJson);
@@ -553,46 +553,148 @@ public sealed class PayMongoClient
         return new AuthenticationHeaderValue("Basic", encoded);
     }
 
-    private static string ResolveProviderFailureReason(string responseJson)
+    private static PayMongoProviderFailureEvidence AnalyzeProviderFailureResponse(string responseJson)
     {
         if (string.IsNullOrWhiteSpace(responseJson))
         {
-            return "PAYMONGO_HTTP_ERROR";
+            return new PayMongoProviderFailureEvidence(
+                "PAYMONGO_HTTP_ERROR",
+                null,
+                HasCompleteErrorEnvelope: false,
+                HasContradictoryProviderOrderEvidence: false);
         }
 
         try
         {
             using var document = JsonDocument.Parse(responseJson);
-            if (document.RootElement.TryGetProperty("errors", out var errors) &&
-                errors.ValueKind == JsonValueKind.Array)
+            var root = document.RootElement;
+            if (root.ValueKind != JsonValueKind.Object)
             {
-                var reasonCodes = new HashSet<string>(StringComparer.Ordinal);
-                foreach (var error in errors.EnumerateArray())
+                return InvalidErrorEnvelope(hasContradictoryProviderOrderEvidence: false);
+            }
+
+            var hasContradictoryProviderOrderEvidence =
+                ContainsContradictoryProviderOrderEvidence(root);
+            if (!root.TryGetProperty("errors", out var errors) ||
+                errors.ValueKind != JsonValueKind.Array ||
+                errors.GetArrayLength() == 0)
+            {
+                return InvalidErrorEnvelope(hasContradictoryProviderOrderEvidence);
+            }
+
+            var reasonCodes = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var error in errors.EnumerateArray())
+            {
+                if (error.ValueKind != JsonValueKind.Object ||
+                    !error.TryGetProperty("code", out var code) ||
+                    code.ValueKind != JsonValueKind.String ||
+                    string.IsNullOrWhiteSpace(code.GetString()))
                 {
-                    if (error.ValueKind == JsonValueKind.Object &&
-                        error.TryGetProperty("code", out var code) &&
-                        code.ValueKind == JsonValueKind.String &&
-                        !string.IsNullOrWhiteSpace(code.GetString()))
-                    {
-                        reasonCodes.Add(code.GetString()!.Trim());
-                    }
+                    return InvalidErrorEnvelope(hasContradictoryProviderOrderEvidence);
                 }
 
-                return reasonCodes.Count switch
-                {
-                    1 => reasonCodes.Single(),
-                    > 1 => "PAYMONGO_MULTIPLE_ERROR_CODES",
-                    _ => "PAYMONGO_HTTP_ERROR"
-                };
+                reasonCodes.Add(code.GetString()!.Trim());
             }
+
+            if (reasonCodes.Count != 1)
+            {
+                return new PayMongoProviderFailureEvidence(
+                    "PAYMONGO_MULTIPLE_ERROR_CODES",
+                    null,
+                    HasCompleteErrorEnvelope: true,
+                    hasContradictoryProviderOrderEvidence);
+            }
+
+            var validatedProviderReasonCode = reasonCodes.Single();
+            return new PayMongoProviderFailureEvidence(
+                hasContradictoryProviderOrderEvidence
+                    ? "PAYMONGO_CONTRADICTORY_ORDER_EVIDENCE"
+                    : "PAYMONGO_ERROR_ENVELOPE_VALID",
+                validatedProviderReasonCode,
+                HasCompleteErrorEnvelope: true,
+                hasContradictoryProviderOrderEvidence);
         }
         catch (JsonException)
         {
-            return "PAYMONGO_INVALID_ERROR_RESPONSE";
+            return new PayMongoProviderFailureEvidence(
+                "PAYMONGO_INVALID_ERROR_RESPONSE",
+                null,
+                HasCompleteErrorEnvelope: false,
+                HasContradictoryProviderOrderEvidence: false);
+        }
+    }
+
+    private static PayMongoProviderFailureEvidence InvalidErrorEnvelope(
+        bool hasContradictoryProviderOrderEvidence) =>
+        new(
+            "PAYMONGO_INVALID_ERROR_ENVELOPE",
+            null,
+            HasCompleteErrorEnvelope: false,
+            hasContradictoryProviderOrderEvidence);
+
+    private static bool ContainsContradictoryProviderOrderEvidence(JsonElement root)
+    {
+        foreach (var property in root.EnumerateObject())
+        {
+            if (property.NameEquals("errors"))
+            {
+                continue;
+            }
+
+            if (property.NameEquals("data") && HasMeaningfulProviderValue(property.Value))
+            {
+                return true;
+            }
+
+            if (IsProviderOrderEvidenceProperty(property.Name) &&
+                HasMeaningfulProviderValue(property.Value))
+            {
+                return true;
+            }
+
+            if (property.Value.ValueKind == JsonValueKind.Object &&
+                ContainsContradictoryProviderOrderEvidence(property.Value))
+            {
+                return true;
+            }
+
+            if (property.Value.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var item in property.Value.EnumerateArray())
+                {
+                    if (item.ValueKind == JsonValueKind.Object &&
+                        ContainsContradictoryProviderOrderEvidence(item))
+                    {
+                        return true;
+                    }
+                }
+            }
         }
 
-        return "PAYMONGO_HTTP_ERROR";
+        return false;
     }
+
+    private static bool IsProviderOrderEvidenceProperty(string propertyName) =>
+        propertyName is
+            "checkout_session_id" or
+            "checkout_url" or
+            "payment_intent" or
+            "payment_intent_id" or
+            "payment_id" or
+            "payments" or
+            "provider_reference" or
+            "redirect_url" or
+            "handoff";
+
+    private static bool HasMeaningfulProviderValue(JsonElement value) =>
+        value.ValueKind switch
+        {
+            JsonValueKind.Null or JsonValueKind.Undefined => false,
+            JsonValueKind.String => !string.IsNullOrWhiteSpace(value.GetString()),
+            JsonValueKind.Array => value.GetArrayLength() > 0,
+            JsonValueKind.Object => value.EnumerateObject().Any(),
+            _ => true
+        };
 
     private sealed record PayMongoCheckoutSessionRequest(
         [property: JsonPropertyName("data")] PayMongoCheckoutSessionData Data);

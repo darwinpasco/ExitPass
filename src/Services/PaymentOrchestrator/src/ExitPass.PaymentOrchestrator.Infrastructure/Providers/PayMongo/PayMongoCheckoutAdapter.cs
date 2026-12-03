@@ -111,7 +111,7 @@ public sealed class PayMongoCheckoutAdapter : IPaymentProviderAdapter, IProvider
                 "PAYMONGO_CREATE_REJECTED_NO_ORDER",
                 "PayMongo confirmed that the create request was rejected without creating an order.",
                 ProviderPaymentInitiationFailureClassification.VerifiedCreateRejectedNoOrder,
-                ex.ReasonCode,
+                ex.ValidatedProviderReasonCode,
                 "CREATE_HTTP_RESPONSE");
         }
         catch (PayMongoProviderApiException ex)
@@ -163,9 +163,15 @@ public sealed class PayMongoCheckoutAdapter : IPaymentProviderAdapter, IProvider
             return false;
         }
 
+        if (!exception.HasCompleteErrorEnvelope ||
+            exception.HasContradictoryProviderOrderEvidence)
+        {
+            return false;
+        }
+
         // PayMongo documents these exact 401 codes as provider-side merchant/key states.
         // Do not broaden this allowlist to caller authentication mistakes or message text.
-        return exception.ReasonCode.Trim() is "api_key_not_found" or "account_not_activated";
+        return exception.ValidatedProviderReasonCode is "api_key_not_found" or "account_not_activated";
     }
 
     /// <summary>

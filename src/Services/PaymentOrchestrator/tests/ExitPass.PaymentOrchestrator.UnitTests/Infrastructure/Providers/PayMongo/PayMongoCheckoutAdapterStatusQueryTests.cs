@@ -401,7 +401,7 @@ public sealed class PayMongoCheckoutAdapterStatusQueryTests
         Assert.False(result.Retryable);
         Assert.Equal("PAYMONGO_STATUS_QUERY_PROVIDER_SESSION_NOT_FOUND", result.ErrorCode);
         Assert.Equal("404", result.Diagnostics["http_status_code"]);
-        Assert.Equal("resource_not_found", result.Diagnostics["provider_reason_code"]);
+        Assert.Equal("PAYMONGO_ERROR_ENVELOPE_VALID", result.Diagnostics["provider_reason_code"]);
     }
 
     [Fact]

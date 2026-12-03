@@ -1,3 +1,4 @@
+using System.Net;
 using Microsoft.Extensions.Logging.Abstractions;
 using ExitPass.PaymentOrchestrator.Application.Abstractions.Integrations;
 using ExitPass.PaymentOrchestrator.Application.Abstractions.Persistence;
@@ -8,6 +9,7 @@ using ExitPass.PaymentOrchestrator.Application.UseCases.RecoverProviderPaymentOu
 using ExitPass.PaymentOrchestrator.Contracts.Internal;
 using ExitPass.PaymentOrchestrator.Contracts.Payments;
 using ExitPass.PaymentOrchestrator.Infrastructure.Providers.AubQrph;
+using ExitPass.PaymentOrchestrator.Infrastructure.Providers.PayMongo;
 using ExitPass.PaymentOrchestrator.UnitTests.Infrastructure.Providers.AubQrph;
 using Microsoft.Extensions.Options;
 using NSubstitute;
@@ -439,6 +441,55 @@ public sealed class InitiateProviderPaymentHandlerTests
         Assert.Equal(0, repository.CompleteCallCount);
     }
 
+    [Theory]
+    [MemberData(nameof(InvalidPayMongoNoOrderEvidenceResponses))]
+    public async Task HandleAsync_WhenPayMongoNoOrderEvidenceIsInvalid_PersistsNoVerifiedRejection(
+        string responseJson,
+        string expectedDiagnosticCode)
+    {
+        var transport = new StaticPayMongoResponseHandler(responseJson);
+        var options = Options.Create(new PayMongoOptions
+        {
+            Enabled = true,
+            BaseUrl = "https://api.paymongo.test",
+            SecretKey = "sk_test_unit",
+            PublicKey = "pk_test_unit",
+            WebhookSecretKey = "whsec_unit",
+            IsLiveMode = false,
+            AllowedPaymentMethodTypes = new[] { "qrph" }
+        });
+        var adapter = new PayMongoCheckoutAdapter(
+            new PayMongoClient(new HttpClient(transport), options),
+            options);
+        var registry = Substitute.For<IPaymentProviderRegistry>();
+        registry.GetRequired("PAYMONGO", "PAYMONGO_CHECKOUT_SESSION").Returns(adapter);
+        var repository = new InMemoryProviderSessionRepository();
+        var handler = new InitiateProviderPaymentHandler(
+            NullLogger<InitiateProviderPaymentHandler>.Instance,
+            registry,
+            repository);
+
+        var exception = await Assert.ThrowsAsync<ProviderSessionInitiationPendingException>(
+            () => handler.HandleAsync(DefaultRequest(), CancellationToken.None));
+
+        Assert.Equal(
+            ProviderPaymentInitiationFailureClassification.SecurityOrConfiguration,
+            exception.FailureClassification);
+        Assert.Equal("PAYMENT_PROVIDER_HANDOFF_REJECTED", exception.ErrorCode);
+        Assert.Equal(1, transport.CallCount);
+        var persisted = Assert.Single(repository.Records);
+        Assert.Equal("DISPATCHING", persisted.DispatchState);
+        Assert.NotEqual("FAILED", persisted.SessionStatus);
+        Assert.DoesNotContain(
+            "VERIFIED_CREATE_REJECTED_NO_ORDER",
+            persisted.ResponsePayloadJson,
+            StringComparison.Ordinal);
+        Assert.DoesNotContain(expectedDiagnosticCode, persisted.ResponsePayloadJson, StringComparison.Ordinal);
+        Assert.Equal(0, repository.RejectedAfterDispatchCallCount);
+        Assert.Equal(0, repository.FailedBeforeDispatchCallCount);
+        Assert.Equal(0, repository.CompleteCallCount);
+    }
+
     [Fact]
     public async Task HandleAsync_WhenProviderIsConclusivelyUnavailableBeforeDispatch_PersistsNotDispatchedFailure()
     {
@@ -676,6 +727,32 @@ public sealed class InitiateProviderPaymentHandlerTests
             reservation.CreatedAtUtc,
             reservation.AmountMinorUnits,
             reservation.CurrencyCode);
+    }
+
+    public static IEnumerable<object[]> InvalidPayMongoNoOrderEvidenceResponses()
+    {
+        yield return new object[]
+        {
+            """{ "errors": [ { "code": "api_key_not_found" }, {} ] }""",
+            "PAYMONGO_INVALID_ERROR_ENVELOPE"
+        };
+        yield return new object[]
+        {
+            """
+            {
+              "errors": [ { "code": "api_key_not_found" } ],
+              "data": {
+                "id": "cs_review_fixture",
+                "type": "checkout_session",
+                "attributes": {
+                  "checkout_url": "https://checkout.paymongo.com/review-fixture",
+                  "payment_intent": { "id": "pi_review_fixture" }
+                }
+              }
+            }
+            """,
+            "PAYMONGO_CONTRADICTORY_ORDER_EVIDENCE"
+        };
     }
 
     private sealed class FakePaymentProviderRegistry : IPaymentProviderRegistry
@@ -969,6 +1046,26 @@ public sealed class InitiateProviderPaymentHandlerTests
             }
 
             return Task.CompletedTask;
+        }
+    }
+
+    private sealed class StaticPayMongoResponseHandler : HttpMessageHandler
+    {
+        private readonly string _responseJson;
+
+        public StaticPayMongoResponseHandler(string responseJson) => _responseJson = responseJson;
+
+        public int CallCount { get; private set; }
+
+        protected override Task<HttpResponseMessage> SendAsync(
+            HttpRequestMessage request,
+            CancellationToken cancellationToken)
+        {
+            CallCount++;
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.Unauthorized)
+            {
+                Content = new StringContent(_responseJson)
+            });
         }
     }
 
