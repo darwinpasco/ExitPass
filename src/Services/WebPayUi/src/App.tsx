@@ -1784,7 +1784,7 @@ export function App() {
           </section>
         )}
 
-        {isPaymentComplete && (
+        {isPaymentComplete && !qrPaymentPresentation && (
           <section className="active-payment-panel" aria-live="polite" aria-labelledby="paid-payment-heading">
             <div>
               <p className="eyebrow">Payment completed</p>
@@ -1827,6 +1827,14 @@ export function App() {
           initialPresentation={qrPaymentPresentation}
           onStatusChange={handleQrPaymentStatusChange}
           onRequestReplacement={handleQrReplacementRequested}
+        />
+      )}
+
+      {qrPaymentPresentation && resolvedSession && isPaymentComplete && (
+        <ConfirmedPaymentCompletion
+          summary={resolvedSession}
+          paymentAttemptId={qrPaymentPresentation.paymentAttemptId}
+          correlationId={resolvedSession.correlationId || qrPaymentPresentation.correlationId || ""}
         />
       )}
 
@@ -2278,57 +2286,21 @@ function RegularPaymentConfirmationDialog({
   );
 }
 
-function WebPayReturnPage({ mode }: { mode: ReturnPageMode }) {
-  const [status, setStatus] = useState<"checking" | "loaded" | "error">("checking");
-  const [summary, setSummary] = useState<ParkingSessionResolveResponse | null>(null);
-  const [error, setError] = useState("");
+function ConfirmedPaymentCompletion({
+  summary,
+  paymentAttemptId,
+  correlationId
+}: {
+  summary: ParkingSessionResolveResponse;
+  paymentAttemptId: string;
+  correlationId?: string | null;
+}) {
   const [receiptStatus, setReceiptStatus] = useState<"idle" | "checking" | "available" | "pending" | "error">("idle");
   const [receipt, setReceipt] = useState<WebPayReceiptPresentationResponse | null>(null);
   const [receiptMessage, setReceiptMessage] = useState("");
   const [receiptCorrelationId, setReceiptCorrelationId] = useState("");
-  const paymentAttemptId = getQueryParam("paymentAttemptId");
-  const returnCorrelationId = getQueryParam("correlationId");
-  const isCancelled = mode === "cancelled";
-  const paymentStatusKind = classifyPaymentStatus(summary?.paymentStatus, isCancelled);
-  const isPaid = paymentStatusKind === "confirmed";
-  async function refreshStatus() {
-    if (!paymentAttemptId) {
-      setStatus("error");
-      setError("Payment reference is missing.");
-      return;
-    }
-
-    setStatus("checking");
-    setError("");
-    setReceipt(null);
-    setReceiptStatus("idle");
-    setReceiptMessage("");
-    setReceiptCorrelationId("");
-
-    try {
-      const response = await retrievePaymentStatus(paymentAttemptId, returnCorrelationId ?? undefined);
-      setSummary(response);
-      setStatus("loaded");
-    } catch (apiError) {
-      setSummary(null);
-      setStatus("error");
-      setError(apiError instanceof Error ? apiError.message : "Payment status is unavailable. Please try again.");
-    }
-  }
 
   useEffect(() => {
-    void refreshStatus();
-  }, [paymentAttemptId, returnCorrelationId]);
-
-  useEffect(() => {
-    if (!isPaid || !paymentAttemptId) {
-      setReceipt(null);
-      setReceiptStatus("idle");
-      setReceiptMessage("");
-      setReceiptCorrelationId("");
-      return;
-    }
-
     let isStale = false;
 
     async function loadReceipt() {
@@ -2339,7 +2311,7 @@ function WebPayReturnPage({ mode }: { mode: ReturnPageMode }) {
 
       for (let attempt = 1; attempt <= 3; attempt += 1) {
         try {
-          const response = await retrieveReceiptPresentation(paymentAttemptId!, returnCorrelationId ?? undefined);
+          const response = await retrieveReceiptPresentation(paymentAttemptId, correlationId ?? undefined);
           if (isStale) {
             return;
           }
@@ -2356,7 +2328,7 @@ function WebPayReturnPage({ mode }: { mode: ReturnPageMode }) {
           if (apiError instanceof ReceiptPresentationError) {
             setReceiptStatus(apiError.retryable ? "pending" : "error");
             setReceiptMessage(apiError.message);
-            setReceiptCorrelationId(apiError.correlationId ?? returnCorrelationId ?? "");
+            setReceiptCorrelationId(apiError.correlationId ?? correlationId ?? "");
 
             if (!apiError.retryable || attempt === 3) {
               return;
@@ -2364,7 +2336,7 @@ function WebPayReturnPage({ mode }: { mode: ReturnPageMode }) {
           } else {
             setReceiptStatus("error");
             setReceiptMessage("Sales Invoice retrieval is temporarily unavailable. Please try again shortly.");
-            setReceiptCorrelationId(returnCorrelationId ?? "");
+            setReceiptCorrelationId(correlationId ?? "");
             return;
           }
 
@@ -2374,11 +2346,85 @@ function WebPayReturnPage({ mode }: { mode: ReturnPageMode }) {
     }
 
     void loadReceipt();
-
     return () => {
       isStale = true;
     };
-  }, [isPaid, paymentAttemptId, returnCorrelationId]);
+  }, [correlationId, paymentAttemptId]);
+
+  const refreshReceipt = async () => {
+    setReceiptStatus("checking");
+    setReceipt(null);
+    setReceiptMessage("");
+    setReceiptCorrelationId("");
+
+    try {
+      const response = await retrieveReceiptPresentation(paymentAttemptId, correlationId ?? undefined);
+      setReceipt(response);
+      setReceiptStatus("available");
+      setReceiptCorrelationId(response.correlationId);
+    } catch (apiError) {
+      if (apiError instanceof ReceiptPresentationError) {
+        setReceiptStatus(apiError.retryable ? "pending" : "error");
+        setReceiptMessage(apiError.message);
+        setReceiptCorrelationId(apiError.correlationId ?? correlationId ?? "");
+        return;
+      }
+
+      setReceiptStatus("error");
+      setReceiptMessage("Sales Invoice retrieval is temporarily unavailable. Please try again shortly.");
+      setReceiptCorrelationId(correlationId ?? "");
+    }
+  };
+
+  return (
+    <>
+      <PaymentStatusPanel summary={summary} statusKind="confirmed" />
+      <SalesInvoicePresentationPanel
+        receipt={receipt}
+        status={receiptStatus}
+        message={receiptMessage}
+        correlationId={receiptCorrelationId}
+        onRefresh={() => void refreshReceipt()}
+        canRefresh
+      />
+      <ExitQrCodePanel ticketReference={summary.ticketReference ?? undefined} />
+    </>
+  );
+}
+
+function WebPayReturnPage({ mode }: { mode: ReturnPageMode }) {
+  const [status, setStatus] = useState<"checking" | "loaded" | "error">("checking");
+  const [summary, setSummary] = useState<ParkingSessionResolveResponse | null>(null);
+  const [error, setError] = useState("");
+  const paymentAttemptId = getQueryParam("paymentAttemptId");
+  const returnCorrelationId = getQueryParam("correlationId");
+  const isCancelled = mode === "cancelled";
+  const paymentStatusKind = classifyPaymentStatus(summary?.paymentStatus, isCancelled);
+  const isPaid = paymentStatusKind === "confirmed";
+  async function refreshStatus() {
+    if (!paymentAttemptId) {
+      setStatus("error");
+      setError("Payment reference is missing.");
+      return;
+    }
+
+    setStatus("checking");
+    setError("");
+
+    try {
+      const response = await retrievePaymentStatus(paymentAttemptId, returnCorrelationId ?? undefined);
+      setSummary(response);
+      setStatus("loaded");
+    } catch (apiError) {
+      setSummary(null);
+      setStatus("error");
+      setError(apiError instanceof Error ? apiError.message : "Payment status is unavailable. Please try again.");
+    }
+  }
+
+  useEffect(() => {
+    void refreshStatus();
+  }, [paymentAttemptId, returnCorrelationId]);
 
   return (
     <main className="app-shell">
@@ -2406,45 +2452,17 @@ function WebPayReturnPage({ mode }: { mode: ReturnPageMode }) {
 
         {status === "loaded" && summary && (
           <>
-            <PaymentStatusPanel
-              summary={summary}
-              statusKind={paymentStatusKind}
-            />
-            {isPaid && (
-              <>
-                <SalesInvoicePresentationPanel
-                  receipt={receipt}
-                  status={receiptStatus}
-                  message={receiptMessage}
-                  correlationId={receiptCorrelationId}
-                  onRefresh={() => {
-                    if (paymentAttemptId) {
-                      setReceiptStatus("checking");
-                      void retrieveReceiptPresentation(paymentAttemptId, returnCorrelationId ?? undefined)
-                        .then((response) => {
-                          setReceipt(response);
-                          setReceiptStatus("available");
-                          setReceiptMessage("");
-                          setReceiptCorrelationId(response.correlationId);
-                        })
-                        .catch((apiError) => {
-                          if (apiError instanceof ReceiptPresentationError) {
-                            setReceiptStatus(apiError.retryable ? "pending" : "error");
-                            setReceiptMessage(apiError.message);
-                            setReceiptCorrelationId(apiError.correlationId ?? returnCorrelationId ?? "");
-                            return;
-                          }
-
-                          setReceiptStatus("error");
-                          setReceiptMessage("Sales Invoice retrieval is temporarily unavailable. Please try again shortly.");
-                          setReceiptCorrelationId(returnCorrelationId ?? "");
-                        });
-                    }
-                  }}
-                  canRefresh={Boolean(paymentAttemptId)}
-                />
-                <ExitQrCodePanel ticketReference={summary.ticketReference ?? undefined} />
-              </>
+            {isPaid && paymentAttemptId ? (
+              <ConfirmedPaymentCompletion
+                summary={summary}
+                paymentAttemptId={paymentAttemptId}
+                correlationId={returnCorrelationId ?? summary.correlationId}
+              />
+            ) : (
+              <PaymentStatusPanel
+                summary={summary}
+                statusKind={paymentStatusKind}
+              />
             )}
           </>
         )}

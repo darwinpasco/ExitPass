@@ -1,4 +1,4 @@
-import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
@@ -121,6 +121,51 @@ describe("PaymentQrHandoffPanel", () => {
 
     expect(fetchMock).toHaveBeenCalledTimes(maximumAutomaticQrStatusChecks);
     expect(screen.getByText(/automatic checks paused/i)).toBeInTheDocument();
+  });
+
+  it("rearms automatic polling when a deferred manual request overlaps the scheduled check", async () => {
+    vi.useFakeTimers();
+    let resolveManualRequest!: (value: unknown) => void;
+    const manualRequest = new Promise((resolve) => {
+      resolveManualRequest = resolve;
+    });
+    const response = () => ({
+      ok: true,
+      status: 200,
+      json: async () => statusResponse()
+    });
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(response())
+      .mockReturnValueOnce(manualRequest)
+      .mockResolvedValue(response());
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(<PaymentQrHandoffPanel initialPresentation={initialPresentation} />);
+
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(screen.getByRole("button", { name: /check status/i }));
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(qrStatusPollIntervalMs);
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+
+    await act(async () => {
+      resolveManualRequest(response());
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(qrStatusPollIntervalMs);
+    });
+
+    expect(fetchMock).toHaveBeenCalledTimes(3);
   });
 
   it("shows reconciliation without offering a replacement", async () => {

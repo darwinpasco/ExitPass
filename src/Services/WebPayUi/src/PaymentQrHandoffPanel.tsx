@@ -30,6 +30,11 @@ type PaymentQrHandoffPanelProps = {
   onRequestReplacement?: () => void;
 };
 
+type AutomaticPollingControl = {
+  rearm: () => void;
+  stop: () => void;
+};
+
 export function PaymentQrHandoffPanel({
   initialPresentation,
   onStatusChange,
@@ -42,6 +47,7 @@ export function PaymentQrHandoffPanel({
   const [statusError, setStatusError] = useState("");
   const [automaticChecksComplete, setAutomaticChecksComplete] = useState(false);
   const requestInFlight = useRef(false);
+  const automaticPollingControl = useRef<AutomaticPollingControl | null>(null);
   const onStatusChangeRef = useRef(onStatusChange);
 
   useEffect(() => {
@@ -90,10 +96,46 @@ export function PaymentQrHandoffPanel({
     let active = true;
     let timer: number | undefined;
     let completedChecks = 0;
+    let pollingStopped = false;
     setAutomaticChecksComplete(false);
 
-    const poll = async () => {
-      if (!active || requestInFlight.current) {
+    const clearTimer = () => {
+      if (timer !== undefined) {
+        window.clearTimeout(timer);
+        timer = undefined;
+      }
+    };
+
+    const stop = () => {
+      pollingStopped = true;
+      clearTimer();
+      if (active) {
+        setAutomaticChecksComplete(true);
+      }
+    };
+
+    const scheduleNext = () => {
+      if (!active || pollingStopped) {
+        return;
+      }
+
+      if (completedChecks >= maximumAutomaticQrStatusChecks) {
+        stop();
+        return;
+      }
+
+      clearTimer();
+      timer = window.setTimeout(() => void poll(), qrStatusPollIntervalMs);
+    };
+
+    async function poll() {
+      timer = undefined;
+      if (!active || pollingStopped) {
+        return;
+      }
+
+      if (requestInFlight.current) {
+        scheduleNext();
         return;
       }
 
@@ -113,9 +155,9 @@ export function PaymentQrHandoffPanel({
         onStatusChangeRef.current?.(response);
         completedChecks += 1;
         if (shouldAutomaticallyPollQrStatus(response) && completedChecks < maximumAutomaticQrStatusChecks) {
-          timer = window.setTimeout(() => void poll(), qrStatusPollIntervalMs);
+          scheduleNext();
         } else {
-          setAutomaticChecksComplete(true);
+          stop();
         }
       } catch (error) {
         if (!active) {
@@ -125,9 +167,9 @@ export function PaymentQrHandoffPanel({
         completedChecks += 1;
         setStatusError(error instanceof Error ? error.message : "Payment status is temporarily unavailable.");
         if (completedChecks < maximumAutomaticQrStatusChecks) {
-          timer = window.setTimeout(() => void poll(), qrStatusPollIntervalMs);
+          scheduleNext();
         } else {
-          setAutomaticChecksComplete(true);
+          stop();
         }
       } finally {
         requestInFlight.current = false;
@@ -135,13 +177,16 @@ export function PaymentQrHandoffPanel({
           setIsChecking(false);
         }
       }
-    };
+    }
 
+    const control = { rearm: scheduleNext, stop };
+    automaticPollingControl.current = control;
     void poll();
     return () => {
       active = false;
-      if (timer !== undefined) {
-        window.clearTimeout(timer);
+      clearTimer();
+      if (automaticPollingControl.current === control) {
+        automaticPollingControl.current = null;
       }
       requestInFlight.current = false;
     };
@@ -162,8 +207,14 @@ export function PaymentQrHandoffPanel({
       setPresentation((current) => mergeQrPaymentPresentation(current, response));
       setStatusError("");
       onStatusChangeRef.current?.(response);
+      if (shouldAutomaticallyPollQrStatus(response)) {
+        automaticPollingControl.current?.rearm();
+      } else {
+        automaticPollingControl.current?.stop();
+      }
     } catch (error) {
       setStatusError(error instanceof Error ? error.message : "Payment status is temporarily unavailable.");
+      automaticPollingControl.current?.rearm();
     } finally {
       requestInFlight.current = false;
       setIsChecking(false);
