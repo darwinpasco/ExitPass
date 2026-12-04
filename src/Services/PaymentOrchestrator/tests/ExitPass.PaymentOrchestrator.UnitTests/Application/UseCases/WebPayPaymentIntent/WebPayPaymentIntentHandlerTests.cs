@@ -213,22 +213,24 @@ public sealed class WebPayPaymentIntentHandlerTests
         Assert.Equal(PaymentAttemptId, fixture.CentralPms.FinalizedPaymentAttemptId);
     }
 
-    [Fact]
-    public async Task WebPayPaymentIntent_WhenPayMongoConfirmsCreateRejectedWithoutOrder_CreatesAubOrderOnce()
+    [Theory]
+    [InlineData("api_key_not_found")]
+    [InlineData("account_not_activated")]
+    [InlineData("api_key_required")]
+    [InlineData("authentication_invalid")]
+    [InlineData("secret_key_required")]
+    public async Task WebPayPaymentIntent_WhenPayMongoConfirmsCreateRejectedWithoutOrder_CreatesAubOrderOnce(
+        string reasonCode)
     {
-        var providerFailure = await CapturePayMongoCreateFailureAsync("""
-            { "errors": [ { "code": "api_key_not_found" } ] }
-            """);
+        var providerFailure = await CapturePayMongoCreateFailureAsync(
+            $$"""{ "errors": [ { "code": "{{reasonCode}}" } ] }""");
         Assert.Equal(
             ProviderPaymentInitiationFailureClassification.VerifiedCreateRejectedNoOrder,
             providerFailure.Classification);
 
         var fixture = CreateFixture("QRPH", "PAYMONGO", "AUB");
-        var replacementAttemptId = Guid.Parse("88888888-8888-8888-8888-888888888888");
         fixture.CentralPms.EnqueueCreateAttemptResult(CentralPmsWebPayResult<CentralPmsPaymentAttempt>.Success(
             new CentralPmsPaymentAttempt(PaymentAttemptId, "PENDING_PROVIDER", "PAYMONGO_CHECKOUT_SESSION", false)));
-        fixture.CentralPms.EnqueueCreateAttemptResult(CentralPmsWebPayResult<CentralPmsPaymentAttempt>.Success(
-            new CentralPmsPaymentAttempt(replacementAttemptId, "PENDING_PROVIDER", "AUB_QRPH", false)));
         fixture.Handoff.EnqueueException(new ProviderSessionInitiationPendingException(
             "PAYMENT_PROVIDER_CREATE_REJECTED_NO_ORDER",
             "The provider rejected the create request without creating an order.",
@@ -239,7 +241,7 @@ public sealed class WebPayPaymentIntentHandlerTests
         fixture.ProviderSessions.EnqueueLatestProviderSessionByParking(null);
         fixture.ProviderSessions.EnqueueLatestProviderSessionByParking(null);
         fixture.ProviderSessions.EnqueueLatestProviderSessionByParking(
-            VerifiedCreateRejectedProviderSession("PAYMONGO", "AUB") with
+            VerifiedCreateRejectedProviderSession("PAYMONGO", "AUB", reasonCode) with
             {
                 PaymentAttemptId = PaymentAttemptId
             });
@@ -249,11 +251,13 @@ public sealed class WebPayPaymentIntentHandlerTests
         Assert.True(result.Succeeded);
         Assert.Equal("AUB", result.Response!.SelectedProviderCode);
         Assert.Equal("FALLBACK_PROVIDER_SELECTED_CONFIRMED_CREATE_REJECTION", result.Response.RoutingReason);
-        Assert.Equal(replacementAttemptId, result.Response.PaymentAttemptId);
+        Assert.Equal(PaymentAttemptId, result.Response.PaymentAttemptId);
         Assert.Equal(2, fixture.Handoff.InitiateCallCount);
         Assert.Equal(new[] { "PAYMONGO", "AUB" }, fixture.Handoff.CapturedRequests.Select(item => item.ProviderCode));
-        Assert.Equal(1, fixture.CentralPms.FinalizePaymentAttemptCallCount);
-        Assert.Equal(PaymentAttemptId, fixture.CentralPms.FinalizedPaymentAttemptId);
+        Assert.All(fixture.Handoff.CapturedRequests, request => Assert.Equal(PaymentAttemptId, request.PaymentAttemptId));
+        Assert.Equal(0, fixture.CentralPms.FinalizePaymentAttemptCallCount);
+        Assert.Equal(1, fixture.CentralPms.CreatePaymentAttemptCallCount);
+        Assert.Equal(new[] { "PAYMONGO_CHECKOUT_SESSION" }, fixture.CentralPms.CapturedPaymentProviders);
     }
 
     [Fact]
@@ -508,33 +512,85 @@ public sealed class WebPayPaymentIntentHandlerTests
     public async Task WebPayPaymentIntent_AfterRestartWithDurableConfirmedCreateRejection_CreatesOneSecondary()
     {
         var fixture = CreateFixture("QRPH", "PAYMONGO", "AUB");
-        var replacementAttemptId = Guid.Parse("88888888-8888-8888-8888-888888888888");
         var failedPrimary = VerifiedCreateRejectedProviderSession("PAYMONGO", "AUB") with
         {
             PaymentAttemptId = PaymentAttemptId
         };
         fixture.ProviderSessions.LatestProviderSessionByParking = failedPrimary;
         fixture.ProviderSessions.LatestProviderSessionByPaymentAttempt = failedPrimary;
-        fixture.CentralPms.EnqueueCreateAttemptResult(CentralPmsWebPayResult<CentralPmsPaymentAttempt>.Failure(
-            new CentralPmsWebPayError(
-                409,
-                "ACTIVE_PAYMENT_ATTEMPT_EXISTS",
-                "An active payment attempt already exists for parking session.",
-                false,
-                CorrelationId,
-                PaymentAttemptId)));
-        fixture.CentralPms.EnqueueCreateAttemptResult(CentralPmsWebPayResult<CentralPmsPaymentAttempt>.Success(
-            new CentralPmsPaymentAttempt(replacementAttemptId, "PENDING_PROVIDER", "AUB_QRPH", false)));
-
         var result = await fixture.Sut.HandleAsync(DefaultRequest("QRPH"), CancellationToken.None);
 
         Assert.True(result.Succeeded);
         Assert.Equal("AUB", result.Response!.SelectedProviderCode);
         Assert.Equal("FALLBACK_PROVIDER_SELECTED_CONFIRMED_CREATE_REJECTION", result.Response.RoutingReason);
-        Assert.Equal(replacementAttemptId, result.Response.PaymentAttemptId);
-        Assert.Equal(1, fixture.CentralPms.FinalizePaymentAttemptCallCount);
+        Assert.Equal(PaymentAttemptId, result.Response.PaymentAttemptId);
+        Assert.Equal(0, fixture.CentralPms.CreatePaymentAttemptCallCount);
+        Assert.Equal(0, fixture.CentralPms.FinalizePaymentAttemptCallCount);
+        Assert.Equal(1, fixture.CentralPms.GetPaymentAttemptStatusCallCount);
         Assert.Equal(1, fixture.Handoff.InitiateCallCount);
         Assert.Equal("AUB", fixture.Handoff.CapturedRequest!.ProviderCode);
+        Assert.Equal(PaymentAttemptId, fixture.Handoff.CapturedRequest.PaymentAttemptId);
+
+        var durableSecondary = failedPrimary with
+        {
+            ProviderCode = "AUB",
+            ProviderProduct = ProviderProductCode.AubQrPh,
+            ProviderSessionId = "1234567890123456",
+            ProviderReference = "AUB-TXN-SAME-ATTEMPT-1",
+            SessionStatus = "PENDING",
+            QrPayload = "000201010212same-attempt-qr",
+            QrImageUrl = "https://aub.test/qr/same-attempt",
+            ExpiresAtUtc = DateTimeOffset.UtcNow.AddMinutes(15),
+            MerchantProfileCode = "AUB_DEV",
+            MerchantOrderReference = "EP_SAME_ATTEMPT_FALLBACK_0001",
+            FallbackProviderCode = null,
+            DispatchState = "DISPATCH_CONFIRMED",
+            ResponsePayloadJson = "{}"
+        };
+        fixture.ProviderSessions.LatestProviderSessionByParking = durableSecondary;
+        fixture.ProviderSessions.LatestProviderSessionByPaymentAttempt = durableSecondary;
+        fixture.CentralPms.EnqueueCreateAttemptResult(
+            CentralPmsWebPayResult<CentralPmsPaymentAttempt>.Success(
+                new CentralPmsPaymentAttempt(
+                    PaymentAttemptId,
+                    "PENDING_PROVIDER",
+                    "PAYMONGO_CHECKOUT_SESSION",
+                    WasReused: true)));
+
+        var replay = await fixture.Sut.HandleAsync(DefaultRequest("QRPH"), CancellationToken.None);
+
+        Assert.True(replay.Succeeded);
+        Assert.Equal(PaymentAttemptId, replay.Response!.PaymentAttemptId);
+        Assert.Equal("AUB", replay.Response.SelectedProviderCode);
+        Assert.Equal(1, fixture.Handoff.InitiateCallCount);
+        Assert.Equal(1, fixture.CentralPms.CreatePaymentAttemptCallCount);
+        Assert.Equal(0, fixture.CentralPms.FinalizePaymentAttemptCallCount);
+    }
+
+    [Fact]
+    public async Task WebPayPaymentIntent_WhenRejectedPrimaryAttemptIsNoLongerPending_DoesNotDispatchSecondary()
+    {
+        var fixture = CreateFixture("QRPH", "PAYMONGO", "AUB");
+        var failedPrimary = VerifiedCreateRejectedProviderSession("PAYMONGO", "AUB") with
+        {
+            PaymentAttemptId = PaymentAttemptId
+        };
+        fixture.ProviderSessions.LatestProviderSessionByParking = failedPrimary;
+        fixture.ProviderSessions.LatestProviderSessionByPaymentAttempt = failedPrimary;
+        var pendingStatus = Assert.IsType<CentralPmsWebPayPaymentAttemptStatus>(
+            fixture.CentralPms.PaymentAttemptStatusResult.Value);
+        fixture.CentralPms.PaymentAttemptStatusResult =
+            CentralPmsWebPayResult<CentralPmsWebPayPaymentAttemptStatus>.Success(
+                pendingStatus with { PaymentStatus = "CONFIRMED" });
+
+        var result = await fixture.Sut.HandleAsync(DefaultRequest("QRPH"), CancellationToken.None);
+
+        Assert.False(result.Succeeded);
+        Assert.Equal("PAYMENT_PROVIDER_HANDOFF_RECONCILIATION_REQUIRED", result.Error!.ErrorCode);
+        Assert.Equal(1, fixture.CentralPms.GetPaymentAttemptStatusCallCount);
+        Assert.Equal(0, fixture.CentralPms.CreatePaymentAttemptCallCount);
+        Assert.Equal(0, fixture.CentralPms.FinalizePaymentAttemptCallCount);
+        Assert.Equal(0, fixture.Handoff.InitiateCallCount);
     }
 
     [Fact]
@@ -643,7 +699,7 @@ public sealed class WebPayPaymentIntentHandlerTests
             VerifiedCreateRejectedProviderSession("PAYMONGO", "AUB") with
             {
                 ResponsePayloadJson =
-                    "{\"failure_classification\":\"VERIFIED_CREATE_REJECTED_NO_ORDER\",\"failure_evidence_code\":\"PAYMONGO_CREATE_REJECTED_NO_ORDER\",\"provider_diagnostic_code\":\"authentication_invalid\",\"provider_failure_stage\":\"CREATE_HTTP_RESPONSE\"}"
+                    "{\"failure_classification\":\"VERIFIED_CREATE_REJECTED_NO_ORDER\",\"failure_evidence_code\":\"PAYMONGO_CREATE_REJECTED_NO_ORDER\",\"provider_http_status\":401,\"provider_diagnostic_code\":\"PAYMONGO_ERROR_ENVELOPE_VALID\",\"provider_reason_code\":\"unsupported_auth_code\",\"provider_operation\":\"CREATE\",\"provider_failure_stage\":\"CREATE_HTTP_RESPONSE\",\"error_envelope_complete\":true,\"contradictory_order_evidence\":false}"
             };
 
         var result = await fixture.Sut.HandleAsync(DefaultRequest("QRPH"), CancellationToken.None);
@@ -651,6 +707,25 @@ public sealed class WebPayPaymentIntentHandlerTests
         Assert.False(result.Succeeded);
         Assert.Equal(409, result.Error!.StatusCode);
         Assert.Equal("PAYMENT_PROVIDER_HANDOFF_RECONCILIATION_REQUIRED", result.Error.ErrorCode);
+        Assert.Equal(0, fixture.Handoff.InitiateCallCount);
+        Assert.False(fixture.CreatePaymentAttemptWasCalled);
+    }
+
+    [Fact]
+    public async Task WebPayPaymentIntent_WhenAuthenticationRejectionCameFromInquiry_CannotAuthorizeCreateFallback()
+    {
+        var fixture = CreateFixture("QRPH", "PAYMONGO", "AUB");
+        var inquiryEvidence = VerifiedCreateRejectedProviderSession("PAYMONGO", "AUB") with
+        {
+            ResponsePayloadJson =
+                "{\"failure_classification\":\"VERIFIED_CREATE_REJECTED_NO_ORDER\",\"failure_evidence_code\":\"PAYMONGO_CREATE_REJECTED_NO_ORDER\",\"provider_http_status\":401,\"provider_diagnostic_code\":\"PAYMONGO_ERROR_ENVELOPE_VALID\",\"provider_reason_code\":\"api_key_not_found\",\"provider_operation\":\"INQUIRY\",\"provider_failure_stage\":\"INQUIRY_HTTP_RESPONSE\",\"error_envelope_complete\":true,\"contradictory_order_evidence\":false}"
+        };
+        fixture.ProviderSessions.LatestProviderSessionByParking = inquiryEvidence;
+
+        var result = await fixture.Sut.HandleAsync(DefaultRequest("QRPH"), CancellationToken.None);
+
+        Assert.False(result.Succeeded);
+        Assert.Equal("PAYMENT_PROVIDER_HANDOFF_RECONCILIATION_REQUIRED", result.Error!.ErrorCode);
         Assert.Equal(0, fixture.Handoff.InitiateCallCount);
         Assert.False(fixture.CreatePaymentAttemptWasCalled);
     }
@@ -2186,7 +2261,10 @@ public sealed class WebPayPaymentIntentHandlerTests
             DispatchState = "NOT_DISPATCHED"
         };
 
-    private static ProviderSessionRecord VerifiedCreateRejectedProviderSession(string provider, string? fallback) =>
+    private static ProviderSessionRecord VerifiedCreateRejectedProviderSession(
+        string provider,
+        string? fallback,
+        string reasonCode = "api_key_not_found") =>
         TerminalProviderSession(provider, fallback) with
         {
             ProviderSessionId = string.Empty,
@@ -2197,7 +2275,7 @@ public sealed class WebPayPaymentIntentHandlerTests
             QrImageUrl = null,
             ExpiresAtUtc = null,
             ResponsePayloadJson =
-                "{\"failure_classification\":\"VERIFIED_CREATE_REJECTED_NO_ORDER\",\"failure_evidence_code\":\"PAYMONGO_CREATE_REJECTED_NO_ORDER\",\"provider_diagnostic_code\":\"api_key_not_found\",\"provider_failure_stage\":\"CREATE_HTTP_RESPONSE\"}",
+                $$"""{"failure_classification":"VERIFIED_CREATE_REJECTED_NO_ORDER","failure_evidence_code":"PAYMONGO_CREATE_REJECTED_NO_ORDER","provider_http_status":401,"provider_diagnostic_code":"PAYMONGO_ERROR_ENVELOPE_VALID","provider_reason_code":"{{reasonCode}}","provider_operation":"CREATE","provider_failure_stage":"CREATE_HTTP_RESPONSE","error_envelope_complete":true,"contradictory_order_evidence":false}""",
             DispatchState = "DISPATCH_CONFIRMED"
         };
 
@@ -2333,6 +2411,32 @@ public sealed class WebPayPaymentIntentHandlerTests
 
         public CentralPmsWebPayResult<CentralPmsPaymentAttempt>? CreateAttemptResult { get; set; }
 
+        public CentralPmsWebPayResult<CentralPmsWebPayPaymentAttemptStatus> PaymentAttemptStatusResult { get; set; } =
+            CentralPmsWebPayResult<CentralPmsWebPayPaymentAttemptStatus>.Success(
+                new CentralPmsWebPayPaymentAttemptStatus(
+                    PaymentAttemptId,
+                    ParkingSessionId,
+                    TariffSnapshotId,
+                    SiteGroupId,
+                    SiteId,
+                    null,
+                    null,
+                    null,
+                    null,
+                    12500,
+                    "PHP",
+                    "QRPH",
+                    "PAYMONGO_CHECKOUT_SESSION",
+                    null,
+                    null,
+                    null,
+                    "PENDING_PROVIDER",
+                    "ACTIVE",
+                    null,
+                    null,
+                    null,
+                    CorrelationId));
+
         public CentralPmsWebPayResult<CentralPmsStatutoryDiscountDecision> StatutoryDecisionResult { get; set; } =
             CentralPmsWebPayResult<CentralPmsStatutoryDiscountDecision>.Success(StatutoryDecision());
 
@@ -2376,6 +2480,8 @@ public sealed class WebPayPaymentIntentHandlerTests
         public int CreatePaymentAttemptCallCount { get; private set; }
 
         public int FinalizePaymentAttemptCallCount { get; private set; }
+
+        public int GetPaymentAttemptStatusCallCount { get; private set; }
 
         public int GetStatutoryDiscountDecisionCallCount { get; private set; }
 
@@ -2495,7 +2601,8 @@ public sealed class WebPayPaymentIntentHandlerTests
             Guid correlationId,
             CancellationToken cancellationToken)
         {
-            throw new NotSupportedException();
+            GetPaymentAttemptStatusCallCount++;
+            return Task.FromResult(PaymentAttemptStatusResult);
         }
 
         public Task<CentralPmsWebPayResult<CentralPmsStatutoryDiscountDecision>> SubmitStatutoryDiscountDecisionAsync(

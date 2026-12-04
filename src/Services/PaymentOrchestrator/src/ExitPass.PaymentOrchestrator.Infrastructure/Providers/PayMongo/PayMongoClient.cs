@@ -588,12 +588,12 @@ public sealed class PayMongoClient
                 if (error.ValueKind != JsonValueKind.Object ||
                     !error.TryGetProperty("code", out var code) ||
                     code.ValueKind != JsonValueKind.String ||
-                    string.IsNullOrWhiteSpace(code.GetString()))
+                    !TryValidateProviderReasonCode(code.GetString(), out var validatedCode))
                 {
                     return InvalidErrorEnvelope(hasContradictoryProviderOrderEvidence);
                 }
 
-                reasonCodes.Add(code.GetString()!.Trim());
+                reasonCodes.Add(validatedCode);
             }
 
             if (reasonCodes.Count != 1)
@@ -631,6 +631,30 @@ public sealed class PayMongoClient
             null,
             HasCompleteErrorEnvelope: false,
             hasContradictoryProviderOrderEvidence);
+
+    private static bool TryValidateProviderReasonCode(string? value, out string validated)
+    {
+        validated = string.Empty;
+        if (string.IsNullOrEmpty(value) ||
+            value.Length > 64 ||
+            !string.Equals(value, value.Trim(), StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        foreach (var character in value)
+        {
+            if (!((character is >= 'a' and <= 'z') ||
+                  (character is >= '0' and <= '9') ||
+                  character is '_' or '-' or '.'))
+            {
+                return false;
+            }
+        }
+
+        validated = value;
+        return true;
+    }
 
     private static bool ContainsContradictoryProviderOrderEvidence(JsonElement root)
     {

@@ -1,4 +1,5 @@
 using System.Net;
+using System.Text.Json;
 using Microsoft.Extensions.Logging.Abstractions;
 using ExitPass.PaymentOrchestrator.Application.Abstractions.Integrations;
 using ExitPass.PaymentOrchestrator.Application.Abstractions.Persistence;
@@ -484,10 +485,64 @@ public sealed class InitiateProviderPaymentHandlerTests
             "VERIFIED_CREATE_REJECTED_NO_ORDER",
             persisted.ResponsePayloadJson,
             StringComparison.Ordinal);
-        Assert.DoesNotContain(expectedDiagnosticCode, persisted.ResponsePayloadJson, StringComparison.Ordinal);
+        Assert.Contains(expectedDiagnosticCode, persisted.ResponsePayloadJson, StringComparison.Ordinal);
+        if (string.Equals(expectedDiagnosticCode, "PAYMONGO_ERROR_ENVELOPE_VALID", StringComparison.Ordinal))
+        {
+            Assert.Contains("synthetic_unsupported_auth", persisted.ResponsePayloadJson, StringComparison.Ordinal);
+        }
+        Assert.Contains("SECURITY_OR_CONFIGURATION", persisted.ResponsePayloadJson, StringComparison.Ordinal);
+        Assert.DoesNotContain("provider detail", persisted.ResponsePayloadJson, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("Authorization", persisted.ResponsePayloadJson, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("Basic", persisted.ResponsePayloadJson, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(1, repository.DiagnosticOnlyCallCount);
         Assert.Equal(0, repository.RejectedAfterDispatchCallCount);
         Assert.Equal(0, repository.FailedBeforeDispatchCallCount);
         Assert.Equal(0, repository.CompleteCallCount);
+    }
+
+    [Fact]
+    public async Task HandleAsync_WhenStrongerEvidenceWinsDiagnosticRace_DoesNotOverwriteIt()
+    {
+        var transport = new StaticPayMongoResponseHandler(
+            """{ "errors": [ { "code": "synthetic_unsupported_auth" } ] }""");
+        var options = Options.Create(new PayMongoOptions
+        {
+            Enabled = true,
+            BaseUrl = "https://api.paymongo.test",
+            SecretKey = "sk_test_unit",
+            PublicKey = "pk_test_unit",
+            WebhookSecretKey = "whsec_unit",
+            IsLiveMode = false,
+            AllowedPaymentMethodTypes = new[] { "qrph" }
+        });
+        var adapter = new PayMongoCheckoutAdapter(
+            new PayMongoClient(new HttpClient(transport), options),
+            options);
+        var registry = Substitute.For<IPaymentProviderRegistry>();
+        registry.GetRequired("PAYMONGO", "PAYMONGO_CHECKOUT_SESSION").Returns(adapter);
+        var repository = new InMemoryProviderSessionRepository
+        {
+            AdvanceToPaidBeforeDiagnosticOnlyWrite = true
+        };
+        var handler = new InitiateProviderPaymentHandler(
+            NullLogger<InitiateProviderPaymentHandler>.Instance,
+            registry,
+            repository);
+
+        var exception = await Assert.ThrowsAsync<ProviderSessionInitiationPendingException>(
+            () => handler.HandleAsync(DefaultRequest(), CancellationToken.None));
+
+        Assert.Equal(
+            ProviderPaymentInitiationFailureClassification.SecurityOrConfiguration,
+            exception.FailureClassification);
+        var persisted = Assert.Single(repository.Records);
+        Assert.Equal("PAID", persisted.SessionStatus);
+        Assert.Equal("DISPATCH_CONFIRMED", persisted.DispatchState);
+        Assert.Equal("pi_concurrent_verified", persisted.ProviderReference);
+        Assert.Contains("verified_provider_outcome", persisted.ResponsePayloadJson, StringComparison.Ordinal);
+        Assert.DoesNotContain("synthetic_unsupported_auth", persisted.ResponsePayloadJson, StringComparison.Ordinal);
+        Assert.Equal(0, repository.DiagnosticOnlyCallCount);
+        Assert.Equal(0, repository.RejectedAfterDispatchCallCount);
     }
 
     [Fact]
@@ -528,8 +583,13 @@ public sealed class InitiateProviderPaymentHandlerTests
                 "PAYMONGO_CREATE_REJECTED_NO_ORDER",
                 "safe provider message",
                 ProviderPaymentInitiationFailureClassification.VerifiedCreateRejectedNoOrder,
+                "PAYMONGO_ERROR_ENVELOPE_VALID",
+                "CREATE_HTTP_RESPONSE",
+                (int)HttpStatusCode.Unauthorized,
                 "api_key_not_found",
-                "CREATE_HTTP_RESPONSE")
+                "CREATE",
+                hasCompleteErrorEnvelope: true,
+                hasContradictoryProviderOrderEvidence: false)
         };
         var repository = new InMemoryProviderSessionRepository();
         var handler = new InitiateProviderPaymentHandler(
@@ -733,6 +793,11 @@ public sealed class InitiateProviderPaymentHandlerTests
     {
         yield return new object[]
         {
+            """{ "errors": [ { "code": "synthetic_unsupported_auth" } ] }""",
+            "PAYMONGO_ERROR_ENVELOPE_VALID"
+        };
+        yield return new object[]
+        {
             """{ "errors": [ { "code": "api_key_not_found" }, {} ] }""",
             "PAYMONGO_INVALID_ERROR_ENVELOPE"
         };
@@ -752,6 +817,11 @@ public sealed class InitiateProviderPaymentHandlerTests
             }
             """,
             "PAYMONGO_CONTRADICTORY_ORDER_EVIDENCE"
+        };
+        yield return new object[]
+        {
+            """{ "errors": [ { "code": "api_key_not_found\r\nAuthorization=Basic credential" } ] }""",
+            "PAYMONGO_INVALID_ERROR_ENVELOPE"
         };
     }
 
@@ -835,6 +905,10 @@ public sealed class InitiateProviderPaymentHandlerTests
         public int FailedBeforeDispatchCallCount { get; private set; }
 
         public int RejectedAfterDispatchCallCount { get; private set; }
+
+        public int DiagnosticOnlyCallCount { get; private set; }
+
+        public bool AdvanceToPaidBeforeDiagnosticOnlyWrite { get; init; }
 
         public IReadOnlyList<ProviderSessionRecord> Records
         {
@@ -952,9 +1026,7 @@ public sealed class InitiateProviderPaymentHandlerTests
         public Task MarkInitiationRejectedAfterDispatchAsync(
             Guid providerSessionRecordId,
             Guid paymentAttemptId,
-            string failureEvidenceCode,
-            string providerDiagnosticCode,
-            string providerFailureStage,
+            ProviderPaymentInitiationDiagnosticEvidence evidence,
             CancellationToken cancellationToken)
         {
             lock (_gate)
@@ -972,13 +1044,79 @@ public sealed class InitiateProviderPaymentHandlerTests
                 {
                     SessionStatus = "FAILED",
                     DispatchState = "DISPATCH_CONFIRMED",
-                    ResponsePayloadJson =
-                        $"{{\"failure_classification\":\"VERIFIED_CREATE_REJECTED_NO_ORDER\",\"failure_evidence_code\":\"{failureEvidenceCode}\",\"provider_diagnostic_code\":\"{providerDiagnosticCode}\",\"provider_failure_stage\":\"{providerFailureStage}\"}}"
+                    ResponsePayloadJson = DiagnosticJson(providerSessionRecordId, paymentAttemptId, evidence)
                 };
             }
 
             return Task.CompletedTask;
         }
+
+        public Task<bool> TryRecordInitiationFailureDiagnosticsAsync(
+            Guid providerSessionRecordId,
+            Guid paymentAttemptId,
+            ProviderPaymentInitiationDiagnosticEvidence evidence,
+            CancellationToken cancellationToken)
+        {
+            lock (_gate)
+            {
+                var index = _records.FindIndex(record =>
+                    record.ProviderSessionRecordId == providerSessionRecordId &&
+                    record.PaymentAttemptId == paymentAttemptId);
+                if (index >= 0 && AdvanceToPaidBeforeDiagnosticOnlyWrite)
+                {
+                    AdvanceToPaid(index);
+                }
+
+                if (index < 0 ||
+                    !string.Equals(_records[index].SessionStatus, "CREATED", StringComparison.Ordinal) ||
+                    !string.Equals(_records[index].DispatchState, "DISPATCHING", StringComparison.Ordinal) ||
+                    !string.Equals(_records[index].ResponsePayloadJson, "{}", StringComparison.Ordinal))
+                {
+                    return Task.FromResult(false);
+                }
+
+                DiagnosticOnlyCallCount++;
+                _records[index] = _records[index] with
+                {
+                    ResponsePayloadJson = DiagnosticJson(providerSessionRecordId, paymentAttemptId, evidence)
+                };
+                return Task.FromResult(true);
+            }
+        }
+
+        private void AdvanceToPaid(int index)
+        {
+            _records[index] = _records[index] with
+            {
+                SessionStatus = "PAID",
+                DispatchState = "DISPATCH_CONFIRMED",
+                ProviderReference = "pi_concurrent_verified",
+                ResponsePayloadJson = "{\"outcome\":\"verified_provider_outcome\"}"
+            };
+        }
+
+        private static string DiagnosticJson(
+            Guid providerSessionRecordId,
+            Guid paymentAttemptId,
+            ProviderPaymentInitiationDiagnosticEvidence evidence) =>
+            JsonSerializer.Serialize(new Dictionary<string, object?>
+            {
+                ["failure_classification"] = evidence.Classification ==
+                    ProviderPaymentInitiationFailureClassification.VerifiedCreateRejectedNoOrder
+                        ? "VERIFIED_CREATE_REJECTED_NO_ORDER"
+                        : "SECURITY_OR_CONFIGURATION",
+                ["failure_evidence_code"] = evidence.FailureEvidenceCode,
+                ["provider_http_status"] = evidence.HttpStatusCode,
+                ["provider_diagnostic_code"] = evidence.InternalDiagnosticCode,
+                ["provider_reason_code"] = evidence.ProviderReasonCode,
+                ["provider_operation"] = evidence.ProviderOperation,
+                ["provider_failure_stage"] = evidence.FailureStage,
+                ["error_envelope_complete"] = evidence.HasCompleteErrorEnvelope,
+                ["contradictory_order_evidence"] = evidence.HasContradictoryProviderOrderEvidence,
+                ["provider_session_record_id"] = providerSessionRecordId,
+                ["payment_attempt_id"] = paymentAttemptId,
+                ["observed_at_utc"] = evidence.ObservedAtUtc
+            });
 
         public Task AddAsync(ProviderSessionRecord record, CancellationToken cancellationToken)
         {

@@ -191,6 +191,7 @@ public sealed class WebPayPaymentIntentHandler
 
         route = durableRoute.Route
             ?? throw new InvalidOperationException("Durable provider routing returned no route and no error.");
+        var durableSameAttemptFallback = durableRoute.ExistingPaymentAttempt;
 
         var availableRoute = ApplyConclusivePreDispatchFallback(
             route,
@@ -250,14 +251,16 @@ public sealed class WebPayPaymentIntentHandler
         }
 
         var idempotencyKey = BuildIdempotencyKey(payableBasis.ParkingSessionId!.Value, paymentMethod, correlationId);
-        var attemptResolution = await CreatePaymentAttemptWithOrphanRecoveryAsync(
-            payableBasis,
-            centralPmsPaymentProviderRail,
-            paymentMethod,
-            MapInvoiceCustomerInformation(request.InvoiceCustomerInformation),
-            idempotencyKey,
-            correlationId,
-            cancellationToken);
+        var attemptResolution = durableSameAttemptFallback is null
+            ? await CreatePaymentAttemptWithOrphanRecoveryAsync(
+                payableBasis,
+                centralPmsPaymentProviderRail,
+                paymentMethod,
+                MapInvoiceCustomerInformation(request.InvoiceCustomerInformation),
+                idempotencyKey,
+                correlationId,
+                cancellationToken)
+            : PaymentAttemptResolution.Success(durableSameAttemptFallback, payableBasis);
 
         if (attemptResolution.Error is not null)
         {
@@ -316,6 +319,7 @@ public sealed class WebPayPaymentIntentHandler
             route,
             providerProduct,
             correlationId,
+            durableSameAttemptFallback is not null,
             cancellationToken);
         if (replayResult is not null)
         {
@@ -541,16 +545,19 @@ public sealed class WebPayPaymentIntentHandler
                 correlationId));
         }
 
-        var finalized = await _centralPmsClient.FinalizePaymentAttemptAsync(
-            primaryAttempt.PaymentAttemptId,
-            "FAILED",
-            RequestedBy,
-            $"webpay-runtime-fallback:{primaryAttempt.PaymentAttemptId:N}:{correlationId:N}",
-            correlationId,
-            cancellationToken);
-        if (!finalized.Succeeded)
+        if (!requiresConfirmedRejectionReadback)
         {
-            return WebPayPaymentIntentResult.Failure(MapCentralPmsError(finalized.Error, correlationId));
+            var finalized = await _centralPmsClient.FinalizePaymentAttemptAsync(
+                primaryAttempt.PaymentAttemptId,
+                "FAILED",
+                RequestedBy,
+                $"webpay-runtime-fallback:{primaryAttempt.PaymentAttemptId:N}:{correlationId:N}",
+                correlationId,
+                cancellationToken);
+            if (!finalized.Succeeded)
+            {
+                return WebPayPaymentIntentResult.Failure(MapCentralPmsError(finalized.Error, correlationId));
+            }
         }
 
         var refreshed = await _centralPmsClient.ResolveVendorParkingAsync(
@@ -615,22 +622,47 @@ public sealed class WebPayPaymentIntentHandler
         };
         var fallbackIdempotencyKey =
             $"webpay-runtime-fallback:{primaryAttempt.PaymentAttemptId:N}:{Normalize(secondaryProvider)}:{correlationId:N}";
-        var fallbackAttemptResolution = await CreatePaymentAttemptWithOrphanRecoveryAsync(
-            fallbackParking,
-            fallbackRail,
-            paymentMethod,
-            MapInvoiceCustomerInformation(request.InvoiceCustomerInformation),
-            fallbackIdempotencyKey,
-            correlationId,
-            cancellationToken);
-        if (fallbackAttemptResolution.Error is not null)
+        CentralPmsPaymentAttempt fallbackAttempt;
+        if (requiresConfirmedRejectionReadback)
         {
-            return WebPayPaymentIntentResult.Failure(fallbackAttemptResolution.Error);
-        }
+            // The Central PMS attempt remains the single canonical payment attempt and retains its
+            // historical PayMongo rail. The new AUB provider-session row owns the actual secondary
+            // order and finality still reports through this immutable PaymentAttemptId.
+            var expectedPrimaryRail = ResolveCentralPmsPaymentProviderRail(primaryProvider, paymentMethod);
+            if (!string.Equals(primaryAttempt.AttemptStatus, PendingProviderStatus, StringComparison.OrdinalIgnoreCase) ||
+                string.IsNullOrWhiteSpace(expectedPrimaryRail) ||
+                !string.Equals(primaryAttempt.PaymentProvider, expectedPrimaryRail, StringComparison.OrdinalIgnoreCase))
+            {
+                return WebPayPaymentIntentResult.Failure(BuildProviderReconciliationError(
+                    latest!,
+                    fallbackParking,
+                    paymentMethod,
+                    fallbackParking.NetPayableMinorUnits!.Value,
+                    fallbackParking.Currency!,
+                    correlationId));
+            }
 
-        var fallbackAttempt = fallbackAttemptResolution.Attempt
-            ?? throw new InvalidOperationException("Fallback payment attempt resolution returned no attempt and no error.");
-        fallbackParking = fallbackAttemptResolution.Parking ?? fallbackParking;
+            fallbackAttempt = primaryAttempt;
+        }
+        else
+        {
+            var fallbackAttemptResolution = await CreatePaymentAttemptWithOrphanRecoveryAsync(
+                fallbackParking,
+                fallbackRail,
+                paymentMethod,
+                MapInvoiceCustomerInformation(request.InvoiceCustomerInformation),
+                fallbackIdempotencyKey,
+                correlationId,
+                cancellationToken);
+            if (fallbackAttemptResolution.Error is not null)
+            {
+                return WebPayPaymentIntentResult.Failure(fallbackAttemptResolution.Error);
+            }
+
+            fallbackAttempt = fallbackAttemptResolution.Attempt
+                ?? throw new InvalidOperationException("Fallback payment attempt resolution returned no attempt and no error.");
+            fallbackParking = fallbackAttemptResolution.Parking ?? fallbackParking;
+        }
 
         string fallbackProduct;
         try
@@ -778,6 +810,7 @@ public sealed class WebPayPaymentIntentHandler
         ResolvePaymentProviderRouteResponse route,
         string providerProduct,
         Guid correlationId,
+        bool allowVerifiedRejectedPrimaryForSameAttemptFallback,
         CancellationToken cancellationToken)
     {
         var providerSession = await _providerSessionRepository.FindLatestByPaymentAttemptIdAsync(
@@ -791,6 +824,16 @@ public sealed class WebPayPaymentIntentHandler
 
         if (!IsReusableProviderSession(providerSession))
         {
+            if (allowVerifiedRejectedPrimaryForSameAttemptFallback &&
+                IsVerifiedCreateRejectedNoOrder(providerSession) &&
+                !string.Equals(
+                    providerSession.ProviderCode,
+                    route.SelectedProviderCode,
+                    StringComparison.OrdinalIgnoreCase))
+            {
+                return null;
+            }
+
             if (IsIncompleteInitiationReservation(providerSession))
             {
                 var age = DateTimeOffset.UtcNow - providerSession.CreatedAtUtc;
@@ -1836,12 +1879,59 @@ public sealed class WebPayPaymentIntentHandler
                 : ProviderRouteResolution.Success(route);
         }
 
+        CentralPmsPaymentAttempt? existingPaymentAttempt = null;
+        if (isVerifiedCreateRejection)
+        {
+            var attemptStatusResult = await _centralPmsClient.GetPaymentAttemptStatusAsync(
+                previous.PaymentAttemptId,
+                correlationId,
+                cancellationToken);
+            if (!attemptStatusResult.Succeeded || attemptStatusResult.Value is null)
+            {
+                return ProviderRouteResolution.Failure(
+                    MapCentralPmsError(attemptStatusResult.Error, correlationId));
+            }
+
+            var attemptStatus = attemptStatusResult.Value;
+            var expectedPrimaryRail = ResolveCentralPmsPaymentProviderRail(
+                previous.ProviderCode,
+                paymentMethod);
+            var sameCanonicalAttemptIsPending =
+                attemptStatus.PaymentAttemptId == previous.PaymentAttemptId &&
+                attemptStatus.ParkingSessionId == parking.ParkingSessionId &&
+                attemptStatus.TariffSnapshotId == parking.TariffSnapshotId &&
+                attemptStatus.AmountMinorUnits == amountMinorUnits &&
+                string.Equals(attemptStatus.Currency, currency, StringComparison.OrdinalIgnoreCase) &&
+                string.Equals(attemptStatus.PaymentStatus, PendingProviderStatus, StringComparison.OrdinalIgnoreCase) &&
+                !string.IsNullOrWhiteSpace(expectedPrimaryRail) &&
+                string.Equals(attemptStatus.PaymentProvider, expectedPrimaryRail, StringComparison.OrdinalIgnoreCase) &&
+                (string.IsNullOrWhiteSpace(attemptStatus.PaymentMethod) ||
+                 string.Equals(attemptStatus.PaymentMethod, paymentMethod, StringComparison.OrdinalIgnoreCase));
+            if (!sameCanonicalAttemptIsPending)
+            {
+                return ProviderRouteResolution.Failure(BuildProviderReconciliationError(
+                    previous,
+                    parking,
+                    paymentMethod,
+                    amountMinorUnits,
+                    currency,
+                    correlationId));
+            }
+
+            existingPaymentAttempt = new CentralPmsPaymentAttempt(
+                attemptStatus.PaymentAttemptId,
+                attemptStatus.PaymentStatus,
+                attemptStatus.PaymentProvider!,
+                WasReused: true);
+        }
+
         _logger.LogInformation(
-            "Selecting the configured secondary provider for a new WebPay attempt after verified terminal non-collectible evidence. ParkingSessionId {ParkingSessionId}, PreviousPaymentAttemptId {PreviousPaymentAttemptId}, PreviousProviderCode {PreviousProviderCode}, SelectedProviderCode {SelectedProviderCode}, RoutingPolicyId {RoutingPolicyId}",
+            "Selecting the configured secondary provider after verified non-collectible evidence. ParkingSessionId {ParkingSessionId}, PreviousPaymentAttemptId {PreviousPaymentAttemptId}, PreviousProviderCode {PreviousProviderCode}, SelectedProviderCode {SelectedProviderCode}, ReuseCanonicalPaymentAttempt {ReuseCanonicalPaymentAttempt}, RoutingPolicyId {RoutingPolicyId}",
             parking.ParkingSessionId,
             previous.PaymentAttemptId,
             previous.ProviderCode,
             route.FallbackProviderCode,
+            isVerifiedCreateRejection,
             route.RoutingPolicyId);
 
         return ProviderRouteResolution.Success(route with
@@ -1854,7 +1944,7 @@ public sealed class WebPayPaymentIntentHandler
                     ? "FALLBACK_PROVIDER_SELECTED_CONFIRMED_CREATE_REJECTION"
                 : "FALLBACK_PROVIDER_SELECTED_VERIFIED_NONCOLLECTIBLE",
             IsFallbackEligible = false
-        });
+        }, existingPaymentAttempt);
     }
 
     private ProviderRouteResolution ApplyConclusivePreDispatchFallback(
@@ -2020,7 +2110,8 @@ public sealed class WebPayPaymentIntentHandler
 
     private static bool IsVerifiedCreateRejectedNoOrder(ProviderSessionRecord session)
     {
-        if (!string.Equals(session.DispatchState, "DISPATCH_CONFIRMED", StringComparison.Ordinal) ||
+        if (!string.Equals(session.ProviderCode, ProviderCode.PayMongo, StringComparison.OrdinalIgnoreCase) ||
+            !string.Equals(session.DispatchState, "DISPATCH_CONFIRMED", StringComparison.Ordinal) ||
             !string.Equals(Normalize(session.SessionStatus), "FAILED", StringComparison.Ordinal))
         {
             return false;
@@ -2029,15 +2120,41 @@ public sealed class WebPayPaymentIntentHandler
         try
         {
             using var document = JsonDocument.Parse(session.ResponsePayloadJson);
-            return document.RootElement.TryGetProperty("failure_classification", out var classification) &&
+            var root = document.RootElement;
+            return root.TryGetProperty("failure_classification", out var classification) &&
                 string.Equals(
                     classification.GetString(),
                     "VERIFIED_CREATE_REJECTED_NO_ORDER",
                     StringComparison.Ordinal) &&
-                document.RootElement.TryGetProperty("provider_diagnostic_code", out var diagnosticCode) &&
-                diagnosticCode.GetString() is "api_key_not_found" or "account_not_activated" &&
-                document.RootElement.TryGetProperty("provider_failure_stage", out var failureStage) &&
-                string.Equals(failureStage.GetString(), "CREATE_HTTP_RESPONSE", StringComparison.Ordinal);
+                root.TryGetProperty("failure_evidence_code", out var failureEvidenceCode) &&
+                string.Equals(
+                    failureEvidenceCode.GetString(),
+                    "PAYMONGO_CREATE_REJECTED_NO_ORDER",
+                    StringComparison.Ordinal) &&
+                root.TryGetProperty("provider_http_status", out var httpStatus) &&
+                httpStatus.ValueKind == JsonValueKind.Number &&
+                httpStatus.TryGetInt32(out var statusCode) &&
+                statusCode == 401 &&
+                root.TryGetProperty("provider_diagnostic_code", out var diagnosticCode) &&
+                string.Equals(
+                    diagnosticCode.GetString(),
+                    "PAYMONGO_ERROR_ENVELOPE_VALID",
+                    StringComparison.Ordinal) &&
+                root.TryGetProperty("provider_reason_code", out var providerReasonCode) &&
+                providerReasonCode.GetString() is
+                    "api_key_not_found" or
+                    "account_not_activated" or
+                    "api_key_required" or
+                    "authentication_invalid" or
+                    "secret_key_required" &&
+                root.TryGetProperty("provider_operation", out var providerOperation) &&
+                string.Equals(providerOperation.GetString(), "CREATE", StringComparison.Ordinal) &&
+                root.TryGetProperty("provider_failure_stage", out var failureStage) &&
+                string.Equals(failureStage.GetString(), "CREATE_HTTP_RESPONSE", StringComparison.Ordinal) &&
+                root.TryGetProperty("error_envelope_complete", out var completeEnvelope) &&
+                completeEnvelope.ValueKind is JsonValueKind.True &&
+                root.TryGetProperty("contradictory_order_evidence", out var contradictoryEvidence) &&
+                contradictoryEvidence.ValueKind is JsonValueKind.False;
         }
         catch (JsonException)
         {
@@ -2329,13 +2446,16 @@ public sealed class WebPayPaymentIntentHandler
 
     private sealed record ProviderRouteResolution(
         ResolvePaymentProviderRouteResponse? Route,
-        WebPayPaymentIntentError? Error)
+        WebPayPaymentIntentError? Error,
+        CentralPmsPaymentAttempt? ExistingPaymentAttempt)
     {
-        public static ProviderRouteResolution Success(ResolvePaymentProviderRouteResponse route) =>
-            new(route, null);
+        public static ProviderRouteResolution Success(
+            ResolvePaymentProviderRouteResponse route,
+            CentralPmsPaymentAttempt? existingPaymentAttempt = null) =>
+            new(route, null, existingPaymentAttempt);
 
         public static ProviderRouteResolution Failure(WebPayPaymentIntentError error) =>
-            new(null, error);
+            new(null, error, null);
     }
 
     private sealed record ReturnUrlLogParts(string Host, string Path, string Query);

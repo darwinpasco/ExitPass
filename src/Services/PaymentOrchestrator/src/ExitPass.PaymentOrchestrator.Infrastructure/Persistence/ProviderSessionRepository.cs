@@ -1,6 +1,7 @@
 using System.Text;
 using System.Text.Json;
 using ExitPass.PaymentOrchestrator.Application.Abstractions.Persistence;
+using ExitPass.PaymentOrchestrator.Application.Abstractions.Providers;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging;
 using Npgsql;
@@ -293,21 +294,19 @@ public sealed class ProviderSessionRepository : IProviderSessionRepository
     public async Task MarkInitiationRejectedAfterDispatchAsync(
         Guid providerSessionRecordId,
         Guid paymentAttemptId,
-        string failureEvidenceCode,
-        string providerDiagnosticCode,
-        string providerFailureStage,
+        ProviderPaymentInitiationDiagnosticEvidence evidence,
         CancellationToken cancellationToken)
     {
-        ArgumentException.ThrowIfNullOrWhiteSpace(failureEvidenceCode);
-        ArgumentException.ThrowIfNullOrWhiteSpace(providerDiagnosticCode);
-        ArgumentException.ThrowIfNullOrWhiteSpace(providerFailureStage);
-        var responsePayloadJson = JsonSerializer.Serialize(new Dictionary<string, string>
+        ArgumentNullException.ThrowIfNull(evidence);
+        if (evidence.Classification != ProviderPaymentInitiationFailureClassification.VerifiedCreateRejectedNoOrder)
         {
-            ["failure_classification"] = "VERIFIED_CREATE_REJECTED_NO_ORDER",
-            ["failure_evidence_code"] = failureEvidenceCode.Trim(),
-            ["provider_diagnostic_code"] = providerDiagnosticCode.Trim(),
-            ["provider_failure_stage"] = providerFailureStage.Trim()
-        });
+            throw new ArgumentException("Verified rejection evidence has an invalid classification.", nameof(evidence));
+        }
+
+        var responsePayloadJson = BuildInitiationFailureEvidenceJson(
+            providerSessionRecordId,
+            paymentAttemptId,
+            evidence);
 
         await using var connection = new NpgsqlConnection(_connectionString);
         await connection.OpenAsync(cancellationToken);
@@ -326,6 +325,7 @@ public sealed class ProviderSessionRepository : IProviderSessionRepository
             where provider_session_id = @provider_session_id
               and payment_attempt_id = @payment_attempt_id
               and provider_session_ref is null
+              and session_status = 'CREATED'
               and dispatch_state = 'DISPATCHING';
             """;
 
@@ -339,6 +339,47 @@ public sealed class ProviderSessionRepository : IProviderSessionRepository
             throw new InvalidOperationException(
                 "Provider session could not be marked as a verified create rejection after dispatch.");
         }
+    }
+
+    /// <inheritdoc />
+    public async Task<bool> TryRecordInitiationFailureDiagnosticsAsync(
+        Guid providerSessionRecordId,
+        Guid paymentAttemptId,
+        ProviderPaymentInitiationDiagnosticEvidence evidence,
+        CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(evidence);
+        var responsePayloadJson = BuildInitiationFailureEvidenceJson(
+            providerSessionRecordId,
+            paymentAttemptId,
+            evidence);
+
+        await using var connection = new NpgsqlConnection(_connectionString);
+        await connection.OpenAsync(cancellationToken);
+        var serviceIdentityId = await ResolvePaymentOrchestratorServiceIdentityIdAsync(
+            connection,
+            cancellationToken);
+
+        const string sql = """
+            update payments.provider_sessions
+            set response_payload_json = @response_payload_json,
+                updated_at = now(),
+                row_version = row_version + 1,
+                updated_by_service_identity_id = @updated_by_service_identity_id
+            where provider_session_id = @provider_session_id
+              and payment_attempt_id = @payment_attempt_id
+              and provider_session_ref is null
+              and session_status = 'CREATED'
+              and dispatch_state = 'DISPATCHING'
+              and response_payload_json = '{}'::jsonb;
+            """;
+
+        await using var command = new NpgsqlCommand(sql, connection);
+        command.Parameters.AddWithValue("provider_session_id", providerSessionRecordId);
+        command.Parameters.AddWithValue("payment_attempt_id", paymentAttemptId);
+        command.Parameters.AddWithValue("response_payload_json", NpgsqlDbType.Jsonb, responsePayloadJson);
+        command.Parameters.AddWithValue("updated_by_service_identity_id", serviceIdentityId);
+        return await command.ExecuteNonQueryAsync(cancellationToken) == 1;
     }
 
     /// <inheritdoc />
@@ -1123,6 +1164,83 @@ public sealed class ProviderSessionRepository : IProviderSessionRepository
         }
 
         return json;
+    }
+
+    private static string BuildInitiationFailureEvidenceJson(
+        Guid providerSessionRecordId,
+        Guid paymentAttemptId,
+        ProviderPaymentInitiationDiagnosticEvidence evidence)
+    {
+        var failureEvidenceCode = RequireSafeToken(
+            evidence.FailureEvidenceCode,
+            96,
+            nameof(evidence.FailureEvidenceCode));
+        var internalDiagnosticCode = OptionalSafeToken(evidence.InternalDiagnosticCode, 96);
+        var providerReasonCode = OptionalSafeToken(evidence.ProviderReasonCode, 64);
+        var providerOperation = OptionalSafeToken(evidence.ProviderOperation, 32);
+        var failureStage = OptionalSafeToken(evidence.FailureStage, 64);
+
+        var payload = new Dictionary<string, object?>
+        {
+            ["failure_classification"] = ToEvidenceClassification(evidence.Classification),
+            ["failure_evidence_code"] = failureEvidenceCode,
+            ["provider_http_status"] = evidence.HttpStatusCode,
+            ["provider_diagnostic_code"] = internalDiagnosticCode,
+            ["provider_reason_code"] = providerReasonCode,
+            ["provider_operation"] = providerOperation,
+            ["provider_failure_stage"] = failureStage,
+            ["error_envelope_complete"] = evidence.HasCompleteErrorEnvelope,
+            ["contradictory_order_evidence"] = evidence.HasContradictoryProviderOrderEvidence,
+            ["provider_session_record_id"] = providerSessionRecordId,
+            ["payment_attempt_id"] = paymentAttemptId,
+            ["observed_at_utc"] = evidence.ObservedAtUtc.ToUniversalTime()
+        };
+
+        return JsonSerializer.Serialize(payload);
+    }
+
+    private static string ToEvidenceClassification(ProviderPaymentInitiationFailureClassification classification) =>
+        classification switch
+        {
+            ProviderPaymentInitiationFailureClassification.ConclusivePreDispatchUnavailable =>
+                "CONCLUSIVE_PRE_DISPATCH_UNAVAILABLE",
+            ProviderPaymentInitiationFailureClassification.DispatchUncertain => "DISPATCH_UNCERTAIN",
+            ProviderPaymentInitiationFailureClassification.SecurityOrConfiguration =>
+                "SECURITY_OR_CONFIGURATION",
+            ProviderPaymentInitiationFailureClassification.VerifiedTerminalNonCollectible =>
+                "VERIFIED_TERMINAL_NON_COLLECTIBLE",
+            ProviderPaymentInitiationFailureClassification.VerifiedCreateRejectedNoOrder =>
+                "VERIFIED_CREATE_REJECTED_NO_ORDER",
+            _ => throw new ArgumentOutOfRangeException(nameof(classification), classification, null)
+        };
+
+    private static string RequireSafeToken(string value, int maximumLength, string parameterName)
+    {
+        var safe = OptionalSafeToken(value, maximumLength);
+        return safe ?? throw new ArgumentException("Provider diagnostic token is invalid.", parameterName);
+    }
+
+    private static string? OptionalSafeToken(string? value, int maximumLength)
+    {
+        if (string.IsNullOrEmpty(value) ||
+            value.Length > maximumLength ||
+            !string.Equals(value, value.Trim(), StringComparison.Ordinal))
+        {
+            return null;
+        }
+
+        foreach (var character in value)
+        {
+            if (!((character is >= 'a' and <= 'z') ||
+                  (character is >= 'A' and <= 'Z') ||
+                  (character is >= '0' and <= '9') ||
+                  character is '_' or '-' or '.'))
+            {
+                return null;
+            }
+        }
+
+        return value;
     }
 
     private static long? ReadAmountMinorUnits(NpgsqlDataReader reader)

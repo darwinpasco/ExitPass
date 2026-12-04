@@ -22,6 +22,7 @@ public sealed class PayMongoProviderApiException : Exception
         ValidatedProviderReasonCode = failureEvidence.ValidatedProviderReasonCode;
         HasCompleteErrorEnvelope = failureEvidence.HasCompleteErrorEnvelope;
         HasContradictoryProviderOrderEvidence = failureEvidence.HasContradictoryProviderOrderEvidence;
+        ObservedAtUtc = DateTimeOffset.UtcNow;
     }
 
     /// <summary>
@@ -48,6 +49,11 @@ public sealed class PayMongoProviderApiException : Exception
     /// Gets a value indicating whether the error response also carried checkout, payment, or handoff evidence.
     /// </summary>
     public bool HasContradictoryProviderOrderEvidence { get; }
+
+    /// <summary>
+    /// Gets the time at which the provider response was classified.
+    /// </summary>
+    public DateTimeOffset ObservedAtUtc { get; }
 }
 
 /// <summary>

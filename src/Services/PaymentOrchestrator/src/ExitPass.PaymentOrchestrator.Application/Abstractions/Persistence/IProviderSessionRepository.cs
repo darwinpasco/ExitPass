@@ -1,6 +1,7 @@
 using System;
 using System.Threading;
 using System.Threading.Tasks;
+using ExitPass.PaymentOrchestrator.Application.Abstractions.Providers;
 
 namespace ExitPass.PaymentOrchestrator.Application.Abstractions.Persistence;
 
@@ -56,10 +57,20 @@ public interface IProviderSessionRepository
     Task MarkInitiationRejectedAfterDispatchAsync(
         Guid providerSessionRecordId,
         Guid paymentAttemptId,
-        string failureEvidenceCode,
-        string providerDiagnosticCode,
-        string providerFailureStage,
+        ProviderPaymentInitiationDiagnosticEvidence evidence,
         CancellationToken cancellationToken) => Task.CompletedTask;
+
+    /// <summary>
+    /// Stores bounded diagnostic evidence for a failed dispatched create without changing its
+    /// business state or authorizing fallback. Implementations must fail closed when a concurrent
+    /// handoff or stronger provider outcome has already advanced the reservation.
+    /// </summary>
+    /// <returns><c>true</c> only when the diagnostic was stored on the still-pending reservation.</returns>
+    Task<bool> TryRecordInitiationFailureDiagnosticsAsync(
+        Guid providerSessionRecordId,
+        Guid paymentAttemptId,
+        ProviderPaymentInitiationDiagnosticEvidence evidence,
+        CancellationToken cancellationToken) => Task.FromResult(false);
 
     /// <summary>
     /// Completes a previously reserved provider-session initiation with the provider handoff result.
