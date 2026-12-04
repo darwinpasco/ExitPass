@@ -579,6 +579,7 @@ public sealed class CentralPmsWebPayClientTests
         Assert.Equal("statutory-discounts.decision.read", handler.LastRequest.Headers.GetValues("X-ExitPass-Permissions").Single());
         Assert.Equal(StatutoryApplicationCommandId, result.Value!.StatutoryDiscountPayableBasisApplicationCommandId);
         Assert.True(result.Value.PayableBasisReady);
+        Assert.Equal("STATUTORY_DISCOUNT_VAT_EXEMPT", result.Value.BenefitType);
     }
 
     [Fact]
@@ -1374,6 +1375,7 @@ public sealed class CentralPmsWebPayClientTests
             entitlementType = "SENIOR_CITIZEN",
             decisionStatus = "APPROVED",
             policyResolutionBasis = "STATUTORY",
+            appliedPolicyReferenceId = Guid.Parse("eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee"),
             localOrdinanceApplied = false,
             grossAmountMinorUnits = 12500,
             vatExclusiveBasisAmountMinorUnits = 11161,
@@ -1408,7 +1410,8 @@ public sealed class CentralPmsWebPayClientTests
             siteId = Guid.Parse("22222222-2222-2222-2222-222222222222"),
             siteGroupId = Guid.Parse("11111111-1111-1111-1111-111111111111"),
             payableBasisReady = true,
-            payableBasisReadinessStatus = "READY"
+            payableBasisReadinessStatus = "READY",
+            benefitType = "STATUTORY_DISCOUNT_VAT_EXEMPT"
         };
     }
 

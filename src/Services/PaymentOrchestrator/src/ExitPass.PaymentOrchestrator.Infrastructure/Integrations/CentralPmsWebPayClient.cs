@@ -1196,7 +1196,8 @@ public sealed class CentralPmsWebPayClient : ICentralPmsWebPayClient, ICentralPm
             payload.CompletionAuthority,
             payload.ExitAuthorizationEligibility,
             payload.ZeroPayableFiscalCompletion,
-            payload.ExitAuthorization);
+            payload.ExitAuthorization,
+            payload.BenefitType);
 
     private static CentralPmsStatutoryDiscountAvailability ToStatutoryAvailability(StatutoryDiscountAvailabilityResponse payload) =>
         new(
@@ -1587,7 +1588,8 @@ public sealed class CentralPmsWebPayClient : ICentralPmsWebPayClient, ICentralPm
         JsonElement? CompletionAuthority = null,
         JsonElement? ExitAuthorizationEligibility = null,
         JsonElement? ZeroPayableFiscalCompletion = null,
-        JsonElement? ExitAuthorization = null);
+        JsonElement? ExitAuthorization = null,
+        string? BenefitType = null);
 
     private sealed record StatutoryEvidenceBootstrapRequest(
         Guid StatutoryDiscountDecisionCommandId,

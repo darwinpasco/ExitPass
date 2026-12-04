@@ -144,6 +144,15 @@ public sealed class WebPayPaymentIntentHandler
             return WebPayPaymentIntentResult.Failure(statutoryReadiness.Error);
         }
 
+        var resolvedStatutoryBasisError = ValidateResolvedStatutoryBasisForAttempt(
+            parking.Value,
+            statutoryReadiness.Decision,
+            correlationId);
+        if (resolvedStatutoryBasisError is not null)
+        {
+            return WebPayPaymentIntentResult.Failure(resolvedStatutoryBasisError);
+        }
+
         var payableBasis = ResolvePayableBasisForAttempt(
             request,
             parking.Value,
@@ -972,6 +981,17 @@ public sealed class WebPayPaymentIntentHandler
 
             var decision = statutoryReadiness.Decision
                 ?? throw new InvalidOperationException("Statutory payment readiness returned no decision and no error.");
+            if (!IsResolvedStatutoryBasisBoundToDecision(originalParking, decision) ||
+                !IsResolvedStatutoryBasisBoundToDecision(fallbackParking, decision))
+            {
+                return FallbackParkingResolution.Failure(BuildStatutoryPaymentBlockedError(
+                    "STATUTORY_DISCOUNT_PAYABLE_BASIS_MISMATCH",
+                    "The refreshed payable basis does not match the authoritative statutory-discount decision.",
+                    correlationId,
+                    fallbackParking,
+                    retryable: false));
+            }
+
             if (fallbackParking.NetPayableMinorUnits != decision.NetPayableAmountMinorUnits ||
                 !string.Equals(fallbackParking.Currency, decision.Currency, StringComparison.OrdinalIgnoreCase))
             {
@@ -1023,8 +1043,7 @@ public sealed class WebPayPaymentIntentHandler
             status.AmountMinorUnits == originalParking.NetPayableMinorUnits &&
             string.Equals(status.Currency, originalParking.Currency, StringComparison.OrdinalIgnoreCase) &&
             string.Equals(status.PaymentProvider, rejectedPrimary.ProviderCode, StringComparison.OrdinalIgnoreCase) &&
-            (string.IsNullOrWhiteSpace(status.PaymentMethod) ||
-             string.Equals(status.PaymentMethod, paymentMethod, StringComparison.OrdinalIgnoreCase)) &&
+            string.Equals(status.PaymentMethod, paymentMethod, StringComparison.OrdinalIgnoreCase) &&
             (!originalParking.SiteGroupId.HasValue || status.SiteGroupId == originalParking.SiteGroupId.Value) &&
             (!originalParking.SiteId.HasValue || status.SiteId == originalParking.SiteId.Value) &&
             SameOptionalIdentifier(status.TicketReference, originalParking.TicketReference) &&
@@ -1094,6 +1113,7 @@ public sealed class WebPayPaymentIntentHandler
     }
 
     private static bool HasConsistentAppliedStatutorySnapshot(CentralPmsResolvedParking parking) =>
+        parking.StatutoryDiscountApplied &&
         parking.TariffSnapshotId is { } tariffSnapshotId &&
         tariffSnapshotId != Guid.Empty &&
         parking.OriginalTariffSnapshotId is { } originalTariffSnapshotId &&
@@ -1108,6 +1128,78 @@ public sealed class WebPayPaymentIntentHandler
         parking.StatutoryDiscountDecisionCommandId is { } decisionCommandId &&
         decisionCommandId != Guid.Empty &&
         parking.StatutoryDiscountFinalPayableMinorUnits == parking.NetPayableMinorUnits;
+
+    private static WebPayPaymentIntentError? ValidateResolvedStatutoryBasisForAttempt(
+        CentralPmsResolvedParking parking,
+        CentralPmsStatutoryDiscountDecision? decision,
+        Guid correlationId)
+    {
+        if (decision is null || IsResolvedStatutoryBasisBoundToDecision(parking, decision))
+        {
+            return null;
+        }
+
+        return BuildStatutoryPaymentBlockedError(
+            "STATUTORY_DISCOUNT_PAYABLE_BASIS_MISMATCH",
+            "The resolved payable basis does not match the authoritative statutory-discount decision.",
+            correlationId,
+            parking,
+            retryable: false);
+    }
+
+    private static bool IsResolvedStatutoryBasisBoundToDecision(
+        CentralPmsResolvedParking parking,
+        CentralPmsStatutoryDiscountDecision decision)
+    {
+        if (parking.TariffSnapshotId == decision.AppliedTariffSnapshotId &&
+            !HasAnyStatutoryBasisMetadata(parking))
+        {
+            // Compatibility path for a Central response produced before the public statutory
+            // basis fields were added. The exact snapshot, amount, currency, and command facts
+            // remain governed by the authoritative decision readback validated above.
+            return true;
+        }
+
+        return HasConsistentAppliedStatutorySnapshot(parking) &&
+            decision.StatutoryDiscountPayableBasisApplicationCommandId is { } applicationCommandId &&
+            applicationCommandId != Guid.Empty &&
+            parking.StatutoryDiscountValidationId == decision.StatutoryDiscountValidationId &&
+            parking.StatutoryDiscountDecisionCommandId == decision.StatutoryDiscountDecisionCommandId &&
+            parking.StatutoryDiscountApplicationId is { } applicationId &&
+            applicationId != Guid.Empty &&
+            string.Equals(
+                parking.PolicyResolutionBasis,
+                decision.PolicyResolutionBasis,
+                StringComparison.OrdinalIgnoreCase) &&
+            parking.StatutoryDiscountPolicyReferenceId == decision.AppliedPolicyReferenceId &&
+            !string.IsNullOrWhiteSpace(parking.BenefitType) &&
+            string.Equals(parking.BenefitType, decision.BenefitType, StringComparison.OrdinalIgnoreCase) &&
+            string.Equals(
+                parking.StatutoryDiscountEntitlementType,
+                decision.EntitlementType,
+                StringComparison.OrdinalIgnoreCase) &&
+            parking.StatutoryDiscountAmountMinorUnits == decision.StatutoryDiscountAmountMinorUnits &&
+            parking.StatutoryDiscountFinalPayableMinorUnits == decision.NetPayableAmountMinorUnits &&
+            parking.NetPayableMinorUnits == decision.NetPayableAmountMinorUnits &&
+            string.Equals(parking.Currency, decision.Currency, StringComparison.OrdinalIgnoreCase) &&
+            parking.StatutoryDiscountDecisionTimestamp == decision.DecidedAt;
+    }
+
+    private static bool HasAnyStatutoryBasisMetadata(CentralPmsResolvedParking parking) =>
+        parking.StatutoryDiscountApplied ||
+        parking.StatutoryDiscountValidationId.HasValue ||
+        parking.StatutoryDiscountApplicationId.HasValue ||
+        parking.StatutoryDiscountDecisionCommandId.HasValue ||
+        parking.OriginalTariffSnapshotId.HasValue ||
+        parking.EffectiveTariffSnapshotId.HasValue ||
+        parking.AppliedTariffSnapshotId.HasValue ||
+        !string.IsNullOrWhiteSpace(parking.PolicyResolutionBasis) ||
+        parking.StatutoryDiscountPolicyReferenceId.HasValue ||
+        !string.IsNullOrWhiteSpace(parking.BenefitType) ||
+        !string.IsNullOrWhiteSpace(parking.StatutoryDiscountEntitlementType) ||
+        parking.StatutoryDiscountAmountMinorUnits.HasValue ||
+        parking.StatutoryDiscountFinalPayableMinorUnits.HasValue ||
+        parking.StatutoryDiscountDecisionTimestamp.HasValue;
 
     private static bool SameOptionalIdentifier(string? left, string? right) =>
         string.Equals(BlankToNull(left), BlankToNull(right), StringComparison.OrdinalIgnoreCase);
@@ -1795,8 +1887,13 @@ public sealed class WebPayPaymentIntentHandler
         CentralPmsResolvedParking parking,
         CentralPmsStatutoryDiscountDecision? statutoryDecision = null)
     {
-        var tariffSnapshotId = statutoryDecision?.AppliedTariffSnapshotId ??
-            request.TariffSnapshotId.GetValueOrDefault(parking.TariffSnapshotId.GetValueOrDefault());
+        var retainResolvedStatutorySnapshot = statutoryDecision is not null &&
+            parking.TariffSnapshotId.HasValue &&
+            parking.TariffSnapshotId != statutoryDecision.AppliedTariffSnapshotId;
+        var tariffSnapshotId = retainResolvedStatutorySnapshot
+            ? parking.TariffSnapshotId
+            : statutoryDecision?.AppliedTariffSnapshotId ??
+              request.TariffSnapshotId.GetValueOrDefault(parking.TariffSnapshotId.GetValueOrDefault());
         var amountMinorUnits = statutoryDecision?.NetPayableAmountMinorUnits ??
             request.ExpectedAmountMinorUnits.GetValueOrDefault(parking.NetPayableMinorUnits.GetValueOrDefault());
         var currency = string.IsNullOrWhiteSpace(statutoryDecision?.Currency)
