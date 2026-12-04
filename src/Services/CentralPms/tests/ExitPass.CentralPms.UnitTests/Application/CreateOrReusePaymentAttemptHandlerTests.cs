@@ -783,6 +783,115 @@ public sealed class CreateOrReusePaymentAttemptHandlerTests
     }
 
     /// <summary>
+    /// Verifies that only the established non-AUB methods retain compatibility with PayMongo-backed rails.
+    /// </summary>
+    [Theory]
+    [InlineData("GCASH")]
+    [InlineData("MAYA")]
+    [InlineData("CARD")]
+    [InlineData("BANK")]
+    [InlineData("PAYMONGO_CHECKOUT_SESSION")]
+    public async Task ExecuteAsync_reuses_supported_paymongo_alias_when_persisted_rail_is_paymongo(
+        string paymentProviderCode)
+    {
+        var idempotencyKey = $"idem-paymongo-alias-{paymentProviderCode.ToLowerInvariant()}";
+        var fixture = CreateFixture();
+
+        fixture.ParkingSessionReadRepository
+            .GetByIdAsync(ParkingSessionId, Arg.Any<CancellationToken>())
+            .Returns(CreateParkingSession(ParkingSessionStatus.PaymentRequired));
+
+        fixture.TariffSnapshotReadRepository
+            .GetByIdAsync(TariffSnapshotId, Arg.Any<CancellationToken>())
+            .Returns(CreateTariffSnapshot(TariffSnapshotStatus.Consumed));
+
+        fixture.PaymentAttemptReplayReadRepository
+            .GetByIdempotencyKeyAsync(idempotencyKey, Arg.Any<CancellationToken>())
+            .Returns(CreateReplayRecord(
+                idempotencyKey: idempotencyKey,
+                railCode: "PAYMONGO_QRPH_DEV",
+                providerCode: "PAYMONGO"));
+
+        fixture.PaymentAttemptDbRoutineGateway
+            .CreateOrReusePaymentAttemptAsync(
+                Arg.Any<CreateOrReusePaymentAttemptDbRequest>(),
+                Arg.Any<CancellationToken>())
+            .Returns(new CreateOrReusePaymentAttemptDbResult
+            {
+                PaymentAttemptId = PaymentAttemptId,
+                ParkingSessionId = ParkingSessionId,
+                TariffSnapshotId = TariffSnapshotId,
+                AttemptStatus = "REQUESTED",
+                PaymentProviderCode = paymentProviderCode,
+                WasReused = true,
+                OutcomeCode = "REUSED_BY_IDEMPOTENCY_KEY",
+                GrossAmountSnapshot = 100m,
+                StatutoryDiscountSnapshot = 0m,
+                CouponDiscountSnapshot = 0m,
+                NetAmountDueSnapshot = 100m,
+                CurrencyCode = "PHP",
+                TariffVersionReference = "TVR-001",
+                IdempotencyKey = idempotencyKey
+            });
+
+        fixture.ProviderHandoffFactory
+            .CreatePlaceholder(Arg.Any<PaymentProvider>(), PaymentAttemptId)
+            .Returns(new ProviderHandoffResult
+            {
+                Type = "REDIRECT",
+                ExpiresAt = Now.AddMinutes(15)
+            });
+
+        var result = await fixture.CreateSut().ExecuteAsync(
+            CreateCommand(idempotencyKey, paymentProviderCode, paymentProviderCode),
+            CancellationToken.None);
+
+        result.PaymentAttemptId.Should().Be(PaymentAttemptId);
+        result.WasReused.Should().BeTrue();
+        await fixture.PaymentAttemptDbRoutineGateway.Received(1)
+            .CreateOrReusePaymentAttemptAsync(
+                Arg.Is<CreateOrReusePaymentAttemptDbRequest>(request =>
+                    request.PaymentProviderCode == paymentProviderCode),
+                Arg.Any<CancellationToken>());
+    }
+
+    /// <summary>
+    /// Verifies that AUB methods never reuse a PayMongo-backed attempt.
+    /// </summary>
+    [Theory]
+    [InlineData("AUB_QRPH")]
+    [InlineData("AUB_CARD_CASHIER")]
+    public async Task ExecuteAsync_rejects_aub_replay_when_persisted_rail_is_paymongo(
+        string paymentProviderCode)
+    {
+        var idempotencyKey = $"idem-aub-paymongo-conflict-{paymentProviderCode.ToLowerInvariant()}";
+        var fixture = CreateFixture();
+
+        fixture.ParkingSessionReadRepository
+            .GetByIdAsync(ParkingSessionId, Arg.Any<CancellationToken>())
+            .Returns(CreateParkingSession(ParkingSessionStatus.PaymentRequired));
+
+        fixture.TariffSnapshotReadRepository
+            .GetByIdAsync(TariffSnapshotId, Arg.Any<CancellationToken>())
+            .Returns(CreateTariffSnapshot(TariffSnapshotStatus.Consumed));
+
+        fixture.PaymentAttemptReplayReadRepository
+            .GetByIdempotencyKeyAsync(idempotencyKey, Arg.Any<CancellationToken>())
+            .Returns(CreateReplayRecord(
+                idempotencyKey: idempotencyKey,
+                railCode: "PAYMONGO_QRPH_DEV",
+                providerCode: "PAYMONGO"));
+
+        var act = () => fixture.CreateSut().ExecuteAsync(
+            CreateCommand(idempotencyKey, paymentProviderCode, paymentProviderCode),
+            CancellationToken.None);
+
+        await act.Should().ThrowAsync<IdempotencyConflictException>();
+        await fixture.PaymentAttemptDbRoutineGateway.DidNotReceiveWithAnyArgs()
+            .CreateOrReusePaymentAttemptAsync(default!, default);
+    }
+
+    /// <summary>
     /// Verifies same idempotency key with a different tariff snapshot is rejected before DB reuse.
     /// </summary>
     [Fact]
