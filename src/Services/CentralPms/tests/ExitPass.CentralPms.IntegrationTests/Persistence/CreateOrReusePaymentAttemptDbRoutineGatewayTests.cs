@@ -3,6 +3,7 @@ using ExitPass.CentralPms.Infrastructure.Persistence.Routines;
 using ExitPass.CentralPms.IntegrationTests.Api;
 using ExitPass.CentralPms.IntegrationTests.Shared;
 using FluentAssertions;
+using Npgsql;
 using Xunit;
 
 namespace ExitPass.CentralPms.IntegrationTests.Persistence;
@@ -26,6 +27,124 @@ namespace ExitPass.CentralPms.IntegrationTests.Persistence;
 [Collection(OperatorConsoleManualFixtureCollection.Name)]
 public sealed class CreateOrReusePaymentAttemptDbRoutineGatewayTests
 {
+    /// <summary>
+    /// Verifies that Central's canonical AUB QRPh identity is bound to the configured AUB QRPh rail.
+    /// </summary>
+    [Fact]
+    public async Task CreateOrReusePaymentAttemptAsync_binds_canonical_aub_qrph_to_aub_rail()
+    {
+        var context = PaymentTestContext.Create(
+            nameof(CreateOrReusePaymentAttemptAsync_binds_canonical_aub_qrph_to_aub_rail));
+
+        await PaymentTestDataHelper.ResetAndSeedAsync(
+            GetConnectionString(),
+            context,
+            "Seed data for canonical AUB QRPh rail binding tests");
+
+        try
+        {
+            var result = await CreateGateway().CreateOrReusePaymentAttemptAsync(
+                new CreateOrReusePaymentAttemptDbRequest
+                {
+                    ParkingSessionId = context.ParkingSessionId,
+                    TariffSnapshotId = context.TariffSnapshotId,
+                    PaymentProviderCode = "AUB_QRPH",
+                    IdempotencyKey = $"itest-idem-aub-{Guid.NewGuid():N}",
+                    RequestedBy = "integration-test",
+                    CorrelationId = context.CorrelationId,
+                    RequestedAt = DateTimeOffset.UtcNow
+                },
+                CancellationToken.None);
+
+            result.OutcomeCode.Should().Be("CREATED");
+            result.PaymentProviderCode.Should().Be("AUB_QRPH");
+
+            var persisted = await PaymentRoutineTestHelper.GetPaymentAttemptAsync(
+                GetConnectionString(),
+                result.PaymentAttemptId);
+
+            persisted.Should().NotBeNull();
+            persisted!.PaymentProviderCode.Should().Be("AUB_QRPH_DEV");
+        }
+        finally
+        {
+            await PaymentTestDataHelper.CleanupAsync(GetConnectionString(), context);
+        }
+    }
+
+    /// <summary>
+    /// Verifies that a missing AUB QRPh rail fails closed instead of silently selecting the primary PayMongo rail.
+    /// </summary>
+    [Fact]
+    public async Task CreateOrReusePaymentAttemptRoutine_when_aub_rail_is_unavailable_does_not_fall_back_to_primary()
+    {
+        var context = PaymentTestContext.Create(
+            nameof(CreateOrReusePaymentAttemptRoutine_when_aub_rail_is_unavailable_does_not_fall_back_to_primary));
+
+        await PaymentTestDataHelper.ResetAndSeedAsync(
+            GetConnectionString(),
+            context,
+            "Seed data for missing AUB QRPh rail tests");
+
+        try
+        {
+            await using var connection = new NpgsqlConnection(GetConnectionString());
+            await connection.OpenAsync();
+            await using var transaction = await connection.BeginTransactionAsync();
+
+            await using (var disableAub = new NpgsqlCommand(
+                "UPDATE payments.payment_rails SET rail_status = 'DRAFT' WHERE provider_code = 'AUB' AND rail_type = 'QRPH';",
+                connection,
+                transaction))
+            {
+                (await disableAub.ExecuteNonQueryAsync()).Should().BeGreaterThan(0);
+            }
+
+            await using var command = new NpgsqlCommand(
+                """
+                SELECT payment_attempt_id, outcome_code, failure_code
+                FROM core.create_or_reuse_payment_attempt(
+                    @parking_session_id,
+                    @tariff_snapshot_id,
+                    'AUB_QRPH',
+                    @idempotency_key,
+                    'integration-test',
+                    @correlation_id,
+                    @requested_at);
+                """,
+                connection,
+                transaction);
+            command.Parameters.AddWithValue("parking_session_id", context.ParkingSessionId);
+            command.Parameters.AddWithValue("tariff_snapshot_id", context.TariffSnapshotId);
+            command.Parameters.AddWithValue("idempotency_key", $"itest-idem-aub-missing-{Guid.NewGuid():N}");
+            command.Parameters.AddWithValue("correlation_id", context.CorrelationId);
+            command.Parameters.AddWithValue("requested_at", DateTimeOffset.UtcNow);
+
+            await using (var reader = await command.ExecuteReaderAsync())
+            {
+                (await reader.ReadAsync()).Should().BeTrue();
+                reader.IsDBNull(reader.GetOrdinal("payment_attempt_id")).Should().BeTrue();
+                reader.GetString(reader.GetOrdinal("outcome_code")).Should().Be("PAYMENT_RAIL_NOT_FOUND");
+                reader.GetString(reader.GetOrdinal("failure_code")).Should().Be("PAYMENT_RAIL_NOT_FOUND");
+            }
+
+            await using (var countAttempts = new NpgsqlCommand(
+                "SELECT count(*) FROM core.payment_attempts WHERE parking_session_id = @parking_session_id;",
+                connection,
+                transaction))
+            {
+                countAttempts.Parameters.AddWithValue("parking_session_id", context.ParkingSessionId);
+                Convert.ToInt32(await countAttempts.ExecuteScalarAsync()).Should().Be(0);
+            }
+
+            await transaction.RollbackAsync();
+        }
+        finally
+        {
+            await PaymentTestDataHelper.CleanupAsync(GetConnectionString(), context);
+        }
+    }
+
     /// <summary>
     /// Verifies BRD 9.9 and SDD 6.3 creation through the v1.2 DB routine gateway.
     /// </summary>

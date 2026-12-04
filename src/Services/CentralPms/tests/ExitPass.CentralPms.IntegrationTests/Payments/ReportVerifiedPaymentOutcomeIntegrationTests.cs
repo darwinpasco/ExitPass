@@ -1,4 +1,9 @@
+using ExitPass.CentralPms.IntegrationTests.Api;
 using ExitPass.CentralPms.IntegrationTests.Shared;
+using ExitPass.CentralPms.Application.Payments;
+using ExitPass.CentralPms.Application.VendorParking.Routing;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
 using System.Net;
 using System.Net.Http.Json;
 using Xunit;
@@ -353,13 +358,14 @@ public sealed class ReportVerifiedPaymentOutcomeIntegrationTests
     }
 
     /// <summary>
-    /// Verifies that a provider-neutral report carrying AUB success evidence preserves the AUB rail and is replay-idempotent.
+    /// Verifies that the real API pipeline persists AUB-attributed payment finality once across a repeated report.
+    /// Exit-authorization issuance is isolated because its real contract requires a separately recorded fiscal document.
     /// </summary>
     [Fact]
-    public async Task CentralPms_WhenVerifiedAubSuccessReported_FinalizesPaymentAndIssuesExitAuthorization()
+    public async Task CentralPms_WhenVerifiedAubSuccessReported_PersistsAubConfirmationAndReplaysIdempotently()
     {
         var context = PaymentTestContext.Create(
-            nameof(CentralPms_WhenVerifiedAubSuccessReported_FinalizesPaymentAndIssuesExitAuthorization));
+            nameof(CentralPms_WhenVerifiedAubSuccessReported_PersistsAubConfirmationAndReplaysIdempotently));
 
         await PaymentTestDataHelper.ResetAndSeedAsync(
             ConnectionString,
@@ -377,7 +383,15 @@ public sealed class ReportVerifiedPaymentOutcomeIntegrationTests
 
             Assert.Equal("AUB_QRPH", created.PaymentProviderCode);
 
-            using var client = CreateClient();
+            var exitAuthorization = new StableExitAuthorizationUseCase(created.TariffSnapshotId);
+            await using var application = new CustomWebApplicationFactory()
+                .WithServiceOverrides(services =>
+                {
+                    services.TryAddSingleton<ISiteVendorAdapterRouteRegistry, MissingSiteVendorAdapterRouteRegistry>();
+                    services.RemoveAll<IIssueExitAuthorizationUseCase>();
+                    services.AddSingleton<IIssueExitAuthorizationUseCase>(exitAuthorization);
+                });
+            using var client = application.CreateClient();
 
             var providerReference = $"aub-ref-{Guid.NewGuid():N}";
             var request = BuildOutcomeRequest(
@@ -429,16 +443,21 @@ public sealed class ReportVerifiedPaymentOutcomeIntegrationTests
             var confirmationCount = await PaymentRoutineTestHelper.CountPaymentConfirmationsAsync(
                 ConnectionString,
                 created.PaymentAttemptId);
-            var issuedAuthorizationCount = await PaymentRoutineTestHelper.CountExitAuthorizationsAsync(
+            var persistedConfirmation = await PaymentRoutineTestHelper.GetPaymentConfirmationByIdAsync(
                 ConnectionString,
-                context.ParkingSessionId,
-                issuedOnly: true);
-
+                body.PaymentConfirmationId);
             Assert.NotNull(persistedAttempt);
-            Assert.Equal("AUB_QRPH", persistedAttempt!.PaymentProviderCode);
+            Assert.Equal("AUB_QRPH_DEV", persistedAttempt!.PaymentProviderCode);
             Assert.Equal("CONFIRMED", persistedAttempt.AttemptStatus);
             Assert.Equal(1, confirmationCount);
-            Assert.Equal(1, issuedAuthorizationCount);
+            Assert.NotNull(persistedConfirmation);
+            Assert.Equal(created.PaymentAttemptId, persistedConfirmation!.PaymentAttemptId);
+            Assert.Equal(providerReference, persistedConfirmation.ProviderReference);
+            Assert.Equal("PHP", persistedConfirmation.CurrencyCode);
+            Assert.Equal(2, exitAuthorization.CallCount);
+            Assert.All(
+                exitAuthorization.Commands,
+                command => Assert.Equal(created.PaymentAttemptId, command.PaymentAttemptId));
         }
         finally
         {
@@ -516,6 +535,52 @@ public sealed class ReportVerifiedPaymentOutcomeIntegrationTests
             BaseAddress = ApiBaseUri,
             Timeout = TimeSpan.FromSeconds(30)
         };
+    }
+
+    private sealed class MissingSiteVendorAdapterRouteRegistry : ISiteVendorAdapterRouteRegistry
+    {
+        public Task<SiteVendorAdapterRoute> ResolveAsync(
+            Guid siteId,
+            Guid siteGroupId,
+            Guid? vendorSystemId,
+            CancellationToken cancellationToken) =>
+            throw new SiteVendorAdapterRoutingException("SITE_VENDOR_ADAPTER_ROUTE_NOT_CONFIGURED");
+    }
+
+    private sealed class StableExitAuthorizationUseCase : IIssueExitAuthorizationUseCase
+    {
+        private readonly Guid _exitAuthorizationId = Guid.NewGuid();
+        private readonly DateTimeOffset _issuedAt = DateTimeOffset.UtcNow;
+        private readonly Guid _tariffSnapshotId;
+
+        public StableExitAuthorizationUseCase(Guid tariffSnapshotId)
+        {
+            _tariffSnapshotId = tariffSnapshotId;
+        }
+
+        public List<IssueExitAuthorizationCommand> Commands { get; } = [];
+
+        public int CallCount => Commands.Count;
+
+        public Task<IssueExitAuthorizationResult> ExecuteAsync(
+            IssueExitAuthorizationCommand command,
+            CancellationToken cancellationToken)
+        {
+            Commands.Add(command);
+
+            return Task.FromResult(new IssueExitAuthorizationResult(
+                ExitAuthorizationId: _exitAuthorizationId,
+                ParkingSessionId: command.ParkingSessionId,
+                TariffSnapshotId: _tariffSnapshotId,
+                CompletionBasis: command.CompletionBasis,
+                CompletionAuthorityReferenceId: Assert.IsType<Guid>(command.PaymentAttemptId),
+                PaymentAttemptId: command.PaymentAttemptId,
+                PaymentConfirmationId: null,
+                AuthorizationToken: "aub-api-integration-test-token",
+                AuthorizationStatus: "ISSUED",
+                IssuedAt: _issuedAt,
+                ExpirationTimestamp: _issuedAt.AddMinutes(15)));
+        }
     }
 
     /// <summary>

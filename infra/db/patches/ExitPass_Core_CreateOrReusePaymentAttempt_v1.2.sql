@@ -265,15 +265,26 @@ BEGIN
     WHERE pr.rail_status = 'ACTIVE'
       AND pr.supported_currency_code = v_tariff.currency_code
       AND (
-             pr.provider_code = p_payment_provider_code
-          OR pr.rail_code = p_payment_provider_code
+             (
+                    p_payment_provider_code = 'AUB_QRPH'
+                AND pr.provider_code = 'AUB'
+                AND pr.rail_type = 'QRPH'
+             )
+          OR (
+                    p_payment_provider_code <> 'AUB_QRPH'
+                AND (
+                       pr.provider_code = p_payment_provider_code
+                    OR pr.rail_code = p_payment_provider_code
+                )
+             )
       )
       AND pr.effective_from <= p_now
       AND (pr.effective_to IS NULL OR pr.effective_to > p_now)
     ORDER BY pr.is_primary DESC, pr.created_at ASC
     LIMIT 1;
 
-    IF v_payment_rail_id IS NULL THEN
+    IF v_payment_rail_id IS NULL
+       AND p_payment_provider_code <> 'AUB_QRPH' THEN
         SELECT pr.payment_rail_id, pr.provider_code
         INTO v_payment_rail_id, v_resolved_payment_provider_code
         FROM payments.payment_rails AS pr
