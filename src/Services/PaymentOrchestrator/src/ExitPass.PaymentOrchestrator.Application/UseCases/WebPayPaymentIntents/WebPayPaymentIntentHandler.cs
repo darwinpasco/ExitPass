@@ -2408,13 +2408,24 @@ public sealed class WebPayPaymentIntentHandler
 
         var isConclusivePreDispatchFailure = IsConclusivePreDispatchFailure(previous);
         var isVerifiedCreateRejection = IsVerifiedCreateRejectedNoOrder(previous);
+        var previousWasConfiguredSecondary =
+            !string.IsNullOrWhiteSpace(route.FallbackProviderCode) &&
+            string.Equals(previous.ProviderCode, route.FallbackProviderCode, StringComparison.OrdinalIgnoreCase) &&
+            (string.IsNullOrWhiteSpace(previous.FallbackProviderCode) ||
+             string.Equals(previous.FallbackProviderCode, previous.ProviderCode, StringComparison.OrdinalIgnoreCase));
         if (!isConclusivePreDispatchFailure &&
             !isVerifiedCreateRejection &&
             !IsVerifiedTerminalNonCollectible(previous))
         {
             if (IsReusableProviderSession(previous))
             {
-                return ProviderRouteResolution.Success(route, reusableProviderSession: previous);
+                // A persisted secondary handoff is not rediscoverable through the current primary
+                // create-or-reuse call. Validate and reuse it directly. An ordinary primary handoff
+                // must retain the established Central conflict/readback path so active-attempt
+                // ownership and its structured resume response remain authoritative.
+                return previousWasConfiguredSecondary
+                    ? ProviderRouteResolution.Success(route, reusableProviderSession: previous)
+                    : ProviderRouteResolution.Success(route);
             }
 
             return ProviderRouteResolution.Failure(BuildProviderReconciliationError(
@@ -2443,10 +2454,6 @@ public sealed class WebPayPaymentIntentHandler
             string.Equals(previous.FallbackProviderCode, route.FallbackProviderCode, StringComparison.OrdinalIgnoreCase);
         if (!previousWasConfiguredPrimary)
         {
-            var previousWasConfiguredSecondary =
-                string.Equals(previous.ProviderCode, route.FallbackProviderCode, StringComparison.OrdinalIgnoreCase) &&
-                (string.IsNullOrWhiteSpace(previous.FallbackProviderCode) ||
-                 string.Equals(previous.FallbackProviderCode, previous.ProviderCode, StringComparison.OrdinalIgnoreCase));
             return previousWasConfiguredSecondary
                 ? ProviderRouteResolution.Failure(BuildProviderOrderExhaustedError(
                     previous,

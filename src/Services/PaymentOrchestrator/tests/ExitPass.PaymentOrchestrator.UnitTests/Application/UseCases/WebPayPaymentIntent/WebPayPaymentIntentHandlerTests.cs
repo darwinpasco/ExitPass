@@ -620,24 +620,24 @@ public sealed class WebPayPaymentIntentHandlerTests
     }
 
     [Fact]
-    public async Task WebPayPaymentIntent_StatutoryFallback_RetainsNewEligibleSnapshotInsteadOfConsumedDecisionSnapshot()
+    public async Task WebPayPaymentIntent_StatutoryFallback_WhenCentralCannotResolveEffectiveBasis_StaysFailedWithoutSecondaryLoop()
     {
         var fixture = CreateFixture("QRPH", "PAYMONGO", "AUB");
-        var replacementAttemptId = Guid.Parse("88888888-8888-8888-8888-888888888888");
-        var refreshedTariffSnapshotId = Guid.Parse("99999999-9999-9999-9999-999999999998");
-        var originalParking = Assert.IsType<CentralPmsResolvedParking>(fixture.CentralPms.ResolveResult.Value);
-        var originalStatutoryParking = AppliedStatutoryParking(
-            originalParking,
+        var resolvedParking = Assert.IsType<CentralPmsResolvedParking>(fixture.CentralPms.ResolveResult.Value);
+        var statutoryParking = AppliedStatutoryParking(
+            resolvedParking,
             TariffSnapshotId,
             Guid.Parse("10101010-1010-4010-8010-101010101010"));
-        var refreshedStatutoryParking = AppliedStatutoryParking(
-            originalParking,
-            refreshedTariffSnapshotId,
-            Guid.Parse("20202020-2020-4020-8020-202020202020"));
+        var effectiveBasisError = new CentralPmsWebPayError(
+            409,
+            "EFFECTIVE_PAYABLE_BASIS_INVALID",
+            "The effective payable basis is unavailable after the failed payment attempt.",
+            false,
+            CorrelationId);
         fixture.CentralPms.EnqueueResolveResult(
-            CentralPmsWebPayResult<CentralPmsResolvedParking>.Success(originalStatutoryParking));
+            CentralPmsWebPayResult<CentralPmsResolvedParking>.Success(statutoryParking));
         fixture.CentralPms.EnqueueResolveResult(
-            CentralPmsWebPayResult<CentralPmsResolvedParking>.Success(refreshedStatutoryParking));
+            CentralPmsWebPayResult<CentralPmsResolvedParking>.Failure(effectiveBasisError));
         fixture.ProviderSessions.LatestProviderSessionByParking =
             VerifiedCreateRejectedProviderSession("PAYMONGO", "AUB") with
             {
@@ -649,46 +649,21 @@ public sealed class WebPayPaymentIntentHandlerTests
         fixture.CentralPms.PaymentAttemptStatusResult =
             CentralPmsWebPayResult<CentralPmsWebPayPaymentAttemptStatus>.Success(
                 requestedStatus with { AmountMinorUnits = 10000 });
-        fixture.CentralPms.EnqueueCreateAttemptResult(
-            CentralPmsWebPayResult<CentralPmsPaymentAttempt>.Success(
-                new CentralPmsPaymentAttempt(
-                    replacementAttemptId,
-                    "REQUESTED",
-                    "AUB_QRPH",
-                    WasReused: false)));
 
-        var result = await fixture.Sut.HandleAsync(
+        var initial = await fixture.Sut.HandleAsync(
             DefaultStatutoryPaymentRequest("QRPH"),
             CancellationToken.None);
 
-        Assert.True(result.Succeeded);
-        Assert.Equal(replacementAttemptId, result.Response!.PaymentAttemptId);
-        Assert.Equal(refreshedTariffSnapshotId, result.Response.TariffSnapshotId);
-        Assert.NotEqual(TariffSnapshotId, result.Response.TariffSnapshotId);
-        Assert.Equal(new[] { refreshedTariffSnapshotId }, fixture.CentralPms.CapturedTariffSnapshotIds);
-        Assert.Equal("AUB", fixture.Handoff.CapturedRequest!.ProviderCode);
-    }
+        Assert.False(initial.Succeeded);
+        Assert.Equal("EFFECTIVE_PAYABLE_BASIS_INVALID", initial.Error!.ErrorCode);
+        Assert.Equal(1, fixture.CentralPms.FinalizePaymentAttemptCallCount);
+        Assert.Equal(PaymentAttemptId, fixture.CentralPms.FinalizedPaymentAttemptId);
+        Assert.Equal("FAILED", fixture.CentralPms.FinalAttemptStatus);
+        Assert.Equal(0, fixture.CentralPms.CreatePaymentAttemptCallCount);
+        Assert.Equal(0, fixture.Handoff.InitiateCallCount);
+        Assert.Equal("PAYMONGO", fixture.ProviderSessions.LatestProviderSessionByParking!.ProviderCode);
+        Assert.Equal(PaymentAttemptId, fixture.ProviderSessions.LatestProviderSessionByParking.PaymentAttemptId);
 
-    [Fact]
-    public async Task WebPayPaymentIntent_AfterRestartWithFailedStatutoryPrimary_RetainsAuthoritativeRefreshedSnapshot()
-    {
-        var fixture = CreateFixture("QRPH", "PAYMONGO", "AUB");
-        var replacementAttemptId = Guid.Parse("88888888-8888-8888-8888-888888888888");
-        var refreshedTariffSnapshotId = Guid.Parse("99999999-9999-9999-9999-999999999998");
-        var resolvedParking = Assert.IsType<CentralPmsResolvedParking>(fixture.CentralPms.ResolveResult.Value);
-        fixture.CentralPms.ResolveResult = CentralPmsWebPayResult<CentralPmsResolvedParking>.Success(
-            AppliedStatutoryParking(
-                resolvedParking,
-                refreshedTariffSnapshotId,
-                Guid.Parse("20202020-2020-4020-8020-202020202020")));
-        fixture.ProviderSessions.LatestProviderSessionByParking =
-            VerifiedCreateRejectedProviderSession("PAYMONGO", "AUB") with
-            {
-                PaymentAttemptId = PaymentAttemptId,
-                AmountMinorUnits = 10000
-            };
-        var requestedStatus = Assert.IsType<CentralPmsWebPayPaymentAttemptStatus>(
-            fixture.CentralPms.PaymentAttemptStatusResult.Value);
         fixture.CentralPms.PaymentAttemptStatusResult =
             CentralPmsWebPayResult<CentralPmsWebPayPaymentAttemptStatus>.Success(
                 requestedStatus with
@@ -696,26 +671,22 @@ public sealed class WebPayPaymentIntentHandlerTests
                     AmountMinorUnits = 10000,
                     PaymentStatus = "FAILED"
                 });
-        fixture.CentralPms.EnqueueCreateAttemptResult(
-            CentralPmsWebPayResult<CentralPmsPaymentAttempt>.Success(
-                new CentralPmsPaymentAttempt(
-                    replacementAttemptId,
-                    "REQUESTED",
-                    "AUB_QRPH",
-                    WasReused: true)));
+        fixture.CentralPms.ResolveResult =
+            CentralPmsWebPayResult<CentralPmsResolvedParking>.Failure(effectiveBasisError);
 
-        var result = await fixture.Sut.HandleAsync(
+        var replay = await fixture.Sut.HandleAsync(
             DefaultStatutoryPaymentRequest("QRPH"),
             CancellationToken.None);
 
-        Assert.True(result.Succeeded);
-        Assert.Equal(replacementAttemptId, result.Response!.PaymentAttemptId);
-        Assert.Equal(refreshedTariffSnapshotId, result.Response.TariffSnapshotId);
-        Assert.Equal(new[] { refreshedTariffSnapshotId }, fixture.CentralPms.CapturedTariffSnapshotIds);
-        Assert.Equal(0, fixture.CentralPms.FinalizePaymentAttemptCallCount);
-        Assert.Equal(1, fixture.CentralPms.CreatePaymentAttemptCallCount);
-        Assert.Equal(1, fixture.Handoff.InitiateCallCount);
-        Assert.Equal("AUB", fixture.Handoff.CapturedRequest!.ProviderCode);
+        Assert.False(replay.Succeeded);
+        Assert.Equal("EFFECTIVE_PAYABLE_BASIS_INVALID", replay.Error!.ErrorCode);
+        Assert.Equal(1, fixture.CentralPms.FinalizePaymentAttemptCallCount);
+        Assert.Equal("FAILED", fixture.CentralPms.FinalAttemptStatus);
+        Assert.Equal(0, fixture.CentralPms.CreatePaymentAttemptCallCount);
+        Assert.Equal(0, fixture.Handoff.InitiateCallCount);
+        Assert.Equal(1, fixture.CentralPms.GetPaymentAttemptStatusCallCount);
+        Assert.Equal("FAILED", fixture.CentralPms.PaymentAttemptStatusResult.Value!.PaymentStatus);
+        Assert.Equal("PAYMONGO", fixture.ProviderSessions.LatestProviderSessionByParking!.ProviderCode);
     }
 
     [Theory]
@@ -1095,35 +1066,27 @@ public sealed class WebPayPaymentIntentHandlerTests
     }
 
     [Fact]
-    public async Task WebPayPaymentIntent_StatutoryFallbackReplay_ReusesDistinctAubAttemptOnFrozenSnapshot()
+    public async Task WebPayPaymentIntent_FallbackReplay_ReusesDistinctAubAttemptOnFrozenSnapshot()
     {
         var fixture = CreateFixture("QRPH", "PAYMONGO", "AUB");
         var replacementAttemptId = Guid.Parse("88888888-8888-8888-8888-888888888888");
         var refreshedTariffSnapshotId = Guid.Parse("99999999-9999-9999-9999-999999999998");
-        var baseParking = Assert.IsType<CentralPmsResolvedParking>(fixture.CentralPms.ResolveResult.Value);
-        var originalStatutoryParking = AppliedStatutoryParking(
-            baseParking,
-            TariffSnapshotId,
-            Guid.Parse("10101010-1010-4010-8010-101010101010"));
-        var frozenReplacementParking = AppliedStatutoryParking(
-            baseParking,
-            refreshedTariffSnapshotId,
-            Guid.Parse("20202020-2020-4020-8020-202020202020"));
+        var originalParking = Assert.IsType<CentralPmsResolvedParking>(fixture.CentralPms.ResolveResult.Value);
+        var frozenReplacementParking = originalParking with
+        {
+            TariffSnapshotId = refreshedTariffSnapshotId
+        };
         fixture.CentralPms.EnqueueResolveResult(
-            CentralPmsWebPayResult<CentralPmsResolvedParking>.Success(originalStatutoryParking));
+            CentralPmsWebPayResult<CentralPmsResolvedParking>.Success(originalParking));
         fixture.CentralPms.EnqueueResolveResult(
             CentralPmsWebPayResult<CentralPmsResolvedParking>.Success(frozenReplacementParking));
         fixture.ProviderSessions.LatestProviderSessionByParking =
             VerifiedCreateRejectedProviderSession("PAYMONGO", "AUB") with
             {
-                PaymentAttemptId = PaymentAttemptId,
-                AmountMinorUnits = 10000
+                PaymentAttemptId = PaymentAttemptId
             };
         var primaryStatus = Assert.IsType<CentralPmsWebPayPaymentAttemptStatus>(
             fixture.CentralPms.PaymentAttemptStatusResult.Value);
-        fixture.CentralPms.PaymentAttemptStatusResult =
-            CentralPmsWebPayResult<CentralPmsWebPayPaymentAttemptStatus>.Success(
-                primaryStatus with { AmountMinorUnits = 10000 });
         fixture.CentralPms.EnqueueCreateAttemptResult(
             CentralPmsWebPayResult<CentralPmsPaymentAttempt>.Success(
                 new CentralPmsPaymentAttempt(
@@ -1132,9 +1095,7 @@ public sealed class WebPayPaymentIntentHandlerTests
                     "AUB_QRPH",
                     WasReused: false)));
 
-        var initial = await fixture.Sut.HandleAsync(
-            DefaultStatutoryPaymentRequest("QRPH"),
-            CancellationToken.None);
+        var initial = await fixture.Sut.HandleAsync(DefaultRequest("QRPH"), CancellationToken.None);
 
         Assert.True(initial.Succeeded);
         Assert.Equal(replacementAttemptId, initial.Response!.PaymentAttemptId);
@@ -1152,15 +1113,15 @@ public sealed class WebPayPaymentIntentHandlerTests
             ProviderReference = "AUB-TXN-FROZEN-1",
             SessionStatus = "PENDING",
             RedirectUrl = null,
-            QrPayload = "000201010212frozen-statutory-qr",
-            QrImageUrl = "https://aub.test/qr/frozen-statutory",
+            QrPayload = "000201010212frozen-fallback-qr",
+            QrImageUrl = "https://aub.test/qr/frozen-fallback",
             ExpiresAtUtc = DateTimeOffset.UtcNow.AddMinutes(15),
             MerchantProfileCode = "AUB_DEV",
-            MerchantOrderReference = "EP_FROZEN_STATUTORY_0001",
+            MerchantOrderReference = "EP_FROZEN_FALLBACK_0001",
             FallbackProviderCode = null,
             DispatchState = "DISPATCH_CONFIRMED",
             ResponsePayloadJson = "{}",
-            AmountMinorUnits = 10000,
+            AmountMinorUnits = 12500,
             CurrencyCode = "PHP"
         };
         fixture.ProviderSessions.LatestProviderSessionByParking = durableSecondary;
@@ -1173,21 +1134,19 @@ public sealed class WebPayPaymentIntentHandlerTests
                 {
                     PaymentAttemptId = replacementAttemptId,
                     TariffSnapshotId = refreshedTariffSnapshotId,
-                    AmountMinorUnits = 10000,
+                    AmountMinorUnits = 12500,
                     PaymentProvider = "AUB",
                     PaymentStatus = "REQUESTED"
                 });
 
-        var replay = await fixture.Sut.HandleAsync(
-            DefaultStatutoryPaymentRequest("QRPH"),
-            CancellationToken.None);
+        var replay = await fixture.Sut.HandleAsync(DefaultRequest("QRPH"), CancellationToken.None);
 
         Assert.True(replay.Succeeded);
         Assert.Equal(replacementAttemptId, replay.Response!.PaymentAttemptId);
         Assert.Equal(refreshedTariffSnapshotId, replay.Response.TariffSnapshotId);
         Assert.Equal("AUB", replay.Response.SelectedProviderCode);
         Assert.Equal("PERSISTED_PROVIDER_SESSION_REUSED", replay.Response.RoutingReason);
-        Assert.Equal("000201010212frozen-statutory-qr", replay.Response.Handoff.QrPayload);
+        Assert.Equal("000201010212frozen-fallback-qr", replay.Response.Handoff.QrPayload);
         Assert.Equal(1, fixture.CentralPms.FinalizePaymentAttemptCallCount);
         Assert.Equal(1, fixture.CentralPms.CreatePaymentAttemptCallCount);
         Assert.Equal(1, fixture.Handoff.InitiateCallCount);
@@ -1281,8 +1240,8 @@ public sealed class WebPayPaymentIntentHandlerTests
     {
         var fixture = CreateFixture("QRPH", "PAYMONGO", "AUB");
         fixture.ProviderSessions.LatestProviderSessionByParking = TerminalProviderSession(
-            "PAYMONGO",
-            "AUB") with
+            "AUB",
+            null) with
         {
             PaymentAttemptId = Guid.Parse("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"),
             SessionStatus = "PENDING",
@@ -1299,6 +1258,94 @@ public sealed class WebPayPaymentIntentHandlerTests
         Assert.False(fixture.CreatePaymentAttemptWasCalled);
         Assert.Equal(0, fixture.Handoff.InitiateCallCount);
         Assert.Null(fixture.CapturedInitiateRequest);
+    }
+
+    [Theory]
+    [InlineData("PAYMONGO", "AUB", "https://payments.test/existing-primary-checkout", null)]
+    [InlineData("AUB", "PAYMONGO", null, "000201010212existing-primary-aub")]
+    public async Task WebPayPaymentIntent_WhenConfiguredPrimaryHandoffIsCollectible_UsesCentralConflictResumePath(
+        string primary,
+        string secondary,
+        string? redirectUrl,
+        string? qrPayload)
+    {
+        var fixture = CreateFixture("QRPH", primary, secondary);
+        var primarySession = TerminalProviderSession(primary, secondary) with
+        {
+            PaymentAttemptId = PaymentAttemptId,
+            ProviderSessionId = primary == "AUB" ? "aub-existing-primary" : "cs_existing_primary",
+            SessionStatus = "PENDING",
+            DispatchState = "DISPATCH_CONFIRMED",
+            RedirectUrl = redirectUrl,
+            QrPayload = qrPayload,
+            QrImageUrl = qrPayload is null ? null : "https://payments.test/existing-primary-aub.png",
+            ExpiresAtUtc = DateTimeOffset.UtcNow.AddMinutes(15)
+        };
+        fixture.ProviderSessions.LatestProviderSessionByParking = primarySession;
+        fixture.ProviderSessions.LatestProviderSessionByPaymentAttempt = primarySession;
+        fixture.CentralPms.CreateAttemptResult =
+            CentralPmsWebPayResult<CentralPmsPaymentAttempt>.Failure(
+                new CentralPmsWebPayError(
+                    409,
+                    "ACTIVE_PAYMENT_ATTEMPT_EXISTS",
+                    "An active payment attempt already exists for parking session.",
+                    false,
+                    CorrelationId,
+                    PaymentAttemptId));
+
+        var result = await fixture.Sut.HandleAsync(DefaultRequest("QRPH"), CancellationToken.None);
+
+        Assert.False(result.Succeeded);
+        Assert.Equal("ACTIVE_PAYMENT_ATTEMPT_EXISTS", result.Error!.ErrorCode);
+        Assert.Equal(PaymentAttemptId, result.Error.PaymentAttemptId);
+        Assert.Equal(primary, result.Error.SelectedProviderCode);
+        Assert.Equal(secondary, result.Error.FallbackProviderCode);
+        Assert.Equal(redirectUrl, result.Error.Handoff!.HandoffUrl);
+        Assert.Equal(qrPayload, result.Error.Handoff.QrPayload);
+        Assert.Equal(1, fixture.CentralPms.CreatePaymentAttemptCallCount);
+        Assert.Equal(0, fixture.CentralPms.GetPaymentAttemptStatusCallCount);
+        Assert.Equal(0, fixture.Handoff.InitiateCallCount);
+    }
+
+    [Theory]
+    [InlineData("PAYMONGO", "AUB", null, "000201010212existing-secondary-aub")]
+    [InlineData("AUB", "PAYMONGO", "https://payments.test/existing-secondary-checkout", null)]
+    public async Task WebPayPaymentIntent_WhenConfiguredSecondaryHandoffIsCollectible_ReusesWithoutCreateOrDispatch(
+        string primary,
+        string secondary,
+        string? redirectUrl,
+        string? qrPayload)
+    {
+        var fixture = CreateFixture("QRPH", primary, secondary);
+        var secondarySession = TerminalProviderSession(secondary, null) with
+        {
+            PaymentAttemptId = PaymentAttemptId,
+            ProviderSessionId = secondary == "AUB" ? "aub-existing-secondary" : "cs_existing_secondary",
+            SessionStatus = "PENDING",
+            DispatchState = "DISPATCH_CONFIRMED",
+            RedirectUrl = redirectUrl,
+            QrPayload = qrPayload,
+            QrImageUrl = qrPayload is null ? null : "https://payments.test/existing-secondary-aub.png",
+            ExpiresAtUtc = DateTimeOffset.UtcNow.AddMinutes(15)
+        };
+        fixture.ProviderSessions.LatestProviderSessionByParking = secondarySession;
+        var status = Assert.IsType<CentralPmsWebPayPaymentAttemptStatus>(
+            fixture.CentralPms.PaymentAttemptStatusResult.Value);
+        fixture.CentralPms.PaymentAttemptStatusResult =
+            CentralPmsWebPayResult<CentralPmsWebPayPaymentAttemptStatus>.Success(
+                status with { PaymentProvider = secondary });
+
+        var result = await fixture.Sut.HandleAsync(DefaultRequest("QRPH"), CancellationToken.None);
+
+        Assert.True(result.Succeeded);
+        Assert.Equal(PaymentAttemptId, result.Response!.PaymentAttemptId);
+        Assert.Equal(secondary, result.Response.SelectedProviderCode);
+        Assert.Equal("PERSISTED_PROVIDER_SESSION_REUSED", result.Response.RoutingReason);
+        Assert.Equal(redirectUrl, result.Response.Handoff.HandoffUrl);
+        Assert.Equal(qrPayload, result.Response.Handoff.QrPayload);
+        Assert.Equal(0, fixture.CentralPms.CreatePaymentAttemptCallCount);
+        Assert.Equal(1, fixture.CentralPms.GetPaymentAttemptStatusCallCount);
+        Assert.Equal(0, fixture.Handoff.InitiateCallCount);
     }
 
     [Theory]
