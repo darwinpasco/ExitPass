@@ -418,6 +418,69 @@ public sealed class WebPayPaymentIntentHandlerTests
             availability.CapturedRequests);
     }
 
+    [Theory]
+    [InlineData(null)]
+    [InlineData("AUB")]
+    public async Task WebPayPaymentIntent_OnRestartWithVerifiedRejectionAndNoEligibleFallback_CreatesNoNewAttempt(
+        string? configuredFallback)
+    {
+        var fixture = CreateFixture(
+            "QRPH",
+            "PAYMONGO",
+            configuredFallback,
+            isFallbackEligible: false);
+        fixture.ProviderSessions.LatestProviderSessionByParking =
+            VerifiedCreateRejectedProviderSession("PAYMONGO", "AUB") with
+            {
+                PaymentAttemptId = PaymentAttemptId
+            };
+
+        var result = await fixture.Sut.HandleAsync(DefaultRequest("QRPH"), CancellationToken.None);
+
+        Assert.False(result.Succeeded);
+        Assert.Equal(503, result.Error!.StatusCode);
+        Assert.Equal("PAYMENT_PROVIDER_UNAVAILABLE_BEFORE_DISPATCH", result.Error.ErrorCode);
+        Assert.Equal("PAYMONGO", result.Error.SelectedProviderCode);
+        Assert.Equal(configuredFallback, result.Error.FallbackProviderCode);
+        Assert.Equal(PaymentAttemptId, result.Error.PaymentAttemptId);
+        Assert.Equal(0, fixture.CentralPms.GetPaymentAttemptStatusCallCount);
+        Assert.Equal(0, fixture.CentralPms.FinalizePaymentAttemptCallCount);
+        Assert.Equal(0, fixture.CentralPms.CreatePaymentAttemptCallCount);
+        Assert.Equal(0, fixture.Handoff.InitiateCallCount);
+    }
+
+    [Fact]
+    public async Task WebPayPaymentIntent_OnRestartWithVerifiedRejectionAndUnavailableFallback_CreatesNoNewAttempt()
+    {
+        var availability = new FakePreDispatchAvailabilityResolver();
+        availability.SetUnavailable("AUB", "AUB_DISABLED_FOR_TEST");
+        var fixture = CreateFixture(
+            "QRPH",
+            "PAYMONGO",
+            "AUB",
+            preDispatchAvailabilityResolver: availability);
+        fixture.ProviderSessions.LatestProviderSessionByParking =
+            VerifiedCreateRejectedProviderSession("PAYMONGO", "AUB") with
+            {
+                PaymentAttemptId = PaymentAttemptId
+            };
+
+        var result = await fixture.Sut.HandleAsync(DefaultRequest("QRPH"), CancellationToken.None);
+
+        Assert.False(result.Succeeded);
+        Assert.Equal(503, result.Error!.StatusCode);
+        Assert.Equal("PAYMENT_PROVIDER_UNAVAILABLE_BEFORE_DISPATCH", result.Error.ErrorCode);
+        Assert.Equal("AUB", result.Error.SelectedProviderCode);
+        Assert.Null(result.Error.FallbackProviderCode);
+        Assert.Equal(0, fixture.CentralPms.GetPaymentAttemptStatusCallCount);
+        Assert.Equal(0, fixture.CentralPms.FinalizePaymentAttemptCallCount);
+        Assert.Equal(0, fixture.CentralPms.CreatePaymentAttemptCallCount);
+        Assert.Equal(0, fixture.Handoff.InitiateCallCount);
+        Assert.Equal(
+            new[] { (ProviderCode: "AUB", PaymentMethod: "QRPH") },
+            availability.CapturedRequests);
+    }
+
     [Fact]
     public async Task WebPayPaymentIntent_WhenPrimaryCreateResponseIsLost_DoesNotCreateSecondaryOrder()
     {
@@ -2674,7 +2737,8 @@ public sealed class WebPayPaymentIntentHandlerTests
         string routingReason = "PRIMARY_PROVIDER",
         string? errorCode = null,
         WebPayReturnUrlOptions? returnUrlOptions = null,
-        IProviderPreDispatchAvailabilityResolver? preDispatchAvailabilityResolver = null)
+        IProviderPreDispatchAvailabilityResolver? preDispatchAvailabilityResolver = null,
+        bool? isFallbackEligible = null)
     {
         var centralPms = new FakeCentralPmsWebPayClient();
         var routing = new CapturingRoutingPolicyResolver(
@@ -2685,7 +2749,7 @@ public sealed class WebPayPaymentIntentHandlerTests
                 fallbackProvider,
                 Guid.Parse("77777777-7777-7777-7777-777777777777"),
                 routingReason,
-                fallbackProvider is not null,
+                isFallbackEligible ?? (fallbackProvider is not null),
                 CorrelationId,
                 errorCode));
         var handoff = new CapturingProviderPaymentHandoffInitiator();

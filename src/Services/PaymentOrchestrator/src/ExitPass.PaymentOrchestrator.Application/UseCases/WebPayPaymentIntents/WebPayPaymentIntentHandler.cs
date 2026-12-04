@@ -2441,16 +2441,32 @@ public sealed class WebPayPaymentIntentHandler
             previous.RoutingPolicyId == route.RoutingPolicyId &&
             previous.AmountMinorUnits == amountMinorUnits &&
             string.Equals(previous.CurrencyCode, currency, StringComparison.OrdinalIgnoreCase);
-        if (!samePayableAndPolicy ||
-            !route.IsFallbackEligible ||
-            string.IsNullOrWhiteSpace(route.FallbackProviderCode) ||
-            string.Equals(route.SelectedProviderCode, route.FallbackProviderCode, StringComparison.OrdinalIgnoreCase))
+        if (!samePayableAndPolicy)
         {
             return ProviderRouteResolution.Success(route);
         }
 
+        var previousMatchesCurrentPrimary =
+            string.Equals(previous.ProviderCode, route.SelectedProviderCode, StringComparison.OrdinalIgnoreCase);
+        var hasEligibleConfiguredFallback =
+            route.IsFallbackEligible &&
+            !string.IsNullOrWhiteSpace(route.FallbackProviderCode) &&
+            !string.Equals(route.SelectedProviderCode, route.FallbackProviderCode, StringComparison.OrdinalIgnoreCase);
+        if (!hasEligibleConfiguredFallback)
+        {
+            return (isVerifiedCreateRejection || isConclusivePreDispatchFailure) && previousMatchesCurrentPrimary
+                ? ProviderRouteResolution.Failure(BuildRuntimeProviderUnavailableError(
+                    parking,
+                    paymentMethod,
+                    previous.ProviderCode,
+                    route.FallbackProviderCode,
+                    previous.PaymentAttemptId,
+                    correlationId))
+                : ProviderRouteResolution.Success(route);
+        }
+
         var previousWasConfiguredPrimary =
-            string.Equals(previous.ProviderCode, route.SelectedProviderCode, StringComparison.OrdinalIgnoreCase) &&
+            previousMatchesCurrentPrimary &&
             string.Equals(previous.FallbackProviderCode, route.FallbackProviderCode, StringComparison.OrdinalIgnoreCase);
         if (!previousWasConfiguredPrimary)
         {
