@@ -507,10 +507,80 @@ public sealed class VendorParkingResolutionPersistenceIntegrationTests
     }
 
     [Fact]
-    public async Task PersistLiveResolution_WhenAppliedStatutoryBasisIsPaymentBound_RejectsReplacement()
+    public async Task PersistLiveResolution_WhenConsumedStatutoryBasisHasOnlyFinalizedFailedAttempt_CreatesFreshRevisionAndPreservesHistory()
     {
         var persistence = CreatePersistence();
-        var fixture = CreateFixture("LIVE-STATUTORY-PAYMENT-BOUND", DateTimeOffset.UtcNow.AddMinutes(10), plateOnly: true);
+        var fixture = CreateFixture("LIVE-STATUTORY-FAILED-ONLY", DateTimeOffset.UtcNow.AddMinutes(10), plateOnly: true);
+        var initial = await persistence.PersistAsync(
+            Request(
+                fixture,
+                Guid.NewGuid(),
+                Guid.NewGuid(),
+                DateTimeOffset.UtcNow.AddMinutes(10),
+                VendorParkingTariffOrigin.LiveVendor,
+                tariffVersionReference: "1",
+                amount: 500m),
+            CancellationToken.None);
+        var originalAppliedTariffSnapshotId = await InsertAppliedStatutoryPayableBasisAsync(
+            initial.ParkingSession.ParkingSessionId,
+            initial.TariffSnapshot.TariffSnapshotId,
+            Guid.NewGuid());
+        var paymentAttemptId = await InsertPaymentAttemptAsync(
+            initial.ParkingSession.ParkingSessionId,
+            originalAppliedTariffSnapshotId,
+            "FAILED",
+            isFinalized: true);
+        var originalAttempt = await ReadPaymentAttemptHistoryAsync(paymentAttemptId);
+        var originalConsumedAt = await ReadTariffConsumedAtAsync(originalAppliedTariffSnapshotId);
+
+        var refreshed = await persistence.PersistAsync(
+            Request(
+                fixture,
+                Guid.NewGuid(),
+                Guid.NewGuid(),
+                DateTimeOffset.UtcNow.AddMinutes(10),
+                VendorParkingTariffOrigin.LiveVendor,
+                tariffVersionReference: "1",
+                amount: 530m,
+                referencesAlreadyExist: true),
+            CancellationToken.None);
+
+        refreshed.TariffSnapshotWasReused.Should().BeFalse();
+        refreshed.TariffSnapshot.TariffSnapshotId.Should().NotBe(originalAppliedTariffSnapshotId);
+        refreshed.TariffSnapshot.GrossAmount.Should().Be(530m);
+        refreshed.TariffSnapshot.NetPayable.Should().Be(0m);
+        (await ReadPaymentAttemptHistoryAsync(paymentAttemptId)).Should().Be(originalAttempt);
+        (await ReadTariffConsumedAtAsync(originalAppliedTariffSnapshotId)).Should().Be(originalConsumedAt);
+
+        var state = await ReadAppliedStatutoryRevisionStateAsync(initial.ParkingSession.ParkingSessionId);
+        state.TotalTariffSnapshots.Should().Be(4);
+        state.ActiveTariffSnapshots.Should().Be(1);
+        state.StatutoryAdjustedSnapshots.Should().Be(2);
+        state.PaymentAttempts.Should().Be(1);
+        state.CurrentGrossMinorUnits.Should().Be(53000);
+        state.CurrentPayableMinorUnits.Should().Be(0);
+        state.RecalculationHistoryCount.Should().Be(1);
+        await AssertPriorConsumedTariffWasSupersededAsync(originalAppliedTariffSnapshotId);
+        await AssertRecalculationEvidenceIsImmutableAsync(initial.ParkingSession.ParkingSessionId);
+    }
+
+    [Theory]
+    [InlineData("REQUESTED", false)]
+    [InlineData("PENDING_PROVIDER", false)]
+    [InlineData("PENDING_FINALIZATION", false)]
+    [InlineData("CONFIRMED", true)]
+    [InlineData("EXPIRED", true)]
+    [InlineData("CANCELLED", true)]
+    [InlineData("FAILED", false)]
+    public async Task PersistLiveResolution_WhenConsumedStatutoryBasisIsNotFinalizedFailedOnly_RejectsReplacement(
+        string attemptStatus,
+        bool isFinalized)
+    {
+        var persistence = CreatePersistence();
+        var fixture = CreateFixture(
+            $"LIVE-STATUTORY-PAYMENT-{attemptStatus}",
+            DateTimeOffset.UtcNow.AddMinutes(10),
+            plateOnly: true);
         var initial = await persistence.PersistAsync(
             Request(
                 fixture,
@@ -525,7 +595,11 @@ public sealed class VendorParkingResolutionPersistenceIntegrationTests
             initial.ParkingSession.ParkingSessionId,
             initial.TariffSnapshot.TariffSnapshotId,
             Guid.NewGuid());
-        await InsertPaymentAttemptAsync(initial.ParkingSession.ParkingSessionId, appliedTariffSnapshotId);
+        await InsertPaymentAttemptAsync(
+            initial.ParkingSession.ParkingSessionId,
+            appliedTariffSnapshotId,
+            attemptStatus,
+            isFinalized);
 
         Func<Task> action = () => persistence.PersistAsync(
             Request(
@@ -544,11 +618,58 @@ public sealed class VendorParkingResolutionPersistenceIntegrationTests
 
         var state = await ReadAppliedStatutoryRevisionStateAsync(initial.ParkingSession.ParkingSessionId);
         state.TotalTariffSnapshots.Should().Be(2);
-        state.ActiveTariffSnapshots.Should().Be(1);
+        state.ActiveTariffSnapshots.Should().Be(0);
         state.StatutoryAdjustedSnapshots.Should().Be(1);
         state.PaymentAttempts.Should().Be(1);
         state.CurrentGrossMinorUnits.Should().Be(50000);
         state.CurrentPayableMinorUnits.Should().Be(0);
+        state.RecalculationHistoryCount.Should().Be(0);
+    }
+
+    [Fact]
+    public async Task PersistLiveResolution_WhenFailedAttemptHasPaymentAndExitFinality_RejectsReplacement()
+    {
+        var persistence = CreatePersistence();
+        var fixture = CreateFixture("LIVE-STATUTORY-FAILED-FINALITY", DateTimeOffset.UtcNow.AddMinutes(10), plateOnly: true);
+        var initial = await persistence.PersistAsync(
+            Request(
+                fixture,
+                Guid.NewGuid(),
+                Guid.NewGuid(),
+                DateTimeOffset.UtcNow.AddMinutes(10),
+                VendorParkingTariffOrigin.LiveVendor,
+                tariffVersionReference: "1",
+                amount: 500m),
+            CancellationToken.None);
+        var appliedTariffSnapshotId = await InsertAppliedStatutoryPayableBasisAsync(
+            initial.ParkingSession.ParkingSessionId,
+            initial.TariffSnapshot.TariffSnapshotId,
+            Guid.NewGuid());
+        var paymentAttemptId = await InsertPaymentAttemptAsync(
+            initial.ParkingSession.ParkingSessionId,
+            appliedTariffSnapshotId,
+            "FAILED",
+            isFinalized: true);
+        await InsertPaymentAndExitFinalityAsync(initial.ParkingSession.ParkingSessionId, paymentAttemptId);
+
+        Func<Task> action = () => persistence.PersistAsync(
+            Request(
+                fixture,
+                Guid.NewGuid(),
+                Guid.NewGuid(),
+                DateTimeOffset.UtcNow.AddMinutes(10),
+                VendorParkingTariffOrigin.LiveVendor,
+                tariffVersionReference: "1",
+                amount: 530m,
+                referencesAlreadyExist: true),
+            CancellationToken.None);
+
+        var exception = await action.Should().ThrowAsync<VendorParkingResolutionPersistenceException>();
+        exception.Which.ErrorCode.Should().Be("EFFECTIVE_PAYABLE_BASIS_INVALID");
+        var state = await ReadAppliedStatutoryRevisionStateAsync(initial.ParkingSession.ParkingSessionId);
+        state.TotalTariffSnapshots.Should().Be(2);
+        state.PaymentAttempts.Should().Be(1);
+        state.ExitAuthorizations.Should().Be(1);
         state.RecalculationHistoryCount.Should().Be(0);
     }
 
@@ -1138,7 +1259,11 @@ public sealed class VendorParkingResolutionPersistenceIntegrationTests
         (await command.ExecuteNonQueryAsync()).Should().Be(1);
     }
 
-    private static async Task InsertPaymentAttemptAsync(Guid parkingSessionId, Guid tariffSnapshotId)
+    private static async Task<Guid> InsertPaymentAttemptAsync(
+        Guid parkingSessionId,
+        Guid tariffSnapshotId,
+        string attemptStatus,
+        bool isFinalized)
     {
         var paymentAttemptId = Guid.NewGuid();
         await using var connection = new NpgsqlConnection(
@@ -1149,25 +1274,147 @@ public sealed class VendorParkingResolutionPersistenceIntegrationTests
             INSERT INTO core.payment_attempts (
                 payment_attempt_id, parking_session_id, tariff_snapshot_id,
                 idempotency_key, currency_code, amount, attempt_status,
-                requested_at, expires_at, correlation_id, created_at,
+                requested_at, expires_at, finalized_at, failure_reason_code,
+                correlation_id, created_at,
                 created_by_service_identity_id, updated_at,
                 updated_by_service_identity_id, row_version)
             VALUES (
                 @payment_attempt_id, @parking_session_id, @tariff_snapshot_id,
                 @idempotency_key, 'PHP', 0,
-                'REQUESTED'::core.payment_attempt_status_enum,
-                NOW(), NOW() + INTERVAL '15 minutes', @correlation_id, NOW(),
+                CAST(@attempt_status AS core.payment_attempt_status_enum),
+                NOW(), NOW() + INTERVAL '15 minutes',
+                CASE WHEN @is_finalized THEN NOW() ELSE NULL END,
+                CASE WHEN @attempt_status = 'FAILED' THEN 'INTEGRATION_TEST_FAILED' ELSE NULL END,
+                @correlation_id, NOW(),
                 @service_identity_id, NOW(), @service_identity_id, 1);
+
+            UPDATE core.tariff_snapshots
+            SET snapshot_status = 'CONSUMED'::core.tariff_snapshot_status_enum,
+                consumed_at = NOW(),
+                updated_at = NOW(),
+                updated_by_service_identity_id = @service_identity_id,
+                row_version = row_version + 1
+            WHERE tariff_snapshot_id = @tariff_snapshot_id
+              AND snapshot_status = 'ACTIVE'::core.tariff_snapshot_status_enum;
             """,
             connection);
         command.Parameters.Add("payment_attempt_id", NpgsqlDbType.Uuid).Value = paymentAttemptId;
         command.Parameters.Add("parking_session_id", NpgsqlDbType.Uuid).Value = parkingSessionId;
         command.Parameters.Add("tariff_snapshot_id", NpgsqlDbType.Uuid).Value = tariffSnapshotId;
         command.Parameters.AddWithValue("idempotency_key", $"statutory-recalculation-payment-{paymentAttemptId:N}");
+        command.Parameters.AddWithValue("attempt_status", attemptStatus);
+        command.Parameters.AddWithValue("is_finalized", isFinalized);
         command.Parameters.Add("correlation_id", NpgsqlDbType.Uuid).Value = Guid.NewGuid();
         command.Parameters.Add("service_identity_id", NpgsqlDbType.Uuid).Value =
             Guid.Parse("12000000-0000-0000-0000-000000000001");
-        (await command.ExecuteNonQueryAsync()).Should().Be(1);
+        (await command.ExecuteNonQueryAsync()).Should().Be(2);
+        return paymentAttemptId;
+    }
+
+    private static async Task InsertPaymentAndExitFinalityAsync(Guid parkingSessionId, Guid paymentAttemptId)
+    {
+        var paymentConfirmationId = Guid.NewGuid();
+        await using var connection = new NpgsqlConnection(
+            CentralPmsIntegrationTestConfiguration.RequireDatabaseConnectionString());
+        await connection.OpenAsync();
+        await using var command = new NpgsqlCommand(
+            """
+            INSERT INTO core.payment_confirmations (
+                payment_confirmation_id, payment_attempt_id, provider_outcome_id,
+                payment_rail_id, provider_transaction_ref, currency_code,
+                confirmed_amount, confirmation_status, verified_at, confirmed_at,
+                correlation_id, created_at, created_by_service_identity_id)
+            VALUES (
+                @payment_confirmation_id, @payment_attempt_id, NULL,
+                NULL, @provider_transaction_ref, 'PHP',
+                0, 'RECORDED'::core.payment_confirmation_status_enum, NOW(), NOW(),
+                @correlation_id, NOW(), @service_identity_id);
+
+            INSERT INTO core.exit_authorizations (
+                exit_authorization_id, parking_session_id, payment_attempt_id,
+                payment_confirmation_id, authorization_token_hash,
+                authorization_status, issued_at, expires_at, correlation_id,
+                created_at, created_by_service_identity_id, updated_at,
+                updated_by_service_identity_id, row_version)
+            VALUES (
+                gen_random_uuid(), @parking_session_id, @payment_attempt_id,
+                @payment_confirmation_id, repeat('a', 64),
+                'ISSUED'::core.exit_authorization_status_enum, NOW(), NOW() + INTERVAL '15 minutes',
+                @correlation_id, NOW(), @service_identity_id, NOW(),
+                @service_identity_id, 1);
+            """,
+            connection);
+        command.Parameters.Add("payment_confirmation_id", NpgsqlDbType.Uuid).Value = paymentConfirmationId;
+        command.Parameters.Add("payment_attempt_id", NpgsqlDbType.Uuid).Value = paymentAttemptId;
+        command.Parameters.Add("parking_session_id", NpgsqlDbType.Uuid).Value = parkingSessionId;
+        command.Parameters.AddWithValue("provider_transaction_ref", $"failed-finality-{paymentAttemptId:N}");
+        command.Parameters.Add("correlation_id", NpgsqlDbType.Uuid).Value = Guid.NewGuid();
+        command.Parameters.Add("service_identity_id", NpgsqlDbType.Uuid).Value =
+            Guid.Parse("12000000-0000-0000-0000-000000000001");
+        (await command.ExecuteNonQueryAsync()).Should().Be(2);
+    }
+
+    private static async Task<PaymentAttemptHistoryState> ReadPaymentAttemptHistoryAsync(Guid paymentAttemptId)
+    {
+        await using var connection = new NpgsqlConnection(
+            CentralPmsIntegrationTestConfiguration.RequireDatabaseConnectionString());
+        await connection.OpenAsync();
+        await using var command = new NpgsqlCommand(
+            """
+            SELECT payment_attempt_id, tariff_snapshot_id, attempt_status::text,
+                   finalized_at, failure_reason_code, row_version
+            FROM core.payment_attempts
+            WHERE payment_attempt_id = @payment_attempt_id;
+            """,
+            connection);
+        command.Parameters.Add("payment_attempt_id", NpgsqlDbType.Uuid).Value = paymentAttemptId;
+        await using var reader = await command.ExecuteReaderAsync();
+        (await reader.ReadAsync()).Should().BeTrue();
+        return new PaymentAttemptHistoryState(
+            reader.GetGuid(0),
+            reader.GetGuid(1),
+            reader.GetString(2),
+            reader.GetFieldValue<DateTimeOffset>(3),
+            reader.IsDBNull(4) ? null : reader.GetString(4),
+            reader.GetInt64(5));
+    }
+
+    private static async Task<DateTimeOffset> ReadTariffConsumedAtAsync(Guid tariffSnapshotId)
+    {
+        await using var connection = new NpgsqlConnection(
+            CentralPmsIntegrationTestConfiguration.RequireDatabaseConnectionString());
+        await connection.OpenAsync();
+        await using var command = new NpgsqlCommand(
+            "SELECT consumed_at FROM core.tariff_snapshots WHERE tariff_snapshot_id = @tariff_snapshot_id;",
+            connection);
+        command.Parameters.Add("tariff_snapshot_id", NpgsqlDbType.Uuid).Value = tariffSnapshotId;
+        await using var reader = await command.ExecuteReaderAsync();
+        if (!await reader.ReadAsync() || reader.IsDBNull(0))
+        {
+            throw new InvalidOperationException("Consumed tariff timestamp was not found.");
+        }
+
+        return reader.GetFieldValue<DateTimeOffset>(0);
+    }
+
+    private static async Task AssertPriorConsumedTariffWasSupersededAsync(Guid tariffSnapshotId)
+    {
+        await using var connection = new NpgsqlConnection(
+            CentralPmsIntegrationTestConfiguration.RequireDatabaseConnectionString());
+        await connection.OpenAsync();
+        await using var command = new NpgsqlCommand(
+            """
+            SELECT snapshot_status::text, consumed_at, superseded_by_tariff_snapshot_id
+            FROM core.tariff_snapshots
+            WHERE tariff_snapshot_id = @tariff_snapshot_id;
+            """,
+            connection);
+        command.Parameters.Add("tariff_snapshot_id", NpgsqlDbType.Uuid).Value = tariffSnapshotId;
+        await using var reader = await command.ExecuteReaderAsync();
+        (await reader.ReadAsync()).Should().BeTrue();
+        reader.GetString(0).Should().Be("SUPERSEDED");
+        reader.IsDBNull(1).Should().BeFalse();
+        reader.IsDBNull(2).Should().BeFalse();
     }
 
     private static async Task<AppliedStatutoryRevisionState> ReadAppliedStatutoryRevisionStateAsync(
@@ -1374,4 +1621,12 @@ public sealed class VendorParkingResolutionPersistenceIntegrationTests
         long CurrentStatutoryDiscountMinorUnits,
         long CurrentPayableMinorUnits,
         int RecalculationHistoryCount);
+
+    private sealed record PaymentAttemptHistoryState(
+        Guid PaymentAttemptId,
+        Guid TariffSnapshotId,
+        string AttemptStatus,
+        DateTimeOffset FinalizedAt,
+        string? FailureReasonCode,
+        long RowVersion);
 }

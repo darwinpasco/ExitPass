@@ -954,27 +954,28 @@ public sealed class VendorParkingResolutionPersistence : IVendorParkingResolutio
         CancellationToken cancellationToken)
     {
         const string sql = """
-            SELECT
-                EXISTS (
-                    SELECT 1
-                    FROM core.payment_attempts AS pa
-                    WHERE pa.tariff_snapshot_id = @tariff_snapshot_id
-                      AND pa.attempt_status = 'FAILED'::core.payment_attempt_status_enum
-                )
-                AND NOT EXISTS (
-                    SELECT 1
-                    FROM core.payment_attempts AS pa
-                    WHERE pa.tariff_snapshot_id = @tariff_snapshot_id
-                      AND pa.attempt_status <> 'FAILED'::core.payment_attempt_status_enum
-                )
-                AS consumed_by_failed_attempt_only;
+            SELECT pa.attempt_status::text, pa.finalized_at
+            FROM core.payment_attempts AS pa
+            WHERE pa.tariff_snapshot_id = @tariff_snapshot_id
+            FOR UPDATE;
             """;
 
         await using var command = new NpgsqlCommand(sql, connection, transaction);
         command.Parameters.Add("tariff_snapshot_id", NpgsqlDbType.Uuid).Value = tariffSnapshotId;
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
 
-        var result = await command.ExecuteScalarAsync(cancellationToken);
-        return result is bool consumedByFailedAttemptOnly && consumedByFailedAttemptOnly;
+        var foundAttempt = false;
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            foundAttempt = true;
+            if (!string.Equals(reader.GetString(0), "FAILED", StringComparison.Ordinal) ||
+                reader.IsDBNull(1))
+            {
+                return false;
+            }
+        }
+
+        return foundAttempt;
     }
 
     private static async Task RetireExistingActiveTariffsAsync(
@@ -1030,11 +1031,17 @@ public sealed class VendorParkingResolutionPersistence : IVendorParkingResolutio
                 "The authoritative LIVE vendor quote is incomplete or already adjusted.");
         }
 
+        var consumedOnlyByFailedPaymentAttempt = await WasConsumedOnlyByFailedPaymentAttemptAsync(
+            connection,
+            transaction,
+            currentAppliedTariff.TariffSnapshotId,
+            cancellationToken);
         var context = await LoadAppliedStatutoryRecalculationContextAsync(
             connection,
             transaction,
             parkingSession.ParkingSessionId,
             currentAppliedTariff.TariffSnapshotId,
+            consumedOnlyByFailedPaymentAttempt,
             cancellationToken);
         if (context is null)
         {
@@ -1106,6 +1113,7 @@ public sealed class VendorParkingResolutionPersistence : IVendorParkingResolutio
             vendorTariffRef,
             sourceAdapterIdentityId,
             correlationId,
+            consumedOnlyByFailedPaymentAttempt,
             cancellationToken);
 
         return TariffSnapshot.Rehydrate(
@@ -1131,7 +1139,8 @@ public sealed class VendorParkingResolutionPersistence : IVendorParkingResolutio
         NpgsqlConnection connection,
         NpgsqlTransaction transaction,
         Guid parkingSessionId,
-        Guid activeAppliedTariffSnapshotId,
+        Guid appliedTariffSnapshotId,
+        bool allowConsumedFailedAttemptBasis,
         CancellationToken cancellationToken)
     {
         const string sql = """
@@ -1182,16 +1191,27 @@ public sealed class VendorParkingResolutionPersistence : IVendorParkingResolutio
                  application.statutory_discount_payable_basis_application_id
              AND recalculation.applied_tariff_snapshot_id = active_tariff.tariff_snapshot_id
             WHERE application.parking_session_id = @parking_session_id
-              AND active_tariff.tariff_snapshot_id = @active_applied_tariff_snapshot_id
-              AND active_tariff.snapshot_status = 'ACTIVE'::core.tariff_snapshot_status_enum
+              AND active_tariff.tariff_snapshot_id = @applied_tariff_snapshot_id
+              AND (
+                  (
+                      active_tariff.snapshot_status = 'ACTIVE'::core.tariff_snapshot_status_enum
+                      AND active_tariff.consumed_at IS NULL
+                  )
+                  OR (
+                      @allow_consumed_failed_attempt_basis
+                      AND active_tariff.snapshot_status = 'CONSUMED'::core.tariff_snapshot_status_enum
+                      AND active_tariff.consumed_at IS NOT NULL
+                  )
+              )
               AND active_tariff.superseded_by_tariff_snapshot_id IS NULL
             FOR UPDATE OF application, validation, parking, active_tariff;
             """;
 
         await using var command = new NpgsqlCommand(sql, connection, transaction);
         command.Parameters.Add("parking_session_id", NpgsqlDbType.Uuid).Value = parkingSessionId;
-        command.Parameters.Add("active_applied_tariff_snapshot_id", NpgsqlDbType.Uuid).Value =
-            activeAppliedTariffSnapshotId;
+        command.Parameters.Add("applied_tariff_snapshot_id", NpgsqlDbType.Uuid).Value = appliedTariffSnapshotId;
+        command.Parameters.Add("allow_consumed_failed_attempt_basis", NpgsqlDbType.Boolean).Value =
+            allowConsumedFailedAttemptBasis;
 
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         if (!await reader.ReadAsync(cancellationToken))
@@ -1240,8 +1260,18 @@ public sealed class VendorParkingResolutionPersistence : IVendorParkingResolutio
             SELECT
                 EXISTS (
                     SELECT 1
-                    FROM core.payment_attempts
-                    WHERE parking_session_id = @parking_session_id)
+                    FROM core.payment_attempts AS attempt
+                    WHERE attempt.parking_session_id = @parking_session_id
+                      AND (
+                          attempt.attempt_status <> 'FAILED'::core.payment_attempt_status_enum
+                          OR attempt.finalized_at IS NULL
+                      ))
+                OR EXISTS (
+                    SELECT 1
+                    FROM core.payment_confirmations AS confirmation
+                    INNER JOIN core.payment_attempts AS attempt
+                      ON attempt.payment_attempt_id = confirmation.payment_attempt_id
+                    WHERE attempt.parking_session_id = @parking_session_id)
                 OR EXISTS (
                     SELECT 1
                     FROM core.fiscal_issuance_references
@@ -1269,12 +1299,14 @@ public sealed class VendorParkingResolutionPersistence : IVendorParkingResolutio
         string vendorTariffRef,
         Guid? sourceAdapterIdentityId,
         Guid correlationId,
+        bool consumedOnlyByFailedPaymentAttempt,
         CancellationToken cancellationToken)
     {
         await RetireRecalculatedTariffAsync(
             connection,
             transaction,
             currentAppliedTariff.TariffSnapshotId,
+            consumedOnlyByFailedPaymentAttempt,
             cancellationToken);
         await InsertRecalculatedBaseTariffAsync(
             connection,
@@ -1320,6 +1352,7 @@ public sealed class VendorParkingResolutionPersistence : IVendorParkingResolutio
         NpgsqlConnection connection,
         NpgsqlTransaction transaction,
         Guid tariffSnapshotId,
+        bool consumedOnlyByFailedPaymentAttempt,
         CancellationToken cancellationToken)
     {
         const string sql = """
@@ -1330,15 +1363,45 @@ public sealed class VendorParkingResolutionPersistence : IVendorParkingResolutio
                 updated_by_service_identity_id = @service_identity_id,
                 row_version = row_version + 1
             WHERE tariff_snapshot_id = @tariff_snapshot_id
-              AND snapshot_status = 'ACTIVE'::core.tariff_snapshot_status_enum
-              AND consumed_at IS NULL
+              AND (
+                  (
+                      snapshot_status = 'ACTIVE'::core.tariff_snapshot_status_enum
+                      AND consumed_at IS NULL
+                  )
+                  OR (
+                      @consumed_only_by_failed_payment_attempt
+                      AND snapshot_status = 'CONSUMED'::core.tariff_snapshot_status_enum
+                      AND consumed_at IS NOT NULL
+                      AND EXISTS (
+                          SELECT 1
+                          FROM core.payment_attempts AS attempt
+                          WHERE attempt.tariff_snapshot_id = @tariff_snapshot_id
+                            AND attempt.attempt_status = 'FAILED'::core.payment_attempt_status_enum
+                            AND attempt.finalized_at IS NOT NULL
+                      )
+                      AND NOT EXISTS (
+                          SELECT 1
+                          FROM core.payment_attempts AS attempt
+                          WHERE attempt.tariff_snapshot_id = @tariff_snapshot_id
+                            AND (
+                                attempt.attempt_status <> 'FAILED'::core.payment_attempt_status_enum
+                                OR attempt.finalized_at IS NULL
+                            )
+                      )
+                  )
+              )
               AND superseded_by_tariff_snapshot_id IS NULL;
             """;
         await ExecuteExpectedSingleRowAsync(
             connection,
             transaction,
             sql,
-            command => command.Parameters.Add("tariff_snapshot_id", NpgsqlDbType.Uuid).Value = tariffSnapshotId,
+            command =>
+            {
+                command.Parameters.Add("tariff_snapshot_id", NpgsqlDbType.Uuid).Value = tariffSnapshotId;
+                command.Parameters.Add("consumed_only_by_failed_payment_attempt", NpgsqlDbType.Boolean).Value =
+                    consumedOnlyByFailedPaymentAttempt;
+            },
             cancellationToken);
     }
 
@@ -1733,7 +1796,11 @@ public sealed class VendorParkingResolutionPersistence : IVendorParkingResolutio
                 SELECT 1
                 FROM core.tariff_snapshots AS ts
                 WHERE ts.parking_session_id = @parking_session_id
-                  AND ts.snapshot_status = 'ACTIVE'::core.tariff_snapshot_status_enum
+                  AND ts.snapshot_status IN (
+                      'ACTIVE'::core.tariff_snapshot_status_enum,
+                      'CONSUMED'::core.tariff_snapshot_status_enum
+                  )
+                  AND ts.superseded_by_tariff_snapshot_id IS NULL
                   AND ts.statutory_discount_validation_id IS NOT NULL
                   AND ts.statutory_discount_amount > 0
             );
