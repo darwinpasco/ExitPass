@@ -143,6 +143,9 @@ public sealed class AubQrphPaymentAdapterTests
         {
             ["status"] = "0",
             ["result_code"] = "ORDER_AUTHORIZATION_MISSING",
+            ["message"] = "Communication accepted",
+            ["err_code"] = "PARENT_NOT_AUTHORIZED",
+            ["err_msg"] = "Parent merchant do not have order authorisation",
             ["mch_id"] = fixture.Options.MerchantId,
             ["out_trade_no"] = "EP_ORDER_0001"
         });
@@ -154,7 +157,16 @@ public sealed class AubQrphPaymentAdapterTests
         Assert.Equal("AUB_QRPH_INITIATION_FAILED", exception.ErrorCode);
         Assert.Equal(ProviderPaymentInitiationFailureClassification.SecurityOrConfiguration, exception.Classification);
         Assert.Equal("AUB_QRPH_BUSINESS_REJECTED", exception.ProviderDiagnosticCode);
-        Assert.Equal("CREATE", exception.ProviderFailureStage);
+        Assert.Equal("CREATE_RESPONSE_VALIDATION", exception.ProviderFailureStage);
+        Assert.Equal(200, exception.ProviderHttpStatusCode);
+        Assert.Equal(AubQrphClient.CreateService, exception.ProviderOperation);
+        Assert.Equal("0", exception.ProviderStatus);
+        Assert.Equal("Communication accepted", exception.ProviderMessage);
+        Assert.Equal("ORDER_AUTHORIZATION_MISSING", exception.ProviderResultCode);
+        Assert.Equal("PARENT_NOT_AUTHORIZED", exception.ProviderErrorCode);
+        Assert.Equal("Parent merchant do not have order authorisation", exception.ProviderErrorMessage);
+        Assert.Equal("VERIFIED", exception.ProviderSignatureState);
+        Assert.Equal("VERIFIED", exception.ProviderTextVerification);
         Assert.DoesNotContain("ORDER_AUTHORIZATION_MISSING", exception.Message, StringComparison.Ordinal);
     }
 
@@ -225,6 +237,40 @@ public sealed class AubQrphPaymentAdapterTests
         Assert.False(result.ReportableToCentralPms);
         Assert.True(result.Retryable);
         Assert.Equal("AUB_QRPH_INQUIRY_NAME_RESOLUTION_FAILED", result.ErrorCode);
+    }
+
+    [Fact]
+    public async Task QueryProviderSessionStatusAsync_WhenSignedCommunicationIsRejected_CarriesVerifiedSafeDiagnostics()
+    {
+        using var fixture = new AubQrphTestFixture();
+        var response = fixture.SignProviderFields(new Dictionary<string, string?>
+        {
+            ["status"] = "1",
+            ["message"] = "Inquiry is not authorized",
+            ["result_code"] = "ORDER_AUTHORIZATION_MISSING",
+            ["err_code"] = "PARENT_NOT_AUTHORIZED",
+            ["err_msg"] = "Parent merchant do not have order authorisation",
+            ["mch_id"] = fixture.Options.MerchantId
+        });
+        var adapter = CreateAdapter(fixture, (_, _) => CapturingHandler.Xml(response));
+
+        var result = await adapter.QueryProviderSessionStatusAsync(
+            new ProviderStatusQueryCommand(
+                "1234567890123456",
+                null,
+                5000,
+                "PHP",
+                Guid.NewGuid(),
+                "EP_ORDER_0001"),
+            CancellationToken.None);
+
+        Assert.False(result.IsSuccess);
+        Assert.False(result.ReportableToCentralPms);
+        Assert.Equal("AUB_QRPH_COMMUNICATION_FAILED", result.ErrorCode);
+        Assert.Equal("VERIFIED", result.Diagnostics["provider_signature_state"]);
+        Assert.Equal("VERIFIED", result.Diagnostics["provider_text_verification"]);
+        Assert.Equal("Inquiry is not authorized", result.Diagnostics["provider_message"]);
+        Assert.Equal("ORDER_AUTHORIZATION_MISSING", result.Diagnostics["provider_result_code"]);
     }
 
     [Fact]

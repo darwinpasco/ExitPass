@@ -18,7 +18,14 @@ public sealed class ProviderPaymentInitiationException : Exception
         string? providerOperation = null,
         bool? hasCompleteErrorEnvelope = null,
         bool? hasContradictoryProviderOrderEvidence = null,
-        DateTimeOffset? observedAtUtc = null)
+        DateTimeOffset? observedAtUtc = null,
+        string? providerStatus = null,
+        string? providerMessage = null,
+        string? providerResultCode = null,
+        string? providerErrorCode = null,
+        string? providerErrorMessage = null,
+        string? providerSignatureState = null,
+        string? providerTextVerification = null)
         : base(message)
     {
         ErrorCode = ProviderDiagnosticTokenSafety.OptionalSafeToken(errorCode, 96) ??
@@ -32,6 +39,13 @@ public sealed class ProviderPaymentInitiationException : Exception
         HasCompleteErrorEnvelope = hasCompleteErrorEnvelope;
         HasContradictoryProviderOrderEvidence = hasContradictoryProviderOrderEvidence;
         ObservedAtUtc = observedAtUtc ?? DateTimeOffset.UtcNow;
+        ProviderStatus = ProviderDiagnosticTokenSafety.OptionalSafeToken(providerStatus, 64);
+        ProviderMessage = ProviderDiagnosticTextSafety.OptionalSafeText(providerMessage, 256);
+        ProviderResultCode = ProviderDiagnosticTokenSafety.OptionalSafeToken(providerResultCode, 96);
+        ProviderErrorCode = ProviderDiagnosticTokenSafety.OptionalSafeToken(providerErrorCode, 96);
+        ProviderErrorMessage = ProviderDiagnosticTextSafety.OptionalSafeText(providerErrorMessage, 256);
+        ProviderSignatureState = ProviderDiagnosticTokenSafety.OptionalSafeToken(providerSignatureState, 32);
+        ProviderTextVerification = ProviderDiagnosticTokenSafety.OptionalSafeToken(providerTextVerification, 32);
     }
 
     public string ErrorCode { get; }
@@ -79,6 +93,120 @@ public sealed class ProviderPaymentInitiationException : Exception
     /// Gets the time at which the provider failure evidence was observed.
     /// </summary>
     public DateTimeOffset ObservedAtUtc { get; }
+
+    public string? ProviderStatus { get; }
+
+    public string? ProviderMessage { get; }
+
+    public string? ProviderResultCode { get; }
+
+    public string? ProviderErrorCode { get; }
+
+    public string? ProviderErrorMessage { get; }
+
+    public string? ProviderSignatureState { get; }
+
+    public string? ProviderTextVerification { get; }
+}
+
+/// <summary>
+/// Bounds free-form provider diagnostics and rejects values that could carry secrets,
+/// signed payloads, QR data, or authorization material.
+/// </summary>
+public static class ProviderDiagnosticTextSafety
+{
+    private static readonly string[] SensitiveMarkers =
+    [
+        "authorization:",
+        "bearer ",
+        "basic ",
+        "sk_live_",
+        "sk_test_",
+        "pk_live_",
+        "pk_test_",
+        "whsec_",
+        "-----begin private key-----",
+        "-----begin rsa private key-----",
+        "private_key=",
+        "private-key=",
+        "client_secret=",
+        "client-secret=",
+        "password=",
+        "credential=",
+        "code_url",
+        "qr_payload",
+        "qr_code",
+        "qrcode",
+        "qr data"
+    ];
+
+    public static string? OptionalSafeText(string? value, int maximumLength)
+    {
+        if (string.IsNullOrWhiteSpace(value) || maximumLength <= 0)
+        {
+            return null;
+        }
+
+        if (SensitiveMarkers.Any(marker => value.Contains(marker, StringComparison.OrdinalIgnoreCase)))
+        {
+            return "REDACTED";
+        }
+
+        var builder = new System.Text.StringBuilder(Math.Min(value.Length, maximumLength));
+        var previousWasWhitespace = false;
+        foreach (var character in value.Trim())
+        {
+            if (char.IsControl(character) || char.IsWhiteSpace(character))
+            {
+                if (!previousWasWhitespace && builder.Length > 0)
+                {
+                    builder.Append(' ');
+                }
+
+                previousWasWhitespace = true;
+                continue;
+            }
+
+            builder.Append(character);
+            previousWasWhitespace = false;
+            if (builder.Length >= maximumLength)
+            {
+                break;
+            }
+        }
+
+        if (builder.Length == 0)
+        {
+            return null;
+        }
+
+        var safe = builder.ToString();
+        safe = System.Text.RegularExpressions.Regex.Replace(
+            safe,
+            @"\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b",
+            "REDACTED",
+            System.Text.RegularExpressions.RegexOptions.IgnoreCase,
+            TimeSpan.FromMilliseconds(100));
+        safe = System.Text.RegularExpressions.Regex.Replace(
+            safe,
+            @"\b\d{9,}\b",
+            "REDACTED",
+            System.Text.RegularExpressions.RegexOptions.None,
+            TimeSpan.FromMilliseconds(100));
+        safe = System.Text.RegularExpressions.Regex.Replace(
+            safe,
+            @"\b[A-Za-z0-9+/]{80,}={0,2}\b",
+            "REDACTED",
+            System.Text.RegularExpressions.RegexOptions.None,
+            TimeSpan.FromMilliseconds(100));
+        safe = System.Text.RegularExpressions.Regex.Replace(
+            safe,
+            @"\b(authorization|(?:access|refresh|id)[_-]?token|api[_-]?key|client[_-]?secret|secret(?:[_-]?key)?|private[_-]?key|password|credential|signature|sign|code[_-]?url|qr[_-]?(?:payload|code|data))\s*[:=]\s*[^\s,;]+",
+            "$1=REDACTED",
+            System.Text.RegularExpressions.RegexOptions.IgnoreCase,
+            TimeSpan.FromMilliseconds(100));
+        return safe;
+    }
 }
 
 /// <summary>
@@ -145,7 +273,15 @@ public sealed record ProviderPaymentInitiationDiagnosticEvidence(
     string? FailureStage,
     bool? HasCompleteErrorEnvelope,
     bool? HasContradictoryProviderOrderEvidence,
-    DateTimeOffset ObservedAtUtc);
+    DateTimeOffset ObservedAtUtc,
+    Guid? CorrelationId = null,
+    string? ProviderStatus = null,
+    string? ProviderMessage = null,
+    string? ProviderResultCode = null,
+    string? ProviderErrorCode = null,
+    string? ProviderErrorMessage = null,
+    string? ProviderSignatureState = null,
+    string? ProviderTextVerification = null);
 
 /// <summary>
 /// Determines whether a failed create can be retried, reconciled, or rejected without

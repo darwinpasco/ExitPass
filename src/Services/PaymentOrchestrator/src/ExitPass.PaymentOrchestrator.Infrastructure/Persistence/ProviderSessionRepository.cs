@@ -1179,6 +1179,13 @@ public sealed class ProviderSessionRepository : IProviderSessionRepository
         var providerReasonCode = OptionalSafeToken(evidence.ProviderReasonCode, 64);
         var providerOperation = OptionalSafeToken(evidence.ProviderOperation, 32);
         var failureStage = OptionalSafeToken(evidence.FailureStage, 64);
+        var providerStatus = OptionalSafeToken(evidence.ProviderStatus, 64);
+        var providerMessage = ProviderDiagnosticTextSafety.OptionalSafeText(evidence.ProviderMessage, 256);
+        var providerResultCode = OptionalSafeToken(evidence.ProviderResultCode, 96);
+        var providerErrorCode = OptionalSafeToken(evidence.ProviderErrorCode, 96);
+        var providerErrorMessage = ProviderDiagnosticTextSafety.OptionalSafeText(evidence.ProviderErrorMessage, 256);
+        var providerSignatureState = OptionalSafeToken(evidence.ProviderSignatureState, 32);
+        var providerTextVerification = OptionalSafeToken(evidence.ProviderTextVerification, 32);
 
         var payload = new Dictionary<string, object?>
         {
@@ -1193,6 +1200,14 @@ public sealed class ProviderSessionRepository : IProviderSessionRepository
             ["contradictory_order_evidence"] = evidence.HasContradictoryProviderOrderEvidence,
             ["provider_session_record_id"] = providerSessionRecordId,
             ["payment_attempt_id"] = paymentAttemptId,
+            ["correlation_id"] = evidence.CorrelationId,
+            ["provider_status"] = providerStatus,
+            ["provider_message"] = providerMessage,
+            ["provider_result_code"] = providerResultCode,
+            ["provider_error_code"] = providerErrorCode,
+            ["provider_error_message"] = providerErrorMessage,
+            ["provider_signature_state"] = providerSignatureState,
+            ["provider_text_verification"] = providerTextVerification,
             ["observed_at_utc"] = evidence.ObservedAtUtc.ToUniversalTime()
         };
 

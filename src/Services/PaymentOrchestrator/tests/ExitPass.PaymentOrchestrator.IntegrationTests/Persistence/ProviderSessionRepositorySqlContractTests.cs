@@ -784,7 +784,15 @@ public sealed class ProviderSessionRepositorySqlContractTests
                 "CREATE_HTTP_RESPONSE",
                 HasCompleteErrorEnvelope: true,
                 HasContradictoryProviderOrderEvidence: false,
-                ObservedAtUtc: observedAt);
+                ObservedAtUtc: observedAt,
+                CorrelationId: correlationId,
+                ProviderStatus: "0",
+                ProviderMessage: "Communication accepted",
+                ProviderResultCode: "ORDER_AUTHORIZATION_MISSING",
+                ProviderErrorCode: "PARENT_NOT_AUTHORIZED",
+                ProviderErrorMessage: "Parent merchant do not have order authorisation",
+                ProviderSignatureState: "VERIFIED",
+                ProviderTextVerification: "VERIFIED");
 
             Assert.True(await repository.TryRecordInitiationFailureDiagnosticsAsync(
                 providerSessionRecordId,
@@ -811,6 +819,14 @@ public sealed class ProviderSessionRepositorySqlContractTests
                 Assert.False(root.GetProperty("contradictory_order_evidence").GetBoolean());
                 Assert.Equal(providerSessionRecordId, root.GetProperty("provider_session_record_id").GetGuid());
                 Assert.Equal(paymentAttemptId, root.GetProperty("payment_attempt_id").GetGuid());
+                Assert.Equal(correlationId, root.GetProperty("correlation_id").GetGuid());
+                Assert.Equal("0", root.GetProperty("provider_status").GetString());
+                Assert.Equal("Communication accepted", root.GetProperty("provider_message").GetString());
+                Assert.Equal("ORDER_AUTHORIZATION_MISSING", root.GetProperty("provider_result_code").GetString());
+                Assert.Equal("PARENT_NOT_AUTHORIZED", root.GetProperty("provider_error_code").GetString());
+                Assert.Equal("Parent merchant do not have order authorisation", root.GetProperty("provider_error_message").GetString());
+                Assert.Equal("VERIFIED", root.GetProperty("provider_signature_state").GetString());
+                Assert.Equal("VERIFIED", root.GetProperty("provider_text_verification").GetString());
                 Assert.Equal(observedAt, root.GetProperty("observed_at_utc").GetDateTimeOffset());
             }
 

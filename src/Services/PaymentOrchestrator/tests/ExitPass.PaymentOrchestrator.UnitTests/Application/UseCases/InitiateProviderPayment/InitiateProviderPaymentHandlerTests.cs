@@ -435,6 +435,9 @@ public sealed class InitiateProviderPaymentHandlerTests
             () => handler.HandleAsync(DefaultRequest(), CancellationToken.None));
 
         Assert.Equal("PAYMENT_PROVIDER_HANDOFF_REJECTED", exception.ErrorCode);
+        Assert.Equal(
+            ProviderPaymentInitiationFailureClassification.SecurityOrConfiguration,
+            exception.FailureClassification);
         Assert.False(exception.Retryable);
         Assert.Equal("DISPATCHING", exception.Status);
         Assert.DoesNotContain("provider message", exception.Message, StringComparison.OrdinalIgnoreCase);
@@ -520,7 +523,12 @@ public sealed class InitiateProviderPaymentHandlerTests
                 providerReasonCode: credentialLikeToken,
                 providerOperation: credentialLikeToken,
                 hasCompleteErrorEnvelope: false,
-                hasContradictoryProviderOrderEvidence: false)
+                hasContradictoryProviderOrderEvidence: false,
+                providerMessage: "Authorization: Bearer secret-provider-value",
+                providerErrorCode: credentialLikeToken,
+                providerErrorMessage: "signature=ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+                providerSignatureState: "INVALID",
+                providerTextVerification: "UNVERIFIED")
         };
         var repository = new InMemoryProviderSessionRepository();
         var logger = new CapturingLogger<InitiateProviderPaymentHandler>();
@@ -541,8 +549,84 @@ public sealed class InitiateProviderPaymentHandlerTests
         Assert.DoesNotContain(
             logger.Messages,
             message => message.Contains(credentialLikeToken, StringComparison.OrdinalIgnoreCase));
+        Assert.DoesNotContain("secret-provider-value", persisted.ResponsePayloadJson, StringComparison.Ordinal);
+        Assert.DoesNotContain("ABCDEFGHIJKLMNOPQRSTUVWXYZ", persisted.ResponsePayloadJson, StringComparison.Ordinal);
+        Assert.Contains("REDACTED", persisted.ResponsePayloadJson, StringComparison.Ordinal);
         Assert.Equal(1, repository.DiagnosticOnlyCallCount);
         Assert.Equal(0, repository.RejectedAfterDispatchCallCount);
+        Assert.Equal(0, repository.CompleteCallCount);
+    }
+
+    [Fact]
+    public async Task HandleAsync_WhenAubReturnsSignedBusinessRejection_PersistsVerifiedSanitizedDiagnostics()
+    {
+        using var fixture = new AubQrphTestFixture();
+        var providerResponse = fixture.SignProviderFields(new Dictionary<string, string?>
+        {
+            ["status"] = "0",
+            ["message"] = "Communication accepted",
+            ["result_code"] = "ORDER_AUTHORIZATION_MISSING",
+            ["err_code"] = "PARENT_NOT_AUTHORIZED",
+            ["err_msg"] = "Parent merchant do not have order authorisation",
+            ["mch_id"] = fixture.Options.MerchantId,
+            ["out_trade_no"] = "EP_ORDER_0001"
+        });
+        var providerSignature = fixture.Codec.Parse(providerResponse).Fields["sign"];
+        var transport = new CapturingHandler((_, _) => CapturingHandler.Xml(providerResponse));
+        var adapter = new AubQrphPaymentAdapter(
+            fixture.CreateClient(transport),
+            Options.Create(fixture.Options),
+            fixture.Codec,
+            fixture.SignatureService);
+        var registry = Substitute.For<IPaymentProviderRegistry>();
+        registry.GetRequired("AUB", fixture.Options.ProviderProductCode).Returns(adapter);
+        var repository = new InMemoryProviderSessionRepository();
+        var handler = new InitiateProviderPaymentHandler(
+            NullLogger<InitiateProviderPaymentHandler>.Instance,
+            registry,
+            repository);
+        var correlationId = Guid.Parse("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb");
+        var request = DefaultRequest() with
+        {
+            ProviderCode = "AUB",
+            ProviderProduct = fixture.Options.ProviderProductCode,
+            AmountMinor = 5000,
+            Metadata = new Dictionary<string, string>
+            {
+                ["payment_attempt_id"] = StablePaymentAttemptId.ToString("D"),
+                ["correlation_id"] = correlationId.ToString("D"),
+                [AubQrphPaymentAdapter.MerchantOrderReferenceMetadataKey] = "EP_ORDER_0001",
+                [AubQrphPaymentAdapter.MerchantProfileCodeMetadataKey] = fixture.Options.MerchantProfile,
+                [AubQrphPaymentAdapter.MerchantIdMetadataKey] = fixture.Options.MerchantId,
+                [AubQrphPaymentAdapter.ProviderEnvironmentMetadataKey] = fixture.Options.Environment
+            }
+        };
+
+        var exception = await Assert.ThrowsAsync<ProviderSessionInitiationPendingException>(() =>
+            handler.HandleAsync(request, CancellationToken.None));
+
+        Assert.Equal("PAYMENT_PROVIDER_HANDOFF_REJECTED", exception.ErrorCode);
+        Assert.Equal(
+            ProviderPaymentInitiationFailureClassification.SecurityOrConfiguration,
+            exception.FailureClassification);
+        Assert.Equal(1, transport.CallCount);
+        var persisted = Assert.Single(repository.Records);
+        using var document = JsonDocument.Parse(persisted.ResponsePayloadJson);
+        var evidence = document.RootElement;
+        Assert.Equal("AUB_QRPH_BUSINESS_REJECTED", evidence.GetProperty("provider_diagnostic_code").GetString());
+        Assert.Equal(AubQrphClient.CreateService, evidence.GetProperty("provider_operation").GetString());
+        Assert.Equal("CREATE_RESPONSE_VALIDATION", evidence.GetProperty("provider_failure_stage").GetString());
+        Assert.Equal("ORDER_AUTHORIZATION_MISSING", evidence.GetProperty("provider_result_code").GetString());
+        Assert.Equal("PARENT_NOT_AUTHORIZED", evidence.GetProperty("provider_error_code").GetString());
+        Assert.Equal("Parent merchant do not have order authorisation", evidence.GetProperty("provider_error_message").GetString());
+        Assert.Equal("VERIFIED", evidence.GetProperty("provider_signature_state").GetString());
+        Assert.Equal("VERIFIED", evidence.GetProperty("provider_text_verification").GetString());
+        Assert.Equal(correlationId, evidence.GetProperty("correlation_id").GetGuid());
+        Assert.DoesNotContain(providerSignature, persisted.ResponsePayloadJson, StringComparison.Ordinal);
+        Assert.Equal("DISPATCHING", persisted.DispatchState);
+        Assert.Equal(1, repository.DiagnosticOnlyCallCount);
+        Assert.Equal(0, repository.RejectedAfterDispatchCallCount);
+        Assert.Equal(0, repository.FailedBeforeDispatchCallCount);
         Assert.Equal(0, repository.CompleteCallCount);
     }
 
@@ -1187,6 +1271,14 @@ public sealed class InitiateProviderPaymentHandlerTests
                 ["contradictory_order_evidence"] = evidence.HasContradictoryProviderOrderEvidence,
                 ["provider_session_record_id"] = providerSessionRecordId,
                 ["payment_attempt_id"] = paymentAttemptId,
+                ["correlation_id"] = evidence.CorrelationId,
+                ["provider_status"] = evidence.ProviderStatus,
+                ["provider_message"] = evidence.ProviderMessage,
+                ["provider_result_code"] = evidence.ProviderResultCode,
+                ["provider_error_code"] = evidence.ProviderErrorCode,
+                ["provider_error_message"] = evidence.ProviderErrorMessage,
+                ["provider_signature_state"] = evidence.ProviderSignatureState,
+                ["provider_text_verification"] = evidence.ProviderTextVerification,
                 ["observed_at_utc"] = evidence.ObservedAtUtc
             });
 

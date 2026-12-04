@@ -164,12 +164,21 @@ public sealed class InitiateProviderPaymentHandler
                     exception.ProviderFailureStage,
                     exception.HasCompleteErrorEnvelope,
                     exception.HasContradictoryProviderOrderEvidence,
-                    exception.ObservedAtUtc);
+                    exception.ObservedAtUtc,
+                    TryGetCorrelationId(request.Metadata),
+                    exception.ProviderStatus,
+                    exception.ProviderMessage,
+                    exception.ProviderResultCode,
+                    exception.ProviderErrorCode,
+                    exception.ProviderErrorMessage,
+                    exception.ProviderSignatureState,
+                    exception.ProviderTextVerification);
 
                 _logger.LogWarning(
-                    "Provider create failed with a controlled classification. PaymentAttemptId {PaymentAttemptId}, ProviderSessionRecordId {ProviderSessionRecordId}, ProviderCode {ProviderCode}, ProviderProduct {ProviderProduct}, Classification {Classification}, ErrorCode {ErrorCode}, ProviderHttpStatusCode {ProviderHttpStatusCode}, ProviderDiagnosticCode {ProviderDiagnosticCode}, ProviderReasonCode {ProviderReasonCode}, ProviderOperation {ProviderOperation}, ProviderFailureStage {ProviderFailureStage}, CompleteErrorEnvelope {CompleteErrorEnvelope}, ContradictoryProviderOrderEvidence {ContradictoryProviderOrderEvidence}, ObservedAtUtc {ObservedAtUtc}",
+                    "Provider create failed with a controlled classification. PaymentAttemptId {PaymentAttemptId}, ProviderSessionRecordId {ProviderSessionRecordId}, CorrelationId {CorrelationId}, ProviderCode {ProviderCode}, ProviderProduct {ProviderProduct}, Classification {Classification}, ErrorCode {ErrorCode}, ProviderHttpStatusCode {ProviderHttpStatusCode}, ProviderDiagnosticCode {ProviderDiagnosticCode}, ProviderReasonCode {ProviderReasonCode}, ProviderOperation {ProviderOperation}, ProviderFailureStage {ProviderFailureStage}, CompleteErrorEnvelope {CompleteErrorEnvelope}, ContradictoryProviderOrderEvidence {ContradictoryProviderOrderEvidence}, ProviderStatus {ProviderStatus}, ProviderMessage {ProviderMessage}, ProviderResultCode {ProviderResultCode}, ProviderErrorCode {ProviderErrorCode}, ProviderErrorMessage {ProviderErrorMessage}, ProviderSignatureState {ProviderSignatureState}, ProviderTextVerification {ProviderTextVerification}, ObservedAtUtc {ObservedAtUtc}",
                     request.PaymentAttemptId,
                     reservation.ProviderSession.ProviderSessionRecordId,
+                    diagnosticEvidence.CorrelationId,
                     request.ProviderCode,
                     request.ProviderProduct,
                     exception.Classification,
@@ -181,6 +190,13 @@ public sealed class InitiateProviderPaymentHandler
                     exception.ProviderFailureStage,
                     exception.HasCompleteErrorEnvelope,
                     exception.HasContradictoryProviderOrderEvidence,
+                    exception.ProviderStatus,
+                    exception.ProviderMessage,
+                    exception.ProviderResultCode,
+                    exception.ProviderErrorCode,
+                    exception.ProviderErrorMessage,
+                    exception.ProviderSignatureState,
+                    exception.ProviderTextVerification,
                     exception.ObservedAtUtc);
 
                 if (exception.Classification == ProviderPaymentInitiationFailureClassification.ConclusivePreDispatchUnavailable)

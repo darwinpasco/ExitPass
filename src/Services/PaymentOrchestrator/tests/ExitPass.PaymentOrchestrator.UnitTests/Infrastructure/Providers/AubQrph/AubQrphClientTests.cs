@@ -129,6 +129,8 @@ public sealed class AubQrphClientTests
             ["mch_id"] = fixture.Options.MerchantId,
             ["invoiceId"] = "1234567890123456",
             ["code_url"] = "payload",
+            ["message"] = "Provider claimed success",
+            ["err_msg"] = "This text is not authoritative",
             ["sign"] = Convert.ToBase64String(RandomNumberGenerator.GetBytes(256))
         };
         var handler = new CapturingHandler((_, _) => CapturingHandler.Xml(fixture.Codec.Serialize(fields)));
@@ -139,6 +141,13 @@ public sealed class AubQrphClientTests
 
         Assert.Equal("AUB_QRPH_INVALID_SIGNATURE", exception.Code);
         Assert.Equal(AubQrphFailureClassification.SecurityOrConfiguration, exception.Classification);
+        var diagnostic = Assert.IsType<AubQrphResponseDiagnostic>(exception.Diagnostic);
+        Assert.Equal(AubQrphSignatureState.Invalid, diagnostic.SignatureState);
+        Assert.Equal("UNVERIFIED", diagnostic.ProviderTextVerification);
+        Assert.Equal("0", diagnostic.Status);
+        Assert.Equal("0", diagnostic.ResultCode);
+        Assert.Equal("Provider claimed success", diagnostic.Message);
+        Assert.Equal("This text is not authoritative", diagnostic.ErrorMessage);
     }
 
     [Fact]
@@ -199,6 +208,159 @@ public sealed class AubQrphClientTests
 
         Assert.Equal("AUB_QRPH_HTTP_CONFIGURATION_REJECTED", exception.Code);
         Assert.Equal(AubQrphFailureClassification.SecurityOrConfiguration, exception.Classification);
+    }
+
+    [Fact]
+    public async Task CreateAsync_WhenHttpErrorContainsUnsignedBody_RetainsBoundedUnverifiedDiagnostics()
+    {
+        using var fixture = new AubQrphTestFixture();
+        var body = fixture.Codec.Serialize(new Dictionary<string, string?>
+        {
+            ["status"] = "1",
+            ["message"] = "Parent merchant do not have order authorisation",
+            ["result_code"] = "ORDER_AUTHORIZATION_MISSING",
+            ["err_code"] = "PARENT_NOT_AUTHORIZED",
+            ["err_msg"] = "Contact ops@example.test for merchant 102560004800"
+        });
+        var handler = new CapturingHandler((_, _) =>
+            CapturingHandler.Xml(body, HttpStatusCode.Unauthorized));
+
+        var exception = await Assert.ThrowsAsync<AubQrphProtocolException>(() =>
+            fixture.CreateClient(handler).CreateAsync(
+                new AubQrphCreateRequest(
+                    "EP_ORDER_0001",
+                    "Parking",
+                    5000,
+                    Guid.NewGuid().ToString("D"),
+                    DateTimeOffset.UtcNow.AddMinutes(15)),
+                CancellationToken.None));
+
+        Assert.Equal("AUB_QRPH_HTTP_CONFIGURATION_REJECTED", exception.Code);
+        var diagnostic = Assert.IsType<AubQrphResponseDiagnostic>(exception.Diagnostic);
+        Assert.Equal(401, diagnostic.HttpStatusCode);
+        Assert.Equal(AubQrphClient.CreateService, diagnostic.Operation);
+        Assert.Equal(AubQrphSignatureState.Missing, diagnostic.SignatureState);
+        Assert.Equal("UNVERIFIED", diagnostic.ProviderTextVerification);
+        Assert.Equal("1", diagnostic.Status);
+        Assert.Equal("ORDER_AUTHORIZATION_MISSING", diagnostic.ResultCode);
+        Assert.Equal("PARENT_NOT_AUTHORIZED", diagnostic.ErrorCode);
+        Assert.Equal("Parent merchant do not have order authorisation", diagnostic.Message);
+        Assert.Equal("Contact REDACTED for merchant REDACTED", diagnostic.ErrorMessage);
+    }
+
+    [Fact]
+    public async Task CreateAsync_WhenHttp200ErrorIsUnsigned_RetainsTextAsUnverifiedAndRejectsSignature()
+    {
+        using var fixture = new AubQrphTestFixture();
+        var body = fixture.Codec.Serialize(new Dictionary<string, string?>
+        {
+            ["status"] = "1",
+            ["message"] = "Request rejected",
+            ["result_code"] = "ORDER_AUTHORIZATION_MISSING",
+            ["err_code"] = "PARENT_NOT_AUTHORIZED",
+            ["err_msg"] = "Order permission is disabled"
+        });
+        var handler = new CapturingHandler((_, _) => CapturingHandler.Xml(body));
+
+        var exception = await Assert.ThrowsAsync<AubQrphProtocolException>(() =>
+            fixture.CreateClient(handler).CreateAsync(
+                new AubQrphCreateRequest(
+                    "EP_ORDER_0001",
+                    "Parking",
+                    5000,
+                    Guid.NewGuid().ToString("D"),
+                    DateTimeOffset.UtcNow.AddMinutes(15)),
+                CancellationToken.None));
+
+        Assert.Equal("AUB_QRPH_INVALID_SIGNATURE", exception.Code);
+        var diagnostic = Assert.IsType<AubQrphResponseDiagnostic>(exception.Diagnostic);
+        Assert.Equal(AubQrphSignatureState.Missing, diagnostic.SignatureState);
+        Assert.Equal("UNVERIFIED", diagnostic.ProviderTextVerification);
+        Assert.Equal("Request rejected", diagnostic.Message);
+        Assert.Equal("ORDER_AUTHORIZATION_MISSING", diagnostic.ResultCode);
+    }
+
+    [Fact]
+    public async Task CreateAsync_WhenPlatformKeyFingerprintRejectsParsedResponse_RetainsUnverifiedSafeFields()
+    {
+        using var fixture = new AubQrphTestFixture();
+        var body = fixture.SignProviderFields(new Dictionary<string, string?>
+        {
+            ["status"] = "1",
+            ["message"] = "Merchant order is not authorized",
+            ["result_code"] = "ORDER_AUTHORIZATION_MISSING",
+            ["err_code"] = "PARENT_NOT_AUTHORIZED",
+            ["err_msg"] = "Order permission is disabled"
+        });
+        using var replacementPlatformKey = RSA.Create(2048);
+        File.WriteAllText(
+            fixture.PlatformKeyPath,
+            Convert.ToBase64String(replacementPlatformKey.ExportSubjectPublicKeyInfo()));
+        var handler = new CapturingHandler((_, _) => CapturingHandler.Xml(body));
+        var earliestObservation = DateTimeOffset.UtcNow;
+
+        var exception = await Assert.ThrowsAsync<AubQrphProtocolException>(() =>
+            fixture.CreateClient(handler).CreateAsync(
+                new AubQrphCreateRequest(
+                    "EP_ORDER_0001",
+                    "Parking",
+                    5000,
+                    Guid.NewGuid().ToString("D"),
+                    DateTimeOffset.UtcNow.AddMinutes(15)),
+                CancellationToken.None));
+        var latestObservation = DateTimeOffset.UtcNow;
+
+        Assert.Equal("AUB_QRPH_PLATFORM_KEY_FINGERPRINT_MISMATCH", exception.Code);
+        var diagnostic = Assert.IsType<AubQrphResponseDiagnostic>(exception.Diagnostic);
+        Assert.Equal(AubQrphSignatureState.NotEvaluated, diagnostic.SignatureState);
+        Assert.Equal("UNVERIFIED", diagnostic.ProviderTextVerification);
+        Assert.Equal("1", diagnostic.Status);
+        Assert.Equal("Merchant order is not authorized", diagnostic.Message);
+        Assert.Equal("ORDER_AUTHORIZATION_MISSING", diagnostic.ResultCode);
+        Assert.Equal("PARENT_NOT_AUTHORIZED", diagnostic.ErrorCode);
+        Assert.Equal("CREATE_RESPONSE_SIGNATURE", diagnostic.FailureStage);
+        Assert.InRange(diagnostic.ObservedAtUtc, earliestObservation, latestObservation);
+    }
+
+    [Fact]
+    public async Task CreateAsync_WhenHttpErrorPlatformKeyCannotBeValidated_RetainsFieldsButHttpFailureRemainsAuthoritative()
+    {
+        using var fixture = new AubQrphTestFixture();
+        var body = fixture.SignProviderFields(new Dictionary<string, string?>
+        {
+            ["status"] = "1",
+            ["message"] = "Merchant order is not authorized",
+            ["result_code"] = "ORDER_AUTHORIZATION_MISSING",
+            ["err_code"] = "PARENT_NOT_AUTHORIZED",
+            ["err_msg"] = "Order permission is disabled"
+        });
+        using var replacementPlatformKey = RSA.Create(2048);
+        File.WriteAllText(
+            fixture.PlatformKeyPath,
+            Convert.ToBase64String(replacementPlatformKey.ExportSubjectPublicKeyInfo()));
+        var handler = new CapturingHandler((_, _) =>
+            CapturingHandler.Xml(body, HttpStatusCode.Unauthorized));
+
+        var exception = await Assert.ThrowsAsync<AubQrphProtocolException>(() =>
+            fixture.CreateClient(handler).CreateAsync(
+                new AubQrphCreateRequest(
+                    "EP_ORDER_0001",
+                    "Parking",
+                    5000,
+                    Guid.NewGuid().ToString("D"),
+                    DateTimeOffset.UtcNow.AddMinutes(15)),
+                CancellationToken.None));
+
+        Assert.Equal("AUB_QRPH_HTTP_CONFIGURATION_REJECTED", exception.Code);
+        var diagnostic = Assert.IsType<AubQrphResponseDiagnostic>(exception.Diagnostic);
+        Assert.Equal(401, diagnostic.HttpStatusCode);
+        Assert.Equal(AubQrphSignatureState.NotEvaluated, diagnostic.SignatureState);
+        Assert.Equal("UNVERIFIED", diagnostic.ProviderTextVerification);
+        Assert.Equal("1", diagnostic.Status);
+        Assert.Equal("Merchant order is not authorized", diagnostic.Message);
+        Assert.Equal("ORDER_AUTHORIZATION_MISSING", diagnostic.ResultCode);
+        Assert.Equal("PARENT_NOT_AUTHORIZED", diagnostic.ErrorCode);
+        Assert.Equal("AUB_QRPH_HTTP_CONFIGURATION_REJECTED", diagnostic.InternalDiagnosticCode);
     }
 
     [Theory]
@@ -263,6 +425,11 @@ public sealed class AubQrphClientTests
             CancellationToken.None));
 
         Assert.Equal("AUB_QRPH_ORDER_MISMATCH", exception.Code);
+        var diagnostic = Assert.IsType<AubQrphResponseDiagnostic>(exception.Diagnostic);
+        Assert.Equal(AubQrphSignatureState.Verified, diagnostic.SignatureState);
+        Assert.Equal("VERIFIED", diagnostic.ProviderTextVerification);
+        Assert.Equal(AubQrphClient.QueryService, diagnostic.Operation);
+        Assert.Equal("INQUIRY_RESPONSE_VALIDATION", diagnostic.FailureStage);
     }
 
     [Fact]
