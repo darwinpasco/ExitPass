@@ -1075,6 +1075,14 @@ public sealed class WebPayPaymentIntentHandlerTests
         };
         fixture.ProviderSessions.LatestProviderSessionByParking = durableSecondary;
         fixture.ProviderSessions.LatestProviderSessionByPaymentAttempt = durableSecondary;
+        fixture.CentralPms.PaymentAttemptStatusResult =
+            CentralPmsWebPayResult<CentralPmsWebPayPaymentAttemptStatus>.Success(
+                requestedStatus with
+                {
+                    PaymentAttemptId = replacementAttemptId,
+                    PaymentProvider = "AUB",
+                    PaymentStatus = "REQUESTED"
+                });
 
         var replay = await fixture.Sut.HandleAsync(DefaultRequest("QRPH"), CancellationToken.None);
 
@@ -1082,8 +1090,107 @@ public sealed class WebPayPaymentIntentHandlerTests
         Assert.Equal("AUB", replay.Response!.SelectedProviderCode);
         Assert.Equal(replacementAttemptId, replay.Response.PaymentAttemptId);
         Assert.Equal(1, fixture.Handoff.InitiateCallCount);
-        Assert.Equal(2, fixture.CentralPms.CreatePaymentAttemptCallCount);
+        Assert.Equal(1, fixture.CentralPms.CreatePaymentAttemptCallCount);
         Assert.Equal(0, fixture.CentralPms.FinalizePaymentAttemptCallCount);
+    }
+
+    [Fact]
+    public async Task WebPayPaymentIntent_StatutoryFallbackReplay_ReusesDistinctAubAttemptOnFrozenSnapshot()
+    {
+        var fixture = CreateFixture("QRPH", "PAYMONGO", "AUB");
+        var replacementAttemptId = Guid.Parse("88888888-8888-8888-8888-888888888888");
+        var refreshedTariffSnapshotId = Guid.Parse("99999999-9999-9999-9999-999999999998");
+        var baseParking = Assert.IsType<CentralPmsResolvedParking>(fixture.CentralPms.ResolveResult.Value);
+        var originalStatutoryParking = AppliedStatutoryParking(
+            baseParking,
+            TariffSnapshotId,
+            Guid.Parse("10101010-1010-4010-8010-101010101010"));
+        var frozenReplacementParking = AppliedStatutoryParking(
+            baseParking,
+            refreshedTariffSnapshotId,
+            Guid.Parse("20202020-2020-4020-8020-202020202020"));
+        fixture.CentralPms.EnqueueResolveResult(
+            CentralPmsWebPayResult<CentralPmsResolvedParking>.Success(originalStatutoryParking));
+        fixture.CentralPms.EnqueueResolveResult(
+            CentralPmsWebPayResult<CentralPmsResolvedParking>.Success(frozenReplacementParking));
+        fixture.ProviderSessions.LatestProviderSessionByParking =
+            VerifiedCreateRejectedProviderSession("PAYMONGO", "AUB") with
+            {
+                PaymentAttemptId = PaymentAttemptId,
+                AmountMinorUnits = 10000
+            };
+        var primaryStatus = Assert.IsType<CentralPmsWebPayPaymentAttemptStatus>(
+            fixture.CentralPms.PaymentAttemptStatusResult.Value);
+        fixture.CentralPms.PaymentAttemptStatusResult =
+            CentralPmsWebPayResult<CentralPmsWebPayPaymentAttemptStatus>.Success(
+                primaryStatus with { AmountMinorUnits = 10000 });
+        fixture.CentralPms.EnqueueCreateAttemptResult(
+            CentralPmsWebPayResult<CentralPmsPaymentAttempt>.Success(
+                new CentralPmsPaymentAttempt(
+                    replacementAttemptId,
+                    "REQUESTED",
+                    "AUB_QRPH",
+                    WasReused: false)));
+
+        var initial = await fixture.Sut.HandleAsync(
+            DefaultStatutoryPaymentRequest("QRPH"),
+            CancellationToken.None);
+
+        Assert.True(initial.Succeeded);
+        Assert.Equal(replacementAttemptId, initial.Response!.PaymentAttemptId);
+        Assert.Equal(refreshedTariffSnapshotId, initial.Response.TariffSnapshotId);
+        Assert.Equal(1, fixture.CentralPms.FinalizePaymentAttemptCallCount);
+        Assert.Equal(1, fixture.CentralPms.CreatePaymentAttemptCallCount);
+        Assert.Equal(1, fixture.Handoff.InitiateCallCount);
+
+        var durableSecondary = VerifiedCreateRejectedProviderSession("PAYMONGO", "AUB") with
+        {
+            PaymentAttemptId = replacementAttemptId,
+            ProviderCode = "AUB",
+            ProviderProduct = ProviderProductCode.AubQrPh,
+            ProviderSessionId = "1234567890123456",
+            ProviderReference = "AUB-TXN-FROZEN-1",
+            SessionStatus = "PENDING",
+            RedirectUrl = null,
+            QrPayload = "000201010212frozen-statutory-qr",
+            QrImageUrl = "https://aub.test/qr/frozen-statutory",
+            ExpiresAtUtc = DateTimeOffset.UtcNow.AddMinutes(15),
+            MerchantProfileCode = "AUB_DEV",
+            MerchantOrderReference = "EP_FROZEN_STATUTORY_0001",
+            FallbackProviderCode = null,
+            DispatchState = "DISPATCH_CONFIRMED",
+            ResponsePayloadJson = "{}",
+            AmountMinorUnits = 10000,
+            CurrencyCode = "PHP"
+        };
+        fixture.ProviderSessions.LatestProviderSessionByParking = durableSecondary;
+        fixture.ProviderSessions.LatestProviderSessionByPaymentAttempt = durableSecondary;
+        fixture.CentralPms.ResolveResult =
+            CentralPmsWebPayResult<CentralPmsResolvedParking>.Success(frozenReplacementParking);
+        fixture.CentralPms.PaymentAttemptStatusResult =
+            CentralPmsWebPayResult<CentralPmsWebPayPaymentAttemptStatus>.Success(
+                primaryStatus with
+                {
+                    PaymentAttemptId = replacementAttemptId,
+                    TariffSnapshotId = refreshedTariffSnapshotId,
+                    AmountMinorUnits = 10000,
+                    PaymentProvider = "AUB",
+                    PaymentStatus = "REQUESTED"
+                });
+
+        var replay = await fixture.Sut.HandleAsync(
+            DefaultStatutoryPaymentRequest("QRPH"),
+            CancellationToken.None);
+
+        Assert.True(replay.Succeeded);
+        Assert.Equal(replacementAttemptId, replay.Response!.PaymentAttemptId);
+        Assert.Equal(refreshedTariffSnapshotId, replay.Response.TariffSnapshotId);
+        Assert.Equal("AUB", replay.Response.SelectedProviderCode);
+        Assert.Equal("PERSISTED_PROVIDER_SESSION_REUSED", replay.Response.RoutingReason);
+        Assert.Equal("000201010212frozen-statutory-qr", replay.Response.Handoff.QrPayload);
+        Assert.Equal(1, fixture.CentralPms.FinalizePaymentAttemptCallCount);
+        Assert.Equal(1, fixture.CentralPms.CreatePaymentAttemptCallCount);
+        Assert.Equal(1, fixture.Handoff.InitiateCallCount);
     }
 
     private static string ResolveExpectedRail(string provider) =>
@@ -1170,7 +1277,7 @@ public sealed class WebPayPaymentIntentHandlerTests
     }
 
     [Fact]
-    public async Task WebPayPaymentIntent_WhenCentralCreatesDifferentAttemptWhilePreviousHandoffIsCollectible_BlocksProviderDispatch()
+    public async Task WebPayPaymentIntent_WhenPersistedCollectibleHandoffDoesNotMatchCentralAttempt_BlocksProviderDispatch()
     {
         var fixture = CreateFixture("QRPH", "PAYMONGO", "AUB");
         fixture.ProviderSessions.LatestProviderSessionByParking = TerminalProviderSession(
@@ -1188,7 +1295,8 @@ public sealed class WebPayPaymentIntentHandlerTests
         Assert.False(result.Succeeded);
         Assert.Equal(409, result.Error!.StatusCode);
         Assert.Equal("PAYMENT_PROVIDER_HANDOFF_RECONCILIATION_REQUIRED", result.Error.ErrorCode);
-        Assert.True(fixture.CreatePaymentAttemptWasCalled);
+        Assert.Equal(1, fixture.CentralPms.GetPaymentAttemptStatusCallCount);
+        Assert.False(fixture.CreatePaymentAttemptWasCalled);
         Assert.Equal(0, fixture.Handoff.InitiateCallCount);
         Assert.Null(fixture.CapturedInitiateRequest);
     }

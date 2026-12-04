@@ -203,6 +203,16 @@ public sealed class WebPayPaymentIntentHandler
         route = durableRoute.Route
             ?? throw new InvalidOperationException("Durable provider routing returned no route and no error.");
         var durableFallbackRecovery = durableRoute.FallbackRecovery;
+        if (durableRoute.ReusableProviderSession is { } reusableProviderSession)
+        {
+            return await BuildPersistedProviderSessionReplayAsync(
+                reusableProviderSession,
+                payableBasis,
+                paymentMethod,
+                route,
+                correlationId,
+                cancellationToken);
+        }
 
         var availableRoute = ApplyConclusivePreDispatchFallback(
             route,
@@ -1281,6 +1291,89 @@ public sealed class WebPayPaymentIntentHandler
             SelectedProviderCode: primaryProvider,
             FallbackProviderCode: secondaryProvider);
 
+    private async Task<WebPayPaymentIntentResult> BuildPersistedProviderSessionReplayAsync(
+        ProviderSessionRecord providerSession,
+        CentralPmsResolvedParking resolvedParking,
+        string paymentMethod,
+        ResolvePaymentProviderRouteResponse route,
+        Guid correlationId,
+        CancellationToken cancellationToken)
+    {
+        string expectedProviderProduct;
+        try
+        {
+            expectedProviderProduct = _providerProductResolver.ResolveProviderProduct(
+                providerSession.ProviderCode,
+                paymentMethod);
+        }
+        catch (InvalidOperationException exception)
+        {
+            return WebPayPaymentIntentResult.Failure(BuildProviderConfigurationError(
+                exception,
+                resolvedParking,
+                paymentMethod,
+                providerSession.ProviderCode,
+                providerSession.FallbackProviderCode,
+                providerSession.ProviderProduct,
+                correlationId));
+        }
+
+        var statusResult = await _centralPmsClient.GetPaymentAttemptStatusAsync(
+            providerSession.PaymentAttemptId,
+            correlationId,
+            cancellationToken);
+        if (!statusResult.Succeeded || statusResult.Value is null)
+        {
+            return WebPayPaymentIntentResult.Failure(MapCentralPmsError(statusResult.Error, correlationId));
+        }
+
+        if (!string.Equals(
+                providerSession.ProviderProduct,
+                expectedProviderProduct,
+                StringComparison.OrdinalIgnoreCase) ||
+            !MatchesReusableProviderSessionAttempt(
+                statusResult.Value,
+                providerSession,
+                resolvedParking,
+                paymentMethod))
+        {
+            return WebPayPaymentIntentResult.Failure(BuildProviderReconciliationError(
+                providerSession,
+                resolvedParking,
+                paymentMethod,
+                resolvedParking.NetPayableMinorUnits!.Value,
+                resolvedParking.Currency!,
+                correlationId));
+        }
+
+        return BuildReusableProviderSessionResult(
+            providerSession,
+            resolvedParking,
+            paymentMethod,
+            route,
+            correlationId);
+    }
+
+    private static bool MatchesReusableProviderSessionAttempt(
+        CentralPmsWebPayPaymentAttemptStatus status,
+        ProviderSessionRecord providerSession,
+        CentralPmsResolvedParking parking,
+        string paymentMethod) =>
+        string.Equals(status.PaymentStatus, CentralRequestedStatus, StringComparison.OrdinalIgnoreCase) &&
+        status.PaymentAttemptId == providerSession.PaymentAttemptId &&
+        status.ParkingSessionId == parking.ParkingSessionId &&
+        status.TariffSnapshotId == parking.TariffSnapshotId &&
+        status.AmountMinorUnits == parking.NetPayableMinorUnits &&
+        providerSession.AmountMinorUnits == parking.NetPayableMinorUnits &&
+        string.Equals(status.Currency, parking.Currency, StringComparison.OrdinalIgnoreCase) &&
+        string.Equals(providerSession.CurrencyCode, parking.Currency, StringComparison.OrdinalIgnoreCase) &&
+        string.Equals(status.PaymentMethod, paymentMethod, StringComparison.OrdinalIgnoreCase) &&
+        string.Equals(status.PaymentProvider, providerSession.ProviderCode, StringComparison.OrdinalIgnoreCase) &&
+        (!parking.SiteGroupId.HasValue || status.SiteGroupId == parking.SiteGroupId.Value) &&
+        (!parking.SiteId.HasValue || status.SiteId == parking.SiteId.Value) &&
+        SameOptionalIdentifier(status.TicketReference, parking.TicketReference) &&
+        SameOptionalIdentifier(status.PlateNumber, parking.PlateNumber);
+
     private async Task<WebPayPaymentIntentResult?> TryBuildExistingProviderSessionResultAsync(
         CentralPmsPaymentAttempt attempt,
         CentralPmsResolvedParking resolvedParking,
@@ -1345,9 +1438,24 @@ public sealed class WebPayPaymentIntentHandler
                 FallbackProviderCode: route.FallbackProviderCode));
         }
 
+        return BuildReusableProviderSessionResult(
+            providerSession,
+            resolvedParking,
+            paymentMethod,
+            route,
+            correlationId);
+    }
+
+    private WebPayPaymentIntentResult BuildReusableProviderSessionResult(
+        ProviderSessionRecord providerSession,
+        CentralPmsResolvedParking resolvedParking,
+        string paymentMethod,
+        ResolvePaymentProviderRouteResponse route,
+        Guid correlationId)
+    {
         _logger.LogInformation(
             "Reusing existing provider session for WebPay payment intent replay. PaymentAttemptId {PaymentAttemptId}, ProviderCode {ProviderCode}, ProviderProduct {ProviderProduct}, ProviderSessionStatus {ProviderSessionStatus}, CorrelationId {CorrelationId}",
-            attempt.PaymentAttemptId,
+            providerSession.PaymentAttemptId,
             providerSession.ProviderCode,
             providerSession.ProviderProduct,
             providerSession.SessionStatus,
@@ -1365,10 +1473,10 @@ public sealed class WebPayPaymentIntentHandler
             providerSession,
             persistedRoute.SelectedProviderCode ?? string.Empty,
             providerSession.ProviderProduct,
-            attempt.PaymentAttemptId);
+            providerSession.PaymentAttemptId);
 
         return WebPayPaymentIntentResult.Success(BuildPaymentIntentResponse(
-            attempt.PaymentAttemptId,
+            providerSession.PaymentAttemptId,
             resolvedParking,
             paymentMethod,
             persistedRoute,
@@ -2306,10 +2414,7 @@ public sealed class WebPayPaymentIntentHandler
         {
             if (IsReusableProviderSession(previous))
             {
-                // Let Central PMS identify whether this is the same active attempt so the established
-                // resume path can return the persisted handoff. A post-attempt guard below still blocks
-                // dispatch if Central PMS were to create a different attempt while this path is collectible.
-                return ProviderRouteResolution.Success(route);
+                return ProviderRouteResolution.Success(route, reusableProviderSession: previous);
             }
 
             return ProviderRouteResolution.Failure(BuildProviderReconciliationError(
@@ -2886,15 +2991,17 @@ public sealed class WebPayPaymentIntentHandler
     private sealed record ProviderRouteResolution(
         ResolvePaymentProviderRouteResponse? Route,
         WebPayPaymentIntentError? Error,
-        DurableFallbackRecovery? FallbackRecovery)
+        DurableFallbackRecovery? FallbackRecovery,
+        ProviderSessionRecord? ReusableProviderSession)
     {
         public static ProviderRouteResolution Success(
             ResolvePaymentProviderRouteResponse route,
-            DurableFallbackRecovery? fallbackRecovery = null) =>
-            new(route, null, fallbackRecovery);
+            DurableFallbackRecovery? fallbackRecovery = null,
+            ProviderSessionRecord? reusableProviderSession = null) =>
+            new(route, null, fallbackRecovery, reusableProviderSession);
 
         public static ProviderRouteResolution Failure(WebPayPaymentIntentError error) =>
-            new(null, error, null);
+            new(null, error, null, null);
     }
 
     private sealed record DurableFallbackRecovery(ProviderSessionRecord PrimaryProviderSession);
