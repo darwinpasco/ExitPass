@@ -284,7 +284,7 @@ BEGIN
     LIMIT 1;
 
     IF v_payment_rail_id IS NULL
-       AND p_payment_provider_code <> 'AUB_QRPH' THEN
+       AND p_payment_provider_code IS DISTINCT FROM 'AUB_QRPH' THEN
         SELECT pr.payment_rail_id, pr.provider_code
         INTO v_payment_rail_id, v_resolved_payment_provider_code
         FROM payments.payment_rails AS pr
