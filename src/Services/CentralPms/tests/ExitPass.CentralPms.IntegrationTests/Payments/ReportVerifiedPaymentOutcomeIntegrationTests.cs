@@ -353,7 +353,7 @@ public sealed class ReportVerifiedPaymentOutcomeIntegrationTests
     }
 
     /// <summary>
-    /// Verifies that a provider-neutral report carrying AUB success evidence finalizes the attempt and issues exit authorization.
+    /// Verifies that a provider-neutral report carrying AUB success evidence preserves the AUB rail and is replay-idempotent.
     /// </summary>
     [Fact]
     public async Task CentralPms_WhenVerifiedAubSuccessReported_FinalizesPaymentAndIssuesExitAuthorization()
@@ -372,18 +372,24 @@ public sealed class ReportVerifiedPaymentOutcomeIntegrationTests
                 ConnectionString,
                 context,
                 $"idem-create-aub-{Guid.NewGuid():N}",
-                "aub-outcome-test");
+                "aub-outcome-test",
+                paymentProviderCode: "AUB_QRPH");
+
+            Assert.Equal("AUB_QRPH", created.PaymentProviderCode);
 
             using var client = CreateClient();
 
+            var providerReference = $"aub-ref-{Guid.NewGuid():N}";
+            var request = BuildOutcomeRequest(
+                created.PaymentAttemptId,
+                context.ParkingSessionId,
+                providerReference,
+                providerStatus: "SUCCESS",
+                finalAttemptStatus: "CONFIRMED");
+
             var response = await PostReportVerifiedPaymentOutcomeAsync(
                 client,
-                request: BuildOutcomeRequest(
-                    created.PaymentAttemptId,
-                    context.ParkingSessionId,
-                    providerReference: $"aub-ref-{Guid.NewGuid():N}",
-                    providerStatus: "SUCCESS",
-                    finalAttemptStatus: "CONFIRMED"),
+                request,
                 includeCorrelationId: true,
                 correlationId: context.CorrelationId,
                 includeIdempotencyKey: true,
@@ -391,14 +397,48 @@ public sealed class ReportVerifiedPaymentOutcomeIntegrationTests
 
             var body = await response.Content.ReadFromJsonAsync<ReportVerifiedPaymentOutcomeResponse>();
 
+            var replayResponse = await PostReportVerifiedPaymentOutcomeAsync(
+                client,
+                request,
+                includeCorrelationId: true,
+                correlationId: context.CorrelationId,
+                includeIdempotencyKey: true,
+                idempotencyKey: $"idem-aub-success-replay-{Guid.NewGuid():N}");
+
+            var replayBody = await replayResponse.Content.ReadFromJsonAsync<ReportVerifiedPaymentOutcomeResponse>();
+
             Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+            Assert.Equal(HttpStatusCode.OK, replayResponse.StatusCode);
             Assert.NotNull(body);
+            Assert.NotNull(replayBody);
             Assert.Equal(created.PaymentAttemptId, body!.PaymentAttemptId);
             Assert.Equal("CONFIRMED", body.AttemptStatus);
             Assert.NotEqual(Guid.Empty, body.PaymentConfirmationId);
             Assert.NotNull(body.ExitAuthorizationId);
             Assert.Equal("ISSUED", body.AuthorizationStatus);
             Assert.False(string.IsNullOrWhiteSpace(body.AuthorizationToken));
+
+            Assert.Equal(body.PaymentConfirmationId, replayBody!.PaymentConfirmationId);
+            Assert.Equal(body.ExitAuthorizationId, replayBody.ExitAuthorizationId);
+            Assert.Equal("CONFIRMED", replayBody.AttemptStatus);
+            Assert.Equal("ISSUED", replayBody.AuthorizationStatus);
+
+            var persistedAttempt = await PaymentRoutineTestHelper.GetPaymentAttemptAsync(
+                ConnectionString,
+                created.PaymentAttemptId);
+            var confirmationCount = await PaymentRoutineTestHelper.CountPaymentConfirmationsAsync(
+                ConnectionString,
+                created.PaymentAttemptId);
+            var issuedAuthorizationCount = await PaymentRoutineTestHelper.CountExitAuthorizationsAsync(
+                ConnectionString,
+                context.ParkingSessionId,
+                issuedOnly: true);
+
+            Assert.NotNull(persistedAttempt);
+            Assert.Equal("AUB_QRPH", persistedAttempt!.PaymentProviderCode);
+            Assert.Equal("CONFIRMED", persistedAttempt.AttemptStatus);
+            Assert.Equal(1, confirmationCount);
+            Assert.Equal(1, issuedAuthorizationCount);
         }
         finally
         {
@@ -426,7 +466,10 @@ public sealed class ReportVerifiedPaymentOutcomeIntegrationTests
                 ConnectionString,
                 context,
                 $"idem-create-aub-failed-{Guid.NewGuid():N}",
-                "aub-outcome-test");
+                "aub-outcome-test",
+                paymentProviderCode: "AUB_QRPH");
+
+            Assert.Equal("AUB_QRPH", created.PaymentProviderCode);
 
             using var client = CreateClient();
 

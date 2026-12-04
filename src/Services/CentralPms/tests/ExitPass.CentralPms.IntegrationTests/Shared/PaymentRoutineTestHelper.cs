@@ -31,6 +31,8 @@ public static class PaymentRoutineTestHelper
     /// <param name="context">Per-test canonical data context.</param>
     /// <param name="idempotencyKey">Idempotency key used for the attempt creation call.</param>
     /// <param name="requestedBy">Audit actor string for the DB routine call.</param>
+    /// <param name="tariffSnapshotId">Optional tariff-snapshot override; defaults to the seeded test context.</param>
+    /// <param name="paymentProviderCode">Payment rail bound to the created attempt; defaults to the legacy GCASH test rail.</param>
     /// <returns>
     /// The authoritative result returned by <c>core.create_or_reuse_payment_attempt(...)</c>.
     /// </returns>
@@ -39,7 +41,8 @@ public static class PaymentRoutineTestHelper
         PaymentTestContext context,
         string idempotencyKey,
         string requestedBy,
-        Guid? tariffSnapshotId = null)
+        Guid? tariffSnapshotId = null,
+        string paymentProviderCode = "GCASH")
     {
         const string sql = """
             SELECT
@@ -69,7 +72,7 @@ public static class PaymentRoutineTestHelper
 
         command.Parameters.AddWithValue("p_parking_session_id", context.ParkingSessionId);
         command.Parameters.AddWithValue("p_tariff_snapshot_id", tariffSnapshotId ?? context.TariffSnapshotId);
-        command.Parameters.AddWithValue("p_payment_provider_code", "GCASH");
+        command.Parameters.AddWithValue("p_payment_provider_code", paymentProviderCode);
         command.Parameters.AddWithValue("p_idempotency_key", idempotencyKey);
         command.Parameters.AddWithValue("p_requested_by", requestedBy);
         command.Parameters.AddWithValue("p_correlation_id", context.CorrelationId);
