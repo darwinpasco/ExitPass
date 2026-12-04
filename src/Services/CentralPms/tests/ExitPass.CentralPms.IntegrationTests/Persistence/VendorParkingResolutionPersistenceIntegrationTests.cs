@@ -569,6 +569,60 @@ public sealed class VendorParkingResolutionPersistenceIntegrationTests
     [InlineData("PENDING_PROVIDER", false)]
     [InlineData("PENDING_FINALIZATION", false)]
     [InlineData("CONFIRMED", true)]
+    public async Task PersistLiveResolution_WhenConsumedStatutoryBasisHasActiveOrConfirmedAttempt_ReusesFrozenBasis(
+        string attemptStatus,
+        bool isFinalized)
+    {
+        var persistence = CreatePersistence();
+        var fixture = CreateFixture(
+            $"LIVE-STATUTORY-FROZEN-{attemptStatus}",
+            DateTimeOffset.UtcNow.AddMinutes(10),
+            plateOnly: true);
+        var initial = await persistence.PersistAsync(
+            Request(
+                fixture,
+                Guid.NewGuid(),
+                Guid.NewGuid(),
+                DateTimeOffset.UtcNow.AddMinutes(10),
+                VendorParkingTariffOrigin.LiveVendor,
+                tariffVersionReference: "1",
+                amount: 500m),
+            CancellationToken.None);
+        var appliedTariffSnapshotId = await InsertAppliedStatutoryPayableBasisAsync(
+            initial.ParkingSession.ParkingSessionId,
+            initial.TariffSnapshot.TariffSnapshotId,
+            Guid.NewGuid());
+        await InsertPaymentAttemptAsync(
+            initial.ParkingSession.ParkingSessionId,
+            appliedTariffSnapshotId,
+            attemptStatus,
+            isFinalized);
+
+        var result = await persistence.PersistAsync(
+            Request(
+                fixture,
+                Guid.NewGuid(),
+                Guid.NewGuid(),
+                DateTimeOffset.UtcNow.AddMinutes(10),
+                VendorParkingTariffOrigin.LiveVendor,
+                tariffVersionReference: "1",
+                amount: 530m,
+                referencesAlreadyExist: true),
+            CancellationToken.None);
+
+        result.TariffSnapshotWasReused.Should().BeTrue();
+        result.TariffSnapshot.TariffSnapshotId.Should().Be(appliedTariffSnapshotId);
+        result.TariffSnapshot.GrossAmount.Should().Be(500m);
+        result.TariffSnapshot.NetPayable.Should().Be(0m);
+        var state = await ReadAppliedStatutoryRevisionStateAsync(initial.ParkingSession.ParkingSessionId);
+        state.TotalTariffSnapshots.Should().Be(2);
+        state.ActiveTariffSnapshots.Should().Be(0);
+        state.PaymentAttempts.Should().Be(1);
+        state.CurrentGrossMinorUnits.Should().Be(50000);
+        state.RecalculationHistoryCount.Should().Be(0);
+    }
+
+    [Theory]
     [InlineData("EXPIRED", true)]
     [InlineData("CANCELLED", true)]
     [InlineData("FAILED", false)]
