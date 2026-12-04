@@ -1,5 +1,6 @@
 using System.Net;
 using System.Text.Json;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using ExitPass.PaymentOrchestrator.Application.Abstractions.Integrations;
 using ExitPass.PaymentOrchestrator.Application.Abstractions.Persistence;
@@ -494,9 +495,54 @@ public sealed class InitiateProviderPaymentHandlerTests
         Assert.DoesNotContain("provider detail", persisted.ResponsePayloadJson, StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain("Authorization", persisted.ResponsePayloadJson, StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain("Basic", persisted.ResponsePayloadJson, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("sk_test_review_fixture_credential", persisted.ResponsePayloadJson, StringComparison.Ordinal);
+        Assert.DoesNotContain("cs_nested_review_fixture", persisted.ResponsePayloadJson, StringComparison.Ordinal);
+        Assert.DoesNotContain("pi_nested_review_fixture", persisted.ResponsePayloadJson, StringComparison.Ordinal);
         Assert.Equal(1, repository.DiagnosticOnlyCallCount);
         Assert.Equal(0, repository.RejectedAfterDispatchCallCount);
         Assert.Equal(0, repository.FailedBeforeDispatchCallCount);
+        Assert.Equal(0, repository.CompleteCallCount);
+    }
+
+    [Fact]
+    public async Task HandleAsync_WhenAdapterSuppliesCredentialLikeDiagnostics_DoesNotLogOrPersistThem()
+    {
+        const string credentialLikeToken = "sk_test_review_fixture_credential";
+        var adapter = new CapturingPaymentProviderAdapter
+        {
+            InitiationFailure = new ProviderPaymentInitiationException(
+                credentialLikeToken,
+                $"A provider rejected the request with {credentialLikeToken}.",
+                ProviderPaymentInitiationFailureClassification.SecurityOrConfiguration,
+                providerDiagnosticCode: credentialLikeToken,
+                providerFailureStage: credentialLikeToken,
+                providerHttpStatusCode: (int)HttpStatusCode.Unauthorized,
+                providerReasonCode: credentialLikeToken,
+                providerOperation: credentialLikeToken,
+                hasCompleteErrorEnvelope: false,
+                hasContradictoryProviderOrderEvidence: false)
+        };
+        var repository = new InMemoryProviderSessionRepository();
+        var logger = new CapturingLogger<InitiateProviderPaymentHandler>();
+        var handler = new InitiateProviderPaymentHandler(
+            logger,
+            new FakePaymentProviderRegistry(adapter),
+            repository);
+
+        var exception = await Assert.ThrowsAsync<ProviderSessionInitiationPendingException>(
+            () => handler.HandleAsync(DefaultRequest(), CancellationToken.None));
+
+        Assert.Equal("PAYMENT_PROVIDER_HANDOFF_REJECTED", exception.ErrorCode);
+        Assert.Equal(
+            ProviderPaymentInitiationFailureClassification.SecurityOrConfiguration,
+            exception.FailureClassification);
+        var persisted = Assert.Single(repository.Records);
+        Assert.DoesNotContain(credentialLikeToken, persisted.ResponsePayloadJson, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain(
+            logger.Messages,
+            message => message.Contains(credentialLikeToken, StringComparison.OrdinalIgnoreCase));
+        Assert.Equal(1, repository.DiagnosticOnlyCallCount);
+        Assert.Equal(0, repository.RejectedAfterDispatchCallCount);
         Assert.Equal(0, repository.CompleteCallCount);
     }
 
@@ -822,6 +868,32 @@ public sealed class InitiateProviderPaymentHandlerTests
         {
             """{ "errors": [ { "code": "api_key_not_found\r\nAuthorization=Basic credential" } ] }""",
             "PAYMONGO_INVALID_ERROR_ENVELOPE"
+        };
+        yield return new object[]
+        {
+            """{ "errors": [ { "code": "sk_test_review_fixture_credential" } ] }""",
+            "PAYMONGO_INVALID_ERROR_ENVELOPE"
+        };
+        yield return new object[]
+        {
+            """
+            {
+              "errors": [
+                {
+                  "code": "api_key_not_found",
+                  "data": {
+                    "id": "cs_nested_review_fixture",
+                    "type": "checkout_session",
+                    "attributes": {
+                      "checkout_url": "https://checkout.paymongo.com/nested-review-fixture",
+                      "payment_intent": { "id": "pi_nested_review_fixture" }
+                    }
+                  }
+                }
+              ]
+            }
+            """,
+            "PAYMONGO_CONTRADICTORY_ORDER_EVIDENCE"
         };
     }
 
@@ -1205,6 +1277,23 @@ public sealed class InitiateProviderPaymentHandlerTests
                 Content = new StringContent(_responseJson)
             });
         }
+    }
+
+    private sealed class CapturingLogger<T> : ILogger<T>
+    {
+        public List<string> Messages { get; } = new();
+
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+
+        public bool IsEnabled(LogLevel logLevel) => true;
+
+        public void Log<TState>(
+            LogLevel logLevel,
+            EventId eventId,
+            TState state,
+            Exception? exception,
+            Func<TState, Exception?, string> formatter) =>
+            Messages.Add(formatter(state, exception));
     }
 
     private sealed class SequencedAubHandler : HttpMessageHandler

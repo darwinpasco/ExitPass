@@ -1221,27 +1221,7 @@ public sealed class ProviderSessionRepository : IProviderSessionRepository
     }
 
     private static string? OptionalSafeToken(string? value, int maximumLength)
-    {
-        if (string.IsNullOrEmpty(value) ||
-            value.Length > maximumLength ||
-            !string.Equals(value, value.Trim(), StringComparison.Ordinal))
-        {
-            return null;
-        }
-
-        foreach (var character in value)
-        {
-            if (!((character is >= 'a' and <= 'z') ||
-                  (character is >= 'A' and <= 'Z') ||
-                  (character is >= '0' and <= '9') ||
-                  character is '_' or '-' or '.'))
-            {
-                return null;
-            }
-        }
-
-        return value;
-    }
+        => ProviderDiagnosticTokenSafety.OptionalSafeToken(value, maximumLength);
 
     private static long? ReadAmountMinorUnits(NpgsqlDataReader reader)
     {

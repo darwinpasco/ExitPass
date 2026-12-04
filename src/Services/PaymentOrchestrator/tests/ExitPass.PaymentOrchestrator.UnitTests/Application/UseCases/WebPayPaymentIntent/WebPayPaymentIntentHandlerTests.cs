@@ -2145,6 +2145,32 @@ public sealed class WebPayPaymentIntentHandlerTests
             """,
             "PAYMONGO_CONTRADICTORY_ORDER_EVIDENCE"
         };
+        yield return new object[]
+        {
+            """{ "errors": [ { "code": "sk_test_review_fixture_credential" } ] }""",
+            "PAYMONGO_INVALID_ERROR_ENVELOPE"
+        };
+        yield return new object[]
+        {
+            """
+            {
+              "errors": [
+                {
+                  "code": "api_key_not_found",
+                  "data": {
+                    "id": "cs_nested_review_fixture",
+                    "type": "checkout_session",
+                    "attributes": {
+                      "checkout_url": "https://checkout.paymongo.com/nested-review-fixture",
+                      "payment_intent": { "id": "pi_nested_review_fixture" }
+                    }
+                  }
+                }
+              ]
+            }
+            """,
+            "PAYMONGO_CONTRADICTORY_ORDER_EVIDENCE"
+        };
     }
 
     private static async Task<ProviderPaymentInitiationException> CapturePayMongoCreateFailureAsync(

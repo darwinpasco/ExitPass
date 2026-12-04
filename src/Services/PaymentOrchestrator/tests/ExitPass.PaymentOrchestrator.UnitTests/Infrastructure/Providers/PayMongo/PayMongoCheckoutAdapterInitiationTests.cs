@@ -196,6 +196,45 @@ public sealed class PayMongoCheckoutAdapterInitiationTests
     }
 
     [Fact]
+    public async Task CreatePaymentSessionAsync_WhenNestedErrorCarriesCheckoutEvidence_RefusesVerifiedRejection()
+    {
+        var adapter = CreateAdapter(new RespondingHandler(new HttpResponseMessage(HttpStatusCode.Unauthorized)
+        {
+            Content = new StringContent("""
+                {
+                  "errors": [
+                    {
+                      "code": "api_key_not_found",
+                      "data": {
+                        "id": "cs_nested_review_fixture",
+                        "type": "checkout_session",
+                        "attributes": {
+                          "checkout_url": "https://checkout.paymongo.com/nested-review-fixture",
+                          "payment_intent": { "id": "pi_nested_review_fixture" }
+                        }
+                      }
+                    }
+                  ]
+                }
+                """)
+        }));
+
+        var exception = await Assert.ThrowsAsync<ProviderPaymentInitiationException>(() =>
+            adapter.CreatePaymentSessionAsync(CreateCommand(), CancellationToken.None));
+
+        Assert.Equal(
+            ProviderPaymentInitiationFailureClassification.SecurityOrConfiguration,
+            exception.Classification);
+        Assert.Equal("PAYMONGO_REQUEST_REJECTED", exception.ErrorCode);
+        Assert.Equal("PAYMONGO_CONTRADICTORY_ORDER_EVIDENCE", exception.ProviderDiagnosticCode);
+        Assert.Equal("api_key_not_found", exception.ProviderReasonCode);
+        Assert.True(exception.HasCompleteErrorEnvelope);
+        Assert.True(exception.HasContradictoryProviderOrderEvidence);
+        Assert.DoesNotContain("cs_nested_review_fixture", exception.ToString(), StringComparison.Ordinal);
+        Assert.DoesNotContain("pi_nested_review_fixture", exception.ToString(), StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task CreatePaymentSessionAsync_WhenReasonCodeIsUnsafe_DoesNotExposeIt()
     {
         const string unsafeCode = "api_key_not_found/credential-like-value";
@@ -212,6 +251,32 @@ public sealed class PayMongoCheckoutAdapterInitiationTests
         Assert.Equal("PAYMONGO_INVALID_ERROR_ENVELOPE", exception.ProviderDiagnosticCode);
         Assert.Null(exception.ProviderReasonCode);
         Assert.DoesNotContain("credential-like-value", exception.ToString(), StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Theory]
+    [InlineData("sk_live_review_fixture")]
+    [InlineData("sk_test_review_fixture")]
+    [InlineData("pk_live_review_fixture")]
+    [InlineData("pk_test_review_fixture")]
+    [InlineData("whsec_review_fixture")]
+    [InlineData("bearer_review_fixture")]
+    [InlineData("basic_review_fixture")]
+    public async Task CreatePaymentSessionAsync_WhenReasonCodeLooksLikeCredential_DoesNotExposeIt(
+        string credentialLikeCode)
+    {
+        var adapter = CreateAdapter(new RespondingHandler(ErrorResponse(
+            HttpStatusCode.Unauthorized,
+            credentialLikeCode)));
+
+        var exception = await Assert.ThrowsAsync<ProviderPaymentInitiationException>(() =>
+            adapter.CreatePaymentSessionAsync(CreateCommand(), CancellationToken.None));
+
+        Assert.Equal(
+            ProviderPaymentInitiationFailureClassification.SecurityOrConfiguration,
+            exception.Classification);
+        Assert.Equal("PAYMONGO_INVALID_ERROR_ENVELOPE", exception.ProviderDiagnosticCode);
+        Assert.Null(exception.ProviderReasonCode);
+        Assert.DoesNotContain(credentialLikeCode, exception.ToString(), StringComparison.OrdinalIgnoreCase);
     }
 
     private static PayMongoCheckoutAdapter CreateAdapter(HttpMessageHandler handler)

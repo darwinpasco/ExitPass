@@ -21,13 +21,14 @@ public sealed class ProviderPaymentInitiationException : Exception
         DateTimeOffset? observedAtUtc = null)
         : base(message)
     {
-        ErrorCode = errorCode;
+        ErrorCode = ProviderDiagnosticTokenSafety.OptionalSafeToken(errorCode, 96) ??
+                    "PROVIDER_INITIATION_FAILURE";
         Classification = classification;
-        ProviderDiagnosticCode = providerDiagnosticCode;
-        ProviderFailureStage = providerFailureStage;
+        ProviderDiagnosticCode = ProviderDiagnosticTokenSafety.OptionalSafeToken(providerDiagnosticCode, 96);
+        ProviderFailureStage = ProviderDiagnosticTokenSafety.OptionalSafeToken(providerFailureStage, 64);
         ProviderHttpStatusCode = providerHttpStatusCode;
-        ProviderReasonCode = providerReasonCode;
-        ProviderOperation = providerOperation;
+        ProviderReasonCode = ProviderDiagnosticTokenSafety.OptionalSafeToken(providerReasonCode, 64);
+        ProviderOperation = ProviderDiagnosticTokenSafety.OptionalSafeToken(providerOperation, 32);
         HasCompleteErrorEnvelope = hasCompleteErrorEnvelope;
         HasContradictoryProviderOrderEvidence = hasContradictoryProviderOrderEvidence;
         ObservedAtUtc = observedAtUtc ?? DateTimeOffset.UtcNow;
@@ -78,6 +79,56 @@ public sealed class ProviderPaymentInitiationException : Exception
     /// Gets the time at which the provider failure evidence was observed.
     /// </summary>
     public DateTimeOffset ObservedAtUtc { get; }
+}
+
+/// <summary>
+/// Validates bounded diagnostic tokens without transforming them. The exact returned value may be
+/// used as diagnostic evidence, but this helper never establishes fallback eligibility.
+/// </summary>
+public static class ProviderDiagnosticTokenSafety
+{
+    private static readonly string[] CredentialPrefixes =
+    [
+        "sk_live_",
+        "sk_test_",
+        "pk_live_",
+        "pk_test_",
+        "whsec_",
+        "bearer",
+        "basic"
+    ];
+
+    public static string? OptionalSafeToken(
+        string? value,
+        int maximumLength,
+        bool lowercaseOnly = false)
+    {
+        if (string.IsNullOrEmpty(value) ||
+            value.Length > maximumLength ||
+            !string.Equals(value, value.Trim(), StringComparison.Ordinal) ||
+            LooksCredentialLike(value))
+        {
+            return null;
+        }
+
+        foreach (var character in value)
+        {
+            var isAllowed =
+                character is >= 'a' and <= 'z' ||
+                (!lowercaseOnly && character is >= 'A' and <= 'Z') ||
+                character is >= '0' and <= '9' ||
+                character is '_' or '-' or '.';
+            if (!isAllowed)
+            {
+                return null;
+            }
+        }
+
+        return value;
+    }
+
+    private static bool LooksCredentialLike(string value) =>
+        CredentialPrefixes.Any(prefix => value.StartsWith(prefix, StringComparison.OrdinalIgnoreCase));
 }
 
 /// <summary>
