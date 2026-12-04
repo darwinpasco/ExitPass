@@ -10,6 +10,10 @@ public sealed class ProviderSessionDiagnosticEvidenceTests
 {
     [Theory]
     [InlineData("Bearer provider-secret")]
+    [InlineData("Bearer\tprovider-secret")]
+    [InlineData("Basic\r\nprovider-secret")]
+    [InlineData("Authorization\t:\r\nBearer\tprovider-secret")]
+    [InlineData("Authorization \r\n Basic \t provider-secret")]
     [InlineData("private_key=provider-secret")]
     [InlineData("client-secret: provider-secret")]
     [InlineData("password=provider-secret")]
@@ -25,6 +29,15 @@ public sealed class ProviderSessionDiagnosticEvidenceTests
         Assert.NotNull(result);
         Assert.Contains("REDACTED", result, StringComparison.Ordinal);
         Assert.DoesNotContain("provider-secret", result, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("Parent merchant do not have order authorisation")]
+    [InlineData("Order authorization is unavailable")]
+    [InlineData("Communication accepted")]
+    public void OptionalSafeText_PreservesOrdinaryBoundedAubMessages(string providerText)
+    {
+        Assert.Equal(providerText, ProviderDiagnosticTextSafety.OptionalSafeText(providerText, 256));
     }
 
     [Fact]
@@ -47,7 +60,7 @@ public sealed class ProviderSessionDiagnosticEvidenceTests
             observedAt,
             correlationId,
             ProviderStatus: "1",
-            ProviderMessage: "Authorization: Bearer provider-secret",
+            ProviderMessage: "Authorization\t :\r\nBearer\tprovider-secret",
             ProviderResultCode: "ORDER_AUTHORIZATION_MISSING",
             ProviderErrorCode: "PARENT_NOT_AUTHORIZED",
             ProviderErrorMessage: "Contact ops@example.test for merchant 102560004800",

@@ -511,6 +511,8 @@ public sealed class InitiateProviderPaymentHandlerTests
     public async Task HandleAsync_WhenAdapterSuppliesCredentialLikeDiagnostics_DoesNotLogOrPersistThem()
     {
         const string credentialLikeToken = "sk_test_review_fixture_credential";
+        const string bearerCredential = "provider-bearer-credential";
+        const string basicCredential = "provider-basic-credential";
         var adapter = new CapturingPaymentProviderAdapter
         {
             InitiationFailure = new ProviderPaymentInitiationException(
@@ -524,9 +526,9 @@ public sealed class InitiateProviderPaymentHandlerTests
                 providerOperation: credentialLikeToken,
                 hasCompleteErrorEnvelope: false,
                 hasContradictoryProviderOrderEvidence: false,
-                providerMessage: "Authorization: Bearer secret-provider-value",
+                providerMessage: $"Authorization\t :\r\nBearer\t{bearerCredential}",
                 providerErrorCode: credentialLikeToken,
-                providerErrorMessage: "signature=ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+                providerErrorMessage: $"Basic\r\n{basicCredential}",
                 providerSignatureState: "INVALID",
                 providerTextVerification: "UNVERIFIED")
         };
@@ -549,8 +551,14 @@ public sealed class InitiateProviderPaymentHandlerTests
         Assert.DoesNotContain(
             logger.Messages,
             message => message.Contains(credentialLikeToken, StringComparison.OrdinalIgnoreCase));
-        Assert.DoesNotContain("secret-provider-value", persisted.ResponsePayloadJson, StringComparison.Ordinal);
-        Assert.DoesNotContain("ABCDEFGHIJKLMNOPQRSTUVWXYZ", persisted.ResponsePayloadJson, StringComparison.Ordinal);
+        Assert.DoesNotContain(bearerCredential, persisted.ResponsePayloadJson, StringComparison.Ordinal);
+        Assert.DoesNotContain(basicCredential, persisted.ResponsePayloadJson, StringComparison.Ordinal);
+        Assert.DoesNotContain(
+            logger.Messages,
+            message => message.Contains(bearerCredential, StringComparison.Ordinal));
+        Assert.DoesNotContain(
+            logger.Messages,
+            message => message.Contains(basicCredential, StringComparison.Ordinal));
         Assert.Contains("REDACTED", persisted.ResponsePayloadJson, StringComparison.Ordinal);
         Assert.Equal(1, repository.DiagnosticOnlyCallCount);
         Assert.Equal(0, repository.RejectedAfterDispatchCallCount);

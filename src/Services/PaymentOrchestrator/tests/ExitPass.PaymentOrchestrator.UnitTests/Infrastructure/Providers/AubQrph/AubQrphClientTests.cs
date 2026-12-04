@@ -316,6 +316,41 @@ public sealed class AubQrphClientTests
     }
 
     [Fact]
+    public async Task CreateAsync_WhenProviderTextContainsWhitespaceObfuscatedAuthentication_RedactsDiagnosticText()
+    {
+        using var fixture = new AubQrphTestFixture();
+        const string bearerCredential = "provider-bearer-credential";
+        const string basicCredential = "provider-basic-credential";
+        var body = fixture.Codec.Serialize(new Dictionary<string, string?>
+        {
+            ["status"] = "1",
+            ["message"] = $"Authorization\t :\r\nBearer\t{bearerCredential}",
+            ["result_code"] = "ORDER_AUTHORIZATION_MISSING",
+            ["err_code"] = "PARENT_NOT_AUTHORIZED",
+            ["err_msg"] = $"Basic\r\n{basicCredential}"
+        });
+        var handler = new CapturingHandler((_, _) => CapturingHandler.Xml(body));
+
+        var exception = await Assert.ThrowsAsync<AubQrphProtocolException>(() =>
+            fixture.CreateClient(handler).CreateAsync(
+                new AubQrphCreateRequest(
+                    "EP_ORDER_0001",
+                    "Parking",
+                    5000,
+                    Guid.NewGuid().ToString("D"),
+                    DateTimeOffset.UtcNow.AddMinutes(15)),
+                CancellationToken.None));
+
+        var diagnostic = Assert.IsType<AubQrphResponseDiagnostic>(exception.Diagnostic);
+        Assert.Equal(AubQrphSignatureState.Missing, diagnostic.SignatureState);
+        Assert.Equal("UNVERIFIED", diagnostic.ProviderTextVerification);
+        Assert.Equal("REDACTED", diagnostic.Message);
+        Assert.Equal("REDACTED", diagnostic.ErrorMessage);
+        Assert.DoesNotContain(bearerCredential, diagnostic.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain(basicCredential, diagnostic.ErrorMessage, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task CreateAsync_WhenPlatformKeyFingerprintRejectsParsedResponse_RetainsUnverifiedSafeFields()
     {
         using var fixture = new AubQrphTestFixture();

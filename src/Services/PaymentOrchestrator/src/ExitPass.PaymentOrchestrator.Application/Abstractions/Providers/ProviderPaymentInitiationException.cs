@@ -181,6 +181,16 @@ public static class ProviderDiagnosticTextSafety
         }
 
         var safe = builder.ToString();
+        if (System.Text.RegularExpressions.Regex.IsMatch(
+                safe,
+                @"\b(?:authorization\s*(?:(?:[:=]\s*)?(?:basic|bearer)\b|[:=])|(?:basic|bearer)\s+\S+)",
+                System.Text.RegularExpressions.RegexOptions.IgnoreCase |
+                System.Text.RegularExpressions.RegexOptions.CultureInvariant,
+                TimeSpan.FromMilliseconds(100)))
+        {
+            return "REDACTED";
+        }
+
         safe = System.Text.RegularExpressions.Regex.Replace(
             safe,
             @"\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b",
