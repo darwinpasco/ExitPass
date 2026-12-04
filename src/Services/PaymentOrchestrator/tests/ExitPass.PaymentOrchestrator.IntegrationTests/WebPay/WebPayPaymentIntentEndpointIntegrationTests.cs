@@ -1402,7 +1402,7 @@ public sealed class WebPayPaymentIntentEndpointIntegrationTests
             }
 
             return Task.FromResult(CreateAttemptResult ?? CentralPmsWebPayResult<CentralPmsPaymentAttempt>.Success(
-                new CentralPmsPaymentAttempt(PaymentAttemptId, "PENDING_PROVIDER", paymentProvider, false)));
+                new CentralPmsPaymentAttempt(PaymentAttemptId, "REQUESTED", paymentProvider, false)));
         }
 
         public Task<CentralPmsWebPayResult<CentralPmsPaymentAttempt>> FinalizePaymentAttemptAsync(

@@ -33,7 +33,7 @@ public sealed class CentralPmsWebPayClientTests
             Content = JsonContent(new
             {
                 paymentAttemptId = Guid.Parse("66666666-6666-6666-6666-666666666666"),
-                attemptStatus = "PENDING_PROVIDER",
+                attemptStatus = "REQUESTED",
                 paymentProvider = "AUB_QRPH",
                 wasReused = false
             })
@@ -51,6 +51,8 @@ public sealed class CentralPmsWebPayClientTests
             CancellationToken.None);
 
         Assert.True(result.Succeeded);
+        Assert.Equal("REQUESTED", result.Value!.AttemptStatus);
+        Assert.Equal("AUB_QRPH", result.Value.PaymentProvider);
         Assert.NotNull(handler.LastRequest);
         Assert.Equal("/v1/public/payment-attempts", handler.LastRequest!.RequestUri!.AbsolutePath);
         Assert.Equal(CorrelationId.ToString(), handler.LastRequest.Headers.GetValues("X-Correlation-Id").Single());
@@ -73,7 +75,7 @@ public sealed class CentralPmsWebPayClientTests
             Content = JsonContent(new
             {
                 paymentAttemptId = Guid.Parse("66666666-6666-6666-6666-666666666666"),
-                attemptStatus = "PENDING_PROVIDER",
+                attemptStatus = "REQUESTED",
                 paymentProvider = "PAYMONGO_CHECKOUT_SESSION",
                 wasReused = false
             })
@@ -91,6 +93,8 @@ public sealed class CentralPmsWebPayClientTests
             CancellationToken.None);
 
         Assert.True(result.Succeeded);
+        Assert.Equal("REQUESTED", result.Value!.AttemptStatus);
+        Assert.Equal("PAYMONGO_CHECKOUT_SESSION", result.Value.PaymentProvider);
         using var document = JsonDocument.Parse(handler.LastRequestBody!);
         Assert.Equal("PAYMONGO_CHECKOUT_SESSION", document.RootElement.GetProperty("paymentProvider").GetString());
         Assert.Equal("QRPH", document.RootElement.GetProperty("paymentMethod").GetString());
