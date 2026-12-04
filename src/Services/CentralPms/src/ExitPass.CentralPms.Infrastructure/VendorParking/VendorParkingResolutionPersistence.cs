@@ -151,15 +151,7 @@ public sealed class VendorParkingResolutionPersistence : IVendorParkingResolutio
                         $"Parking session '{parkingSession.ParkingSessionId}' has an APPLIED statutory discount payable-basis application without a valid active applied tariff snapshot.");
                 }
 
-                if (await HasActiveOrConfirmedPaymentAttemptAsync(
-                        connection,
-                        transaction,
-                        latestExistingTariff.TariffSnapshotId,
-                        cancellationToken))
-                {
-                    existingTariff = latestExistingTariff;
-                }
-                else if (await HasCurrentCompletedZeroPayableStatutoryFinalityAsync(
+                if (await HasCurrentCompletedZeroPayableStatutoryFinalityAsync(
                     connection,
                     transaction,
                     latestExistingTariff.TariffSnapshotId,
