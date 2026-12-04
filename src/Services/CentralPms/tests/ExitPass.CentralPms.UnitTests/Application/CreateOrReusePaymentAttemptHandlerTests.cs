@@ -118,6 +118,64 @@ public sealed class CreateOrReusePaymentAttemptHandlerTests
     }
 
     /// <summary>
+    /// Verifies that a supported provider alias is canonicalized before the authoritative DB routine is invoked.
+    /// </summary>
+    [Fact]
+    public async Task ExecuteAsync_normalizes_aub_qrph_provider_before_db_routine()
+    {
+        var fixture = CreateFixture();
+
+        fixture.ParkingSessionReadRepository
+            .GetByIdAsync(ParkingSessionId, Arg.Any<CancellationToken>())
+            .Returns(CreateParkingSession(ParkingSessionStatus.PaymentRequired));
+
+        fixture.TariffSnapshotReadRepository
+            .GetByIdAsync(TariffSnapshotId, Arg.Any<CancellationToken>())
+            .Returns(CreateTariffSnapshot());
+
+        fixture.PaymentAttemptDbRoutineGateway
+            .CreateOrReusePaymentAttemptAsync(
+                Arg.Any<CreateOrReusePaymentAttemptDbRequest>(),
+                Arg.Any<CancellationToken>())
+            .Returns(new CreateOrReusePaymentAttemptDbResult
+            {
+                PaymentAttemptId = PaymentAttemptId,
+                ParkingSessionId = ParkingSessionId,
+                TariffSnapshotId = TariffSnapshotId,
+                AttemptStatus = "REQUESTED",
+                PaymentProviderCode = "AUB_QRPH",
+                WasReused = false,
+                OutcomeCode = "CREATED",
+                GrossAmountSnapshot = 100m,
+                StatutoryDiscountSnapshot = 0m,
+                CouponDiscountSnapshot = 0m,
+                NetAmountDueSnapshot = 100m,
+                CurrencyCode = "PHP",
+                TariffVersionReference = "TVR-001",
+                IdempotencyKey = "idem-aub-normalized"
+            });
+
+        fixture.ProviderHandoffFactory
+            .CreatePlaceholder(Arg.Is<PaymentProvider>(provider => provider.Code == "AUB_QRPH"), PaymentAttemptId)
+            .Returns(new ProviderHandoffResult
+            {
+                Type = "QR",
+                ExpiresAt = Now.AddMinutes(15)
+            });
+
+        var result = await fixture.CreateSut().ExecuteAsync(
+            CreateCommand("idem-aub-normalized", " aub_qrph ", "QRPH"),
+            CancellationToken.None);
+
+        result.PaymentProviderCode.Should().Be("AUB_QRPH");
+        await fixture.PaymentAttemptDbRoutineGateway.Received(1)
+            .CreateOrReusePaymentAttemptAsync(
+                Arg.Is<CreateOrReusePaymentAttemptDbRequest>(request =>
+                    request.PaymentProviderCode == "AUB_QRPH"),
+                Arg.Any<CancellationToken>());
+    }
+
+    /// <summary>
     /// Verifies that a CREATED DB outcome publishes PaymentAttemptCreated with required envelope metadata.
     /// </summary>
     [Fact]
@@ -625,6 +683,106 @@ public sealed class CreateOrReusePaymentAttemptHandlerTests
     }
 
     /// <summary>
+    /// Verifies that canonical AUB QRPh replay matches its persisted AUB QRPh rail identity.
+    /// </summary>
+    [Fact]
+    public async Task ExecuteAsync_reuses_aub_qrph_attempt_when_persisted_rail_matches()
+    {
+        const string idempotencyKey = "idem-aub-replay";
+        var fixture = CreateFixture();
+
+        fixture.ParkingSessionReadRepository
+            .GetByIdAsync(ParkingSessionId, Arg.Any<CancellationToken>())
+            .Returns(CreateParkingSession(ParkingSessionStatus.PaymentRequired));
+
+        fixture.TariffSnapshotReadRepository
+            .GetByIdAsync(TariffSnapshotId, Arg.Any<CancellationToken>())
+            .Returns(CreateTariffSnapshot(TariffSnapshotStatus.Consumed));
+
+        fixture.PaymentAttemptReplayReadRepository
+            .GetByIdempotencyKeyAsync(idempotencyKey, Arg.Any<CancellationToken>())
+            .Returns(CreateReplayRecord(
+                idempotencyKey: idempotencyKey,
+                railCode: "AUB_QRPH_DEV",
+                providerCode: "AUB"));
+
+        fixture.PaymentAttemptDbRoutineGateway
+            .CreateOrReusePaymentAttemptAsync(
+                Arg.Any<CreateOrReusePaymentAttemptDbRequest>(),
+                Arg.Any<CancellationToken>())
+            .Returns(new CreateOrReusePaymentAttemptDbResult
+            {
+                PaymentAttemptId = PaymentAttemptId,
+                ParkingSessionId = ParkingSessionId,
+                TariffSnapshotId = TariffSnapshotId,
+                AttemptStatus = "REQUESTED",
+                PaymentProviderCode = "AUB_QRPH",
+                WasReused = true,
+                OutcomeCode = "REUSED_BY_IDEMPOTENCY_KEY",
+                GrossAmountSnapshot = 100m,
+                StatutoryDiscountSnapshot = 0m,
+                CouponDiscountSnapshot = 0m,
+                NetAmountDueSnapshot = 100m,
+                CurrencyCode = "PHP",
+                TariffVersionReference = "TVR-001",
+                IdempotencyKey = idempotencyKey
+            });
+
+        fixture.ProviderHandoffFactory
+            .CreatePlaceholder(Arg.Is<PaymentProvider>(provider => provider.Code == "AUB_QRPH"), PaymentAttemptId)
+            .Returns(new ProviderHandoffResult
+            {
+                Type = "QR",
+                ExpiresAt = Now.AddMinutes(15)
+            });
+
+        var result = await fixture.CreateSut().ExecuteAsync(
+            CreateCommand(idempotencyKey, "AUB_QRPH", "QRPH"),
+            CancellationToken.None);
+
+        result.PaymentAttemptId.Should().Be(PaymentAttemptId);
+        result.WasReused.Should().BeTrue();
+        await fixture.PaymentAttemptDbRoutineGateway.Received(1)
+            .CreateOrReusePaymentAttemptAsync(
+                Arg.Is<CreateOrReusePaymentAttemptDbRequest>(request =>
+                    request.PaymentProviderCode == "AUB_QRPH"),
+                Arg.Any<CancellationToken>());
+    }
+
+    /// <summary>
+    /// Verifies that the AUB QRPh alias cannot replay an AUB card-cashier attempt.
+    /// </summary>
+    [Fact]
+    public async Task ExecuteAsync_rejects_aub_qrph_replay_when_persisted_rail_is_aub_card()
+    {
+        const string idempotencyKey = "idem-aub-card-conflict";
+        var fixture = CreateFixture();
+
+        fixture.ParkingSessionReadRepository
+            .GetByIdAsync(ParkingSessionId, Arg.Any<CancellationToken>())
+            .Returns(CreateParkingSession(ParkingSessionStatus.PaymentRequired));
+
+        fixture.TariffSnapshotReadRepository
+            .GetByIdAsync(TariffSnapshotId, Arg.Any<CancellationToken>())
+            .Returns(CreateTariffSnapshot(TariffSnapshotStatus.Consumed));
+
+        fixture.PaymentAttemptReplayReadRepository
+            .GetByIdempotencyKeyAsync(idempotencyKey, Arg.Any<CancellationToken>())
+            .Returns(CreateReplayRecord(
+                idempotencyKey: idempotencyKey,
+                railCode: "AUB_CARD_CASHIER_DEV",
+                providerCode: "AUB"));
+
+        var act = () => fixture.CreateSut().ExecuteAsync(
+            CreateCommand(idempotencyKey, "AUB_QRPH", "QRPH"),
+            CancellationToken.None);
+
+        await act.Should().ThrowAsync<IdempotencyConflictException>();
+        await fixture.PaymentAttemptDbRoutineGateway.DidNotReceiveWithAnyArgs()
+            .CreateOrReusePaymentAttemptAsync(default!, default);
+    }
+
+    /// <summary>
     /// Verifies same idempotency key with a different tariff snapshot is rejected before DB reuse.
     /// </summary>
     [Fact]
@@ -814,15 +972,20 @@ public sealed class CreateOrReusePaymentAttemptHandlerTests
     /// Creates a canonical command for create-or-reuse payment attempt tests.
     /// </summary>
     /// <param name="idempotencyKey">The idempotency key to use in the test command.</param>
+    /// <param name="paymentProviderCode">Provider code supplied by the caller.</param>
+    /// <param name="paymentMethodCode">Customer-selected payment method code.</param>
     /// <returns>A populated <see cref="CreateOrReusePaymentAttemptCommand"/>.</returns>
-    private static CreateOrReusePaymentAttemptCommand CreateCommand(string idempotencyKey)
+    private static CreateOrReusePaymentAttemptCommand CreateCommand(
+        string idempotencyKey,
+        string paymentProviderCode = "GCASH",
+        string? paymentMethodCode = "GCASH")
     {
         return new CreateOrReusePaymentAttemptCommand
         {
             ParkingSessionId = ParkingSessionId,
             TariffSnapshotId = TariffSnapshotId,
-            PaymentProviderCode = "GCASH",
-            PaymentMethodCode = "GCASH",
+            PaymentProviderCode = paymentProviderCode,
+            PaymentMethodCode = paymentMethodCode,
             IdempotencyKey = idempotencyKey,
             CorrelationId = CorrelationId,
             RequestedBy = "unit-test"

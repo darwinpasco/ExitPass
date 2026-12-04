@@ -43,13 +43,16 @@ public sealed class CreateOrReusePaymentAttemptDbRoutineGatewayTests
 
         try
         {
-            var result = await CreateGateway().CreateOrReusePaymentAttemptAsync(
+            const string mixedCaseProviderCode = " aUb_qRpH ";
+            var idempotencyKey = $"itest-idem-aub-{Guid.NewGuid():N}";
+            var gateway = CreateGateway();
+            var result = await gateway.CreateOrReusePaymentAttemptAsync(
                 new CreateOrReusePaymentAttemptDbRequest
                 {
                     ParkingSessionId = context.ParkingSessionId,
                     TariffSnapshotId = context.TariffSnapshotId,
-                    PaymentProviderCode = "AUB_QRPH",
-                    IdempotencyKey = $"itest-idem-aub-{Guid.NewGuid():N}",
+                    PaymentProviderCode = mixedCaseProviderCode,
+                    IdempotencyKey = idempotencyKey,
                     RequestedBy = "integration-test",
                     CorrelationId = context.CorrelationId,
                     RequestedAt = DateTimeOffset.UtcNow
@@ -57,7 +60,25 @@ public sealed class CreateOrReusePaymentAttemptDbRoutineGatewayTests
                 CancellationToken.None);
 
             result.OutcomeCode.Should().Be("CREATED");
-            result.PaymentProviderCode.Should().Be("AUB_QRPH");
+            result.PaymentProviderCode.Should().Be(mixedCaseProviderCode);
+
+            var replay = await gateway.CreateOrReusePaymentAttemptAsync(
+                new CreateOrReusePaymentAttemptDbRequest
+                {
+                    ParkingSessionId = context.ParkingSessionId,
+                    TariffSnapshotId = context.TariffSnapshotId,
+                    PaymentProviderCode = "AUB_QRPH",
+                    IdempotencyKey = idempotencyKey,
+                    RequestedBy = "integration-test",
+                    CorrelationId = context.CorrelationId,
+                    RequestedAt = DateTimeOffset.UtcNow.AddSeconds(1)
+                },
+                CancellationToken.None);
+
+            replay.OutcomeCode.Should().Be("REUSED_BY_IDEMPOTENCY_KEY");
+            replay.WasReused.Should().BeTrue();
+            replay.PaymentAttemptId.Should().Be(result.PaymentAttemptId);
+            replay.PaymentProviderCode.Should().Be("AUB_QRPH");
 
             var persisted = await PaymentRoutineTestHelper.GetPaymentAttemptAsync(
                 GetConnectionString(),
@@ -65,6 +86,9 @@ public sealed class CreateOrReusePaymentAttemptDbRoutineGatewayTests
 
             persisted.Should().NotBeNull();
             persisted!.PaymentProviderCode.Should().Be("AUB_QRPH_DEV");
+            (await PaymentRoutineTestHelper.CountPaymentAttemptsForParkingSessionAsync(
+                GetConnectionString(),
+                context.ParkingSessionId)).Should().Be(1);
         }
         finally
         {

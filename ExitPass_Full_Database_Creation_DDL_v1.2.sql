@@ -5658,12 +5658,12 @@ BEGIN
       AND pr.supported_currency_code = v_tariff.currency_code
       AND (
              (
-                    p_payment_provider_code = 'AUB_QRPH'
+                    upper(btrim(p_payment_provider_code)) = 'AUB_QRPH'
                 AND pr.provider_code = 'AUB'
                 AND pr.rail_type = 'QRPH'
              )
           OR (
-                    p_payment_provider_code <> 'AUB_QRPH'
+                    upper(btrim(p_payment_provider_code)) IS DISTINCT FROM 'AUB_QRPH'
                 AND (
                        pr.provider_code = p_payment_provider_code
                     OR pr.rail_code = p_payment_provider_code
@@ -5676,7 +5676,7 @@ BEGIN
     LIMIT 1;
 
     IF v_payment_rail_id IS NULL
-       AND p_payment_provider_code IS DISTINCT FROM 'AUB_QRPH' THEN
+       AND upper(btrim(p_payment_provider_code)) IS DISTINCT FROM 'AUB_QRPH' THEN
         SELECT pr.payment_rail_id, pr.provider_code
         INTO v_payment_rail_id, v_resolved_payment_provider_code
         FROM payments.payment_rails AS pr

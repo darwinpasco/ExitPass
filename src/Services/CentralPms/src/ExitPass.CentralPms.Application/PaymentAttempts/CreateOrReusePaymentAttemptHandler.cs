@@ -350,7 +350,7 @@ public sealed class CreateOrReusePaymentAttemptHandler : ICreateOrReusePaymentAt
         {
             ParkingSessionId = command.ParkingSessionId,
             TariffSnapshotId = command.TariffSnapshotId,
-            PaymentProviderCode = command.PaymentProviderCode,
+            PaymentProviderCode = provider.Code,
             PaymentMethodCode = command.PaymentMethodCode,
             IdempotencyKey = command.IdempotencyKey,
             RequestedBy = command.RequestedBy,
@@ -444,6 +444,14 @@ public sealed class CreateOrReusePaymentAttemptHandler : ICreateOrReusePaymentAt
     {
         if (string.Equals(replayRecord.RailCode, provider.Code, StringComparison.OrdinalIgnoreCase) ||
             string.Equals(replayRecord.ProviderCode, provider.Code, StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        if (provider.Equals(PaymentProvider.AubQrPh) &&
+            string.Equals(replayRecord.ProviderCode, "AUB", StringComparison.OrdinalIgnoreCase) &&
+            (string.Equals(replayRecord.RailCode, "AUB_QRPH", StringComparison.OrdinalIgnoreCase) ||
+             StartsWithIgnoreCase(replayRecord.RailCode, "AUB_QRPH_")))
         {
             return true;
         }
