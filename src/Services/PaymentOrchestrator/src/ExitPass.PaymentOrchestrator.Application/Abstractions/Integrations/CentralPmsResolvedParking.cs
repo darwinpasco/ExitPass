@@ -30,6 +30,20 @@ namespace ExitPass.PaymentOrchestrator.Application.Abstractions.Integrations;
 /// <param name="ProjectionStatus">Lifecycle status of the returned projection.</param>
 /// <param name="ProjectionLastRefreshedAt">Timestamp of the latest successful projection refresh.</param>
 /// <param name="ProjectionFreshnessAgeSeconds">Age of the successful projection refresh in seconds.</param>
+/// <param name="StatutoryDiscountApplied">Whether the effective payable basis includes an applied statutory discount.</param>
+/// <param name="StatutoryDiscountValidationId">Statutory validation linked to the effective payable basis.</param>
+/// <param name="StatutoryDiscountApplicationId">Statutory payable-basis application linked to the effective payable basis.</param>
+/// <param name="StatutoryDiscountDecisionCommandId">Canonical statutory decision command linked to the effective payable basis.</param>
+/// <param name="OriginalTariffSnapshotId">Original tariff snapshot superseded by an applied statutory basis.</param>
+/// <param name="EffectiveTariffSnapshotId">Effective tariff snapshot selected by Central PMS.</param>
+/// <param name="AppliedTariffSnapshotId">Applied statutory-adjusted tariff snapshot.</param>
+/// <param name="PolicyResolutionBasis">Policy resolution basis retained with the statutory decision.</param>
+/// <param name="StatutoryDiscountPolicyReferenceId">Applied statutory policy reference.</param>
+/// <param name="BenefitType">Benefit type used by the statutory computation.</param>
+/// <param name="StatutoryDiscountEntitlementType">Entitlement type linked to the statutory decision.</param>
+/// <param name="StatutoryDiscountAmountMinorUnits">Approved statutory discount amount in minor units.</param>
+/// <param name="StatutoryDiscountFinalPayableMinorUnits">Final payable amount after statutory discount.</param>
+/// <param name="StatutoryDiscountDecisionTimestamp">Canonical statutory decision timestamp.</param>
 public sealed record CentralPmsResolvedParking(
     Guid? ParkingSessionId,
     Guid? TariffSnapshotId,
@@ -61,4 +75,18 @@ public sealed record CentralPmsResolvedParking(
     string? TariffSource = null,
     bool ManualExitRequired = false,
     string? VehicleTypeCode = null,
-    string? TariffVersion = null);
+    string? TariffVersion = null,
+    bool StatutoryDiscountApplied = false,
+    Guid? StatutoryDiscountValidationId = null,
+    Guid? StatutoryDiscountApplicationId = null,
+    Guid? StatutoryDiscountDecisionCommandId = null,
+    Guid? OriginalTariffSnapshotId = null,
+    Guid? EffectiveTariffSnapshotId = null,
+    Guid? AppliedTariffSnapshotId = null,
+    string? PolicyResolutionBasis = null,
+    Guid? StatutoryDiscountPolicyReferenceId = null,
+    string? BenefitType = null,
+    string? StatutoryDiscountEntitlementType = null,
+    long? StatutoryDiscountAmountMinorUnits = null,
+    long? StatutoryDiscountFinalPayableMinorUnits = null,
+    DateTimeOffset? StatutoryDiscountDecisionTimestamp = null);

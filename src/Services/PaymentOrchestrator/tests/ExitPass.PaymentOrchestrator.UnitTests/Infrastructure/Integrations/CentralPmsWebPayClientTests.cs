@@ -197,7 +197,21 @@ public sealed class CentralPmsWebPayClientTests
                 tariffName = "Weekend Rate",
                 parkingStatus = "PaymentRequired",
                 paymentStatus = "Not Started",
-                customerInformationSubmitted = true
+                customerInformationSubmitted = true,
+                statutoryDiscountApplied = true,
+                statutoryDiscountValidationId = "dddddddd-dddd-dddd-dddd-dddddddddddd",
+                statutoryDiscountApplicationId = "eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee",
+                statutoryDiscountDecisionCommandId = "edededed-eded-4ded-8ded-edededededed",
+                originalTariffSnapshotId = "ffffffff-ffff-ffff-ffff-ffffffffffff",
+                effectiveTariffSnapshotId = TariffSnapshotId,
+                appliedTariffSnapshotId = TariffSnapshotId,
+                policyResolutionBasis = "NATIONAL_LAW_FALLBACK",
+                statutoryDiscountPolicyReferenceId = "abababab-abab-4bab-8bab-abababababab",
+                benefitType = "STATUTORY_DISCOUNT_VAT_EXEMPT",
+                statutoryDiscountEntitlementType = "PWD",
+                statutoryDiscountAmountMinorUnits = 3571,
+                statutoryDiscountFinalPayableMinorUnits = 12500,
+                statutoryDiscountDecisionTimestamp = "2026-05-18T12:55:00+08:00"
             })
         });
         var client = CreateClient(handler);
@@ -224,6 +238,22 @@ public sealed class CentralPmsWebPayClientTests
         Assert.Equal("Not Started", result.Value.PaymentStatus);
         Assert.True(result.Value.CustomerInformationSubmitted);
         Assert.Equal(DateTimeOffset.Parse("2026-05-18T13:15:00+08:00"), result.Value.FeeValidUntil);
+        Assert.True(result.Value.StatutoryDiscountApplied);
+        Assert.Equal(Guid.Parse("dddddddd-dddd-dddd-dddd-dddddddddddd"), result.Value.StatutoryDiscountValidationId);
+        Assert.Equal(Guid.Parse("eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee"), result.Value.StatutoryDiscountApplicationId);
+        Assert.Equal(Guid.Parse("edededed-eded-4ded-8ded-edededededed"), result.Value.StatutoryDiscountDecisionCommandId);
+        Assert.Equal(Guid.Parse("ffffffff-ffff-ffff-ffff-ffffffffffff"), result.Value.OriginalTariffSnapshotId);
+        Assert.Equal(TariffSnapshotId, result.Value.EffectiveTariffSnapshotId);
+        Assert.Equal(TariffSnapshotId, result.Value.AppliedTariffSnapshotId);
+        Assert.Equal("NATIONAL_LAW_FALLBACK", result.Value.PolicyResolutionBasis);
+        Assert.Equal(Guid.Parse("abababab-abab-4bab-8bab-abababababab"), result.Value.StatutoryDiscountPolicyReferenceId);
+        Assert.Equal("STATUTORY_DISCOUNT_VAT_EXEMPT", result.Value.BenefitType);
+        Assert.Equal("PWD", result.Value.StatutoryDiscountEntitlementType);
+        Assert.Equal(3571, result.Value.StatutoryDiscountAmountMinorUnits);
+        Assert.Equal(12500, result.Value.StatutoryDiscountFinalPayableMinorUnits);
+        Assert.Equal(
+            DateTimeOffset.Parse("2026-05-18T12:55:00+08:00"),
+            result.Value.StatutoryDiscountDecisionTimestamp);
     }
 
     [Fact]

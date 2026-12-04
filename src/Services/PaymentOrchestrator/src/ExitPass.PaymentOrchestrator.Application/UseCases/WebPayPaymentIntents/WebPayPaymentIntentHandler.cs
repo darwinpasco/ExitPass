@@ -1050,11 +1050,64 @@ public sealed class WebPayPaymentIntentHandler
             string.Equals(original.TariffSource, refreshed.TariffSource, StringComparison.Ordinal) &&
             string.Equals(original.VehicleTypeCode, refreshed.VehicleTypeCode, StringComparison.OrdinalIgnoreCase) &&
             original.ManualExitRequired == refreshed.ManualExitRequired &&
+            HasEquivalentStatutoryPayableBasis(original, refreshed) &&
             (!request.ExpectedAmountMinorUnits.HasValue ||
              request.ExpectedAmountMinorUnits.Value == refreshed.NetPayableMinorUnits) &&
             (string.IsNullOrWhiteSpace(request.ExpectedCurrency) ||
              string.Equals(request.ExpectedCurrency, refreshed.Currency, StringComparison.OrdinalIgnoreCase));
     }
+
+    private static bool HasEquivalentStatutoryPayableBasis(
+        CentralPmsResolvedParking original,
+        CentralPmsResolvedParking refreshed)
+    {
+        if (original.StatutoryDiscountApplied != refreshed.StatutoryDiscountApplied)
+        {
+            return false;
+        }
+
+        if (!original.StatutoryDiscountApplied)
+        {
+            return true;
+        }
+
+        return HasConsistentAppliedStatutorySnapshot(original) &&
+            HasConsistentAppliedStatutorySnapshot(refreshed) &&
+            original.StatutoryDiscountValidationId == refreshed.StatutoryDiscountValidationId &&
+            original.StatutoryDiscountApplicationId == refreshed.StatutoryDiscountApplicationId &&
+            original.StatutoryDiscountDecisionCommandId == refreshed.StatutoryDiscountDecisionCommandId &&
+            string.Equals(
+                original.PolicyResolutionBasis,
+                refreshed.PolicyResolutionBasis,
+                StringComparison.OrdinalIgnoreCase) &&
+            original.StatutoryDiscountPolicyReferenceId == refreshed.StatutoryDiscountPolicyReferenceId &&
+            string.Equals(original.BenefitType, refreshed.BenefitType, StringComparison.OrdinalIgnoreCase) &&
+            string.Equals(
+                original.StatutoryDiscountEntitlementType,
+                refreshed.StatutoryDiscountEntitlementType,
+                StringComparison.OrdinalIgnoreCase) &&
+            original.StatutoryDiscountAmountMinorUnits == refreshed.StatutoryDiscountAmountMinorUnits &&
+            original.StatutoryDiscountFinalPayableMinorUnits == refreshed.StatutoryDiscountFinalPayableMinorUnits &&
+            original.StatutoryDiscountDecisionTimestamp == refreshed.StatutoryDiscountDecisionTimestamp &&
+            (original.TariffSnapshotId != refreshed.TariffSnapshotId ||
+             original.OriginalTariffSnapshotId == refreshed.OriginalTariffSnapshotId);
+    }
+
+    private static bool HasConsistentAppliedStatutorySnapshot(CentralPmsResolvedParking parking) =>
+        parking.TariffSnapshotId is { } tariffSnapshotId &&
+        tariffSnapshotId != Guid.Empty &&
+        parking.OriginalTariffSnapshotId is { } originalTariffSnapshotId &&
+        originalTariffSnapshotId != Guid.Empty &&
+        originalTariffSnapshotId != tariffSnapshotId &&
+        parking.EffectiveTariffSnapshotId == tariffSnapshotId &&
+        parking.AppliedTariffSnapshotId == tariffSnapshotId &&
+        parking.StatutoryDiscountValidationId is { } validationId &&
+        validationId != Guid.Empty &&
+        parking.StatutoryDiscountApplicationId is { } applicationId &&
+        applicationId != Guid.Empty &&
+        parking.StatutoryDiscountDecisionCommandId is { } decisionCommandId &&
+        decisionCommandId != Guid.Empty &&
+        parking.StatutoryDiscountFinalPayableMinorUnits == parking.NetPayableMinorUnits;
 
     private static bool SameOptionalIdentifier(string? left, string? right) =>
         string.Equals(BlankToNull(left), BlankToNull(right), StringComparison.OrdinalIgnoreCase);
