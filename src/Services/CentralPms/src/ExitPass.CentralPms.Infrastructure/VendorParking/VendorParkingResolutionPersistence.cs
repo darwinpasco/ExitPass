@@ -130,7 +130,6 @@ public sealed class VendorParkingResolutionPersistence : IVendorParkingResolutio
         }
 
         var statutoryPayableBasisWasRecalculated = false;
-        var frozenConsumedStatutoryBasisWasReused = false;
         if (existingTariff is null && parkingSessionWasReused)
         {
             var latestExistingTariff = await FindLatestExistingTariffAsync(
@@ -159,8 +158,6 @@ public sealed class VendorParkingResolutionPersistence : IVendorParkingResolutio
                         cancellationToken))
                 {
                     existingTariff = latestExistingTariff;
-                    frozenConsumedStatutoryBasisWasReused =
-                        latestExistingTariff.SnapshotStatus == TariffSnapshotStatus.Consumed;
                 }
                 else if (await HasCurrentCompletedZeroPayableStatutoryFinalityAsync(
                     connection,
@@ -266,7 +263,6 @@ public sealed class VendorParkingResolutionPersistence : IVendorParkingResolutio
             transaction,
             parkingSession.ParkingSessionId,
             tariffSnapshot.TariffSnapshotId,
-            frozenConsumedStatutoryBasisWasReused,
             cancellationToken);
         var resolvedVendorSystemId = await LoadParkingSessionVendorSystemIdAsync(
             connection,
@@ -1830,7 +1826,6 @@ public sealed class VendorParkingResolutionPersistence : IVendorParkingResolutio
         NpgsqlTransaction transaction,
         Guid parkingSessionId,
         Guid effectiveTariffSnapshotId,
-        bool allowFrozenConsumedBasis,
         CancellationToken cancellationToken)
     {
         const string sql = """
@@ -1864,27 +1859,7 @@ public sealed class VendorParkingResolutionPersistence : IVendorParkingResolutio
                AND cmd.decision_status <> 'PROCESSING'
             WHERE applied_ts.parking_session_id = @parking_session_id
               AND applied_ts.tariff_snapshot_id = @effective_tariff_snapshot_id
-              AND (
-                  applied_ts.snapshot_status = 'ACTIVE'::core.tariff_snapshot_status_enum
-                  OR (
-                      @allow_frozen_consumed_basis
-                      AND applied_ts.snapshot_status = 'CONSUMED'::core.tariff_snapshot_status_enum
-                      AND applied_ts.consumed_at IS NOT NULL
-                      AND EXISTS (
-                          SELECT 1
-                          FROM core.payment_attempts AS attempt
-                          WHERE attempt.tariff_snapshot_id = applied_ts.tariff_snapshot_id
-                            AND attempt.parking_session_id = applied_ts.parking_session_id
-                            AND attempt.attempt_status IN (
-                                'REQUESTED'::core.payment_attempt_status_enum,
-                                'PENDING_PROVIDER'::core.payment_attempt_status_enum,
-                                'PENDING_FINALIZATION'::core.payment_attempt_status_enum,
-                                'CONFIRMED'::core.payment_attempt_status_enum
-                            )
-                      )
-                  )
-              )
-              AND applied_ts.superseded_by_tariff_snapshot_id IS NULL
+              AND applied_ts.snapshot_status = 'ACTIVE'::core.tariff_snapshot_status_enum
               AND applied_ts.statutory_discount_validation_id IS NOT NULL
               AND applied_ts.statutory_discount_amount > 0
             ORDER BY applied_ts.calculated_at DESC, applied_ts.updated_at DESC
@@ -1894,7 +1869,6 @@ public sealed class VendorParkingResolutionPersistence : IVendorParkingResolutio
         await using var command = new NpgsqlCommand(sql, connection, transaction);
         command.Parameters.Add("parking_session_id", NpgsqlDbType.Uuid).Value = parkingSessionId;
         command.Parameters.Add("effective_tariff_snapshot_id", NpgsqlDbType.Uuid).Value = effectiveTariffSnapshotId;
-        command.Parameters.Add("allow_frozen_consumed_basis", NpgsqlDbType.Boolean).Value = allowFrozenConsumedBasis;
 
         await using var reader = await command.ExecuteReaderAsync(CommandBehavior.SingleRow, cancellationToken);
         if (!await reader.ReadAsync(cancellationToken))

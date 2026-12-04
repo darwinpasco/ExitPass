@@ -549,10 +549,6 @@ public sealed class VendorParkingResolutionPersistenceIntegrationTests
         refreshed.TariffSnapshot.TariffSnapshotId.Should().NotBe(originalAppliedTariffSnapshotId);
         refreshed.TariffSnapshot.GrossAmount.Should().Be(530m);
         refreshed.TariffSnapshot.NetPayable.Should().Be(0m);
-        refreshed.EffectivePayableBasis.Should().NotBeNull();
-        refreshed.EffectivePayableBasis!.EffectiveTariffSnapshotId.Should().Be(refreshed.TariffSnapshot.TariffSnapshotId);
-        refreshed.EffectivePayableBasis.AppliedTariffSnapshotId.Should().Be(refreshed.TariffSnapshot.TariffSnapshotId);
-        refreshed.EffectivePayableBasis.EffectiveTariffSnapshotId.Should().NotBe(originalAppliedTariffSnapshotId);
         (await ReadPaymentAttemptHistoryAsync(paymentAttemptId)).Should().Be(originalAttempt);
         (await ReadTariffConsumedAtAsync(originalAppliedTariffSnapshotId)).Should().Be(originalConsumedAt);
 
@@ -596,7 +592,6 @@ public sealed class VendorParkingResolutionPersistenceIntegrationTests
             initial.ParkingSession.ParkingSessionId,
             initial.TariffSnapshot.TariffSnapshotId,
             Guid.NewGuid());
-        var expectedLineage = await ReadStatutoryLineageAsync(appliedTariffSnapshotId);
         await InsertPaymentAttemptAsync(
             initial.ParkingSession.ParkingSessionId,
             appliedTariffSnapshotId,
@@ -619,21 +614,6 @@ public sealed class VendorParkingResolutionPersistenceIntegrationTests
         result.TariffSnapshot.TariffSnapshotId.Should().Be(appliedTariffSnapshotId);
         result.TariffSnapshot.GrossAmount.Should().Be(500m);
         result.TariffSnapshot.NetPayable.Should().Be(0m);
-        result.EffectivePayableBasis.Should().NotBeNull();
-        result.EffectivePayableBasis!.StatutoryDiscountApplied.Should().BeTrue();
-        result.EffectivePayableBasis.StatutoryDiscountValidationId.Should().Be(expectedLineage.ValidationId);
-        result.EffectivePayableBasis.StatutoryDiscountApplicationId.Should().Be(expectedLineage.ApplicationId);
-        result.EffectivePayableBasis.StatutoryDiscountDecisionCommandId.Should().Be(expectedLineage.DecisionCommandId);
-        result.EffectivePayableBasis.OriginalTariffSnapshotId.Should().Be(expectedLineage.OriginalTariffSnapshotId);
-        result.EffectivePayableBasis.EffectiveTariffSnapshotId.Should().Be(appliedTariffSnapshotId);
-        result.EffectivePayableBasis.AppliedTariffSnapshotId.Should().Be(appliedTariffSnapshotId);
-        result.EffectivePayableBasis.PolicyResolutionBasis.Should().Be("LOCAL_ORDINANCE_APPLIED");
-        result.EffectivePayableBasis.AppliedPolicyReferenceId.Should().Be(expectedLineage.AppliedPolicyReferenceId);
-        result.EffectivePayableBasis.BenefitType.Should().Be("STATUTORY_DISCOUNT_VAT_EXEMPT");
-        result.EffectivePayableBasis.EntitlementType.Should().Be("SENIOR_CITIZEN");
-        result.EffectivePayableBasis.StatutoryDiscountAmountMinorUnits.Should().Be(44643);
-        result.EffectivePayableBasis.FinalPayableAmountMinorUnits.Should().Be(0);
-        result.EffectivePayableBasis.StatutoryDiscountDecisionTimestamp.Should().Be(expectedLineage.DecisionTimestamp);
         var state = await ReadAppliedStatutoryRevisionStateAsync(initial.ParkingSession.ParkingSessionId);
         state.TotalTariffSnapshots.Should().Be(2);
         state.ActiveTariffSnapshots.Should().Be(0);
@@ -1180,40 +1160,6 @@ public sealed class VendorParkingResolutionPersistenceIntegrationTests
         return appliedTariffSnapshotId;
     }
 
-    private static async Task<StatutoryLineageState> ReadStatutoryLineageAsync(Guid appliedTariffSnapshotId)
-    {
-        await using var connection = new NpgsqlConnection(
-            CentralPmsIntegrationTestConfiguration.RequireDatabaseConnectionString());
-        await connection.OpenAsync();
-        await using var command = new NpgsqlCommand(
-            """
-            SELECT
-                application.statutory_discount_validation_id,
-                application.statutory_discount_payable_basis_application_id,
-                decision.statutory_discount_decision_command_id,
-                application.original_tariff_snapshot_id,
-                decision.applied_policy_reference_id,
-                COALESCE(decision.decided_at, decision.applied_at, decision.created_at)
-            FROM discounts.statutory_discount_payable_basis_applications AS application
-            INNER JOIN discounts.statutory_discount_decision_commands AS decision
-              ON decision.payable_basis_application_id =
-                 application.statutory_discount_payable_basis_application_id
-             AND decision.statutory_discount_validation_id = application.statutory_discount_validation_id
-            WHERE application.applied_tariff_snapshot_id = @applied_tariff_snapshot_id;
-            """,
-            connection);
-        command.Parameters.Add("applied_tariff_snapshot_id", NpgsqlDbType.Uuid).Value = appliedTariffSnapshotId;
-        await using var reader = await command.ExecuteReaderAsync();
-        (await reader.ReadAsync()).Should().BeTrue();
-        return new StatutoryLineageState(
-            reader.GetGuid(0),
-            reader.GetGuid(1),
-            reader.GetGuid(2),
-            reader.GetGuid(3),
-            reader.IsDBNull(4) ? null : reader.GetGuid(4),
-            reader.GetFieldValue<DateTimeOffset>(5));
-    }
-
     private static async Task<long> CountAppliedStatutoryPayableBasesAsync(Guid parkingSessionId)
     {
         await using var connection = new NpgsqlConnection(CentralPmsIntegrationTestConfiguration.RequireDatabaseConnectionString());
@@ -1737,12 +1683,4 @@ public sealed class VendorParkingResolutionPersistenceIntegrationTests
         DateTimeOffset FinalizedAt,
         string? FailureReasonCode,
         long RowVersion);
-
-    private sealed record StatutoryLineageState(
-        Guid ValidationId,
-        Guid ApplicationId,
-        Guid DecisionCommandId,
-        Guid OriginalTariffSnapshotId,
-        Guid? AppliedPolicyReferenceId,
-        DateTimeOffset DecisionTimestamp);
 }
