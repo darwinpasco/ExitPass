@@ -249,6 +249,41 @@ public sealed class AubQrphClientTests
     }
 
     [Fact]
+    public async Task CreateAsync_WhenHttpErrorBodyReadThrows_RetainsAuthoritativeHttpFailureWithoutProviderFields()
+    {
+        using var fixture = new AubQrphTestFixture();
+        var handler = new CapturingHandler((_, _) => new HttpResponseMessage(HttpStatusCode.Unauthorized)
+        {
+            Content = new ThrowingReadHttpContent()
+        });
+
+        var exception = await Assert.ThrowsAsync<AubQrphProtocolException>(() =>
+            fixture.CreateClient(handler).CreateAsync(
+                new AubQrphCreateRequest(
+                    "EP_ORDER_0001",
+                    "Parking",
+                    5000,
+                    Guid.NewGuid().ToString("D"),
+                    DateTimeOffset.UtcNow.AddMinutes(15)),
+                CancellationToken.None));
+
+        Assert.Equal("AUB_QRPH_HTTP_CONFIGURATION_REJECTED", exception.Code);
+        Assert.Equal(AubQrphFailureClassification.SecurityOrConfiguration, exception.Classification);
+        var diagnostic = Assert.IsType<AubQrphResponseDiagnostic>(exception.Diagnostic);
+        Assert.Equal(401, diagnostic.HttpStatusCode);
+        Assert.Equal(AubQrphClient.CreateService, diagnostic.Operation);
+        Assert.Equal("CREATE_HTTP_RESPONSE", diagnostic.FailureStage);
+        Assert.Equal("AUB_QRPH_HTTP_CONFIGURATION_REJECTED", diagnostic.InternalDiagnosticCode);
+        Assert.Equal(AubQrphSignatureState.NotEvaluated, diagnostic.SignatureState);
+        Assert.Equal("UNVERIFIED", diagnostic.ProviderTextVerification);
+        Assert.Null(diagnostic.Status);
+        Assert.Null(diagnostic.Message);
+        Assert.Null(diagnostic.ResultCode);
+        Assert.Null(diagnostic.ErrorCode);
+        Assert.Null(diagnostic.ErrorMessage);
+    }
+
+    [Fact]
     public async Task CreateAsync_WhenHttp200ErrorIsUnsigned_RetainsTextAsUnverifiedAndRejectsSignature()
     {
         using var fixture = new AubQrphTestFixture();
@@ -694,5 +729,23 @@ public sealed class AubQrphClientTests
         protected override Task<HttpResponseMessage> SendAsync(
             HttpRequestMessage request,
             CancellationToken cancellationToken) => Task.FromException<HttpResponseMessage>(_exception);
+    }
+
+    private sealed class ThrowingReadHttpContent : HttpContent
+    {
+        protected override Task SerializeToStreamAsync(Stream stream, TransportContext? context) =>
+            Task.FromException(new HttpRequestException("synthetic response-body read failure"));
+
+        protected override Task<Stream> CreateContentReadStreamAsync() =>
+            Task.FromException<Stream>(new HttpRequestException("synthetic response-body read failure"));
+
+        protected override Task<Stream> CreateContentReadStreamAsync(CancellationToken cancellationToken) =>
+            Task.FromException<Stream>(new HttpRequestException("synthetic response-body read failure"));
+
+        protected override bool TryComputeLength(out long length)
+        {
+            length = 0;
+            return false;
+        }
     }
 }

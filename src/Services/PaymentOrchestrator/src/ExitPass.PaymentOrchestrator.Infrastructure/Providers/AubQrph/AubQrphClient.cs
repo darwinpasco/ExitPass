@@ -617,7 +617,7 @@ public sealed class AubQrphClient
             }
         }
         catch (Exception exception) when (
-            (exception is AubQrphProtocolException or IOException) ||
+            (exception is AubQrphProtocolException or HttpRequestException or IOException) ||
             (exception is OperationCanceledException && !callerCancellationToken.IsCancellationRequested))
         {
             // HTTP status remains authoritative for transport classification. A missing,
