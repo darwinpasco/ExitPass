@@ -14,6 +14,8 @@ namespace ExitPass.PaymentOrchestrator.Contracts.Providers;
 /// </summary>
 public static class ProviderProductCode
 {
+    private const string LegacyAubQrPhDevelopment = "AUB_QRPH_DEV";
+
     /// <summary>
     /// PayMongo Checkout Session product code.
     /// </summary>
@@ -33,4 +35,15 @@ public static class ProviderProductCode
     /// AUB merchant-presented QRPh product and canonical payment-rail code for every environment.
     /// </summary>
     public const string AubQrPh = "AUB_QRPH";
+
+    /// <summary>
+    /// Determines whether a persisted product value identifies the canonical AUB QRPh
+    /// product or the supported legacy development value. The legacy value is accepted
+    /// only when recovering an existing binding; new provider registrations and requests
+    /// must use <see cref="AubQrPh"/>.
+    /// </summary>
+    public static bool IsPersistedAubQrPh(string? value) =>
+        string.Equals(value, AubQrPh, StringComparison.OrdinalIgnoreCase) ||
+        string.Equals(value, LegacyAubQrPhDevelopment, StringComparison.OrdinalIgnoreCase);
+
 }

@@ -541,10 +541,6 @@ public sealed class StatutoryDiscountCanonicalDatabaseFixture : IAsyncLifetime
                     Path.Combine(patchRoot, "infra", "db", "patches", "ExitPass_Core_PaymentAttemptPaymentMethod_v1.3.sql"),
                     ValidatorPath: null),
                 new ApplicationSchemaSource(
-                    "canonical payment-attempt creation routine",
-                    Path.Combine(patchRoot, "infra", "db", "patches", "ExitPass_Core_CreateOrReusePaymentAttempt_v1.2.sql"),
-                    ValidatorPath: null),
-                new ApplicationSchemaSource(
                     "payment-provider routing policy",
                     Path.Combine(patchRoot, "infra", "db", "patches", "ExitPass_PaymentProviderRoutingPolicy_v1.2.sql"),
                     ValidatorPath: null),

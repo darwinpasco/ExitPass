@@ -408,21 +408,25 @@ public static class PaymentRoutineTestHelper
     {
         const string sql = """
             SELECT
-                payment_confirmation_id,
-                payment_attempt_id,
-                provider_transaction_ref AS provider_reference,
-                confirmation_status::text AS provider_status,
-                confirmation_status::text AS confirmation_status,
-                verified_at AS verified_timestamp,
+                confirmation.payment_confirmation_id,
+                confirmation.payment_attempt_id,
+                confirmation.provider_transaction_ref AS provider_reference,
+                confirmation.confirmation_status::text AS provider_status,
+                confirmation.confirmation_status::text AS confirmation_status,
+                confirmation.verified_at AS verified_timestamp,
                 NULL::text AS raw_callback_reference,
                 NULL::boolean AS provider_signature_valid,
                 NULL::text AS provider_payload_hash,
-                confirmed_amount AS amount_confirmed,
-                currency_code,
-                created_at,
-                created_by_service_identity_id::text AS created_by
-            FROM core.payment_confirmations
-            WHERE payment_confirmation_id = @payment_confirmation_id;
+                confirmation.confirmed_amount AS amount_confirmed,
+                confirmation.currency_code,
+                confirmation.created_at,
+                confirmation.created_by_service_identity_id::text AS created_by,
+                confirmation.payment_rail_id,
+                rail.rail_code AS payment_rail_code
+            FROM core.payment_confirmations confirmation
+            LEFT JOIN payments.payment_rails rail
+              ON rail.payment_rail_id = confirmation.payment_rail_id
+            WHERE confirmation.payment_confirmation_id = @payment_confirmation_id;
             """;
 
         await using var connection = new NpgsqlConnection(connectionString);
@@ -454,7 +458,11 @@ public static class PaymentRoutineTestHelper
             AmountConfirmed: reader.GetDecimal(reader.GetOrdinal("amount_confirmed")),
             CurrencyCode: reader.GetString(reader.GetOrdinal("currency_code")),
             CreatedAt: reader.GetFieldValue<DateTimeOffset>(reader.GetOrdinal("created_at")),
-            CreatedBy: reader.GetString(reader.GetOrdinal("created_by")));
+            CreatedBy: reader.GetString(reader.GetOrdinal("created_by")),
+            PaymentRailId: reader.IsDBNull(reader.GetOrdinal("payment_rail_id"))
+                ? null
+                : reader.GetGuid(reader.GetOrdinal("payment_rail_id")),
+            PaymentRailCode: ReadStringNullable(reader, "payment_rail_code"));
     }
 
     /// <summary>
@@ -906,6 +914,8 @@ public static class PaymentRoutineTestHelper
     /// <param name="CurrencyCode">Currency code of the confirmed amount.</param>
     /// <param name="CreatedAt">Row creation timestamp.</param>
     /// <param name="CreatedBy">Actor recorded as the creator of the row.</param>
+    /// <param name="PaymentRailId">Payment rail bound directly to the confirmation.</param>
+    /// <param name="PaymentRailCode">Canonical rail bound directly to the confirmation.</param>
     public sealed record PaymentConfirmationRow(
         Guid PaymentConfirmationId,
         Guid PaymentAttemptId,
@@ -919,7 +929,9 @@ public static class PaymentRoutineTestHelper
         decimal AmountConfirmed,
         string CurrencyCode,
         DateTimeOffset CreatedAt,
-        string CreatedBy);
+        string CreatedBy,
+        Guid? PaymentRailId,
+        string? PaymentRailCode);
 
     /// <summary>
     /// Projection of a persisted exit-authorization row used by integration tests.

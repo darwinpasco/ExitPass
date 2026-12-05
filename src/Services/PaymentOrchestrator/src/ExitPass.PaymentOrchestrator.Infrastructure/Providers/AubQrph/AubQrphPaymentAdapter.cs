@@ -50,7 +50,7 @@ public sealed class AubQrphPaymentAdapter : IPaymentProviderAdapter, IProviderSt
 
     public string ProviderCode => ExitPass.PaymentOrchestrator.Contracts.Providers.ProviderCode.Aub;
 
-    public string ProviderProduct => _options.ProviderProductCode;
+    public string ProviderProduct => ProviderProductCode.AubQrPh;
 
     public async Task<CreateProviderPaymentSessionResult> CreatePaymentSessionAsync(
         CreateProviderPaymentSessionCommand command,

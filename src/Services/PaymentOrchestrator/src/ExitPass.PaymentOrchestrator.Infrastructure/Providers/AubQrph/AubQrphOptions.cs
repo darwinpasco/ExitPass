@@ -64,7 +64,13 @@ public sealed class AubQrphOptions
         if (string.IsNullOrWhiteSpace(PlatformVerificationKeyPath)) errors.Add("PlatformVerificationKeyPath is required.");
         if (!IsSha256Fingerprint(PlatformVerificationKeySpkiSha256)) errors.Add("PlatformVerificationKeySpkiSha256 must contain 64 hexadecimal characters.");
         if (string.IsNullOrWhiteSpace(MerchantCreateIp)) errors.Add("MerchantCreateIp is required.");
-        if (string.IsNullOrWhiteSpace(ProviderProductCode)) errors.Add("ProviderProductCode is required.");
+        if (!string.Equals(
+                ProviderProductCode,
+                ExitPass.PaymentOrchestrator.Contracts.Providers.ProviderProductCode.AubQrPh,
+                StringComparison.Ordinal))
+        {
+            errors.Add("ProviderProductCode must be AUB_QRPH.");
+        }
         if (TimeoutSeconds is < 1 or > 60) errors.Add("TimeoutSeconds must be between 1 and 60.");
         if (QrExpiryMinutes is < 1 or > 1_440) errors.Add("QrExpiryMinutes must be between 1 and 1440.");
         return errors;

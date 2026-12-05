@@ -93,7 +93,7 @@ public sealed class RecoverProviderPaymentOutcomeHandlerTests
     }
 
     [Fact]
-    public async Task HandleAsync_WhenAubCreateResponseWasLost_UsesPersistedAttemptReservationWithoutInventingInvoice()
+    public async Task HandleAsync_WhenLegacyAubCreateResponseWasLost_UsesPersistedAttemptReservationWithoutInventingInvoice()
     {
         var repository = Substitute.For<IProviderSessionRepository>();
         var session = CreateAubLostCreateReservation();
@@ -139,7 +139,7 @@ public sealed class RecoverProviderPaymentOutcomeHandlerTests
     }
 
     [Fact]
-    public async Task HandleAsync_WhenCentralReportingTemporarilyFails_RetryKeepsMerchantOrderAndProviderTransactionDistinct()
+    public async Task HandleAsync_WhenLegacyAubCentralReportingTemporarilyFails_RetryKeepsMerchantOrderAndProviderTransactionDistinct()
     {
         var repository = Substitute.For<IProviderSessionRepository>();
         var session = CreateAubProviderSession(providerReference: null);
@@ -263,7 +263,7 @@ public sealed class RecoverProviderPaymentOutcomeHandlerTests
             Guid.Parse("ee7e9805-c355-49b5-a775-bcded171c6af"),
             PaymentAttemptId,
             "AUB",
-            "AUB_QRPH",
+            "AUB_QRPH_DEV",
             string.Empty,
             null,
             "PENDING",
@@ -288,7 +288,7 @@ public sealed class RecoverProviderPaymentOutcomeHandlerTests
             Guid.Parse("fe7e9805-c355-49b5-a775-bcded171c6b0"),
             PaymentAttemptId,
             "AUB",
-            "AUB_QRPH",
+            "AUB_QRPH_DEV",
             "1234567890123456",
             providerReference,
             "PENDING",

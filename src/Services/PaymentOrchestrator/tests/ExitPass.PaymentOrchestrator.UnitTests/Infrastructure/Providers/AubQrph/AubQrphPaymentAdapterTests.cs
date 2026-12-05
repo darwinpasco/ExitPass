@@ -11,6 +11,37 @@ public sealed class AubQrphPaymentAdapterTests
     private static readonly Guid PaymentAttemptId = Guid.Parse("0f72002a-78c0-4d7e-b7c1-926c44665f3a");
 
     [Fact]
+    public void ProviderProduct_WhenConfigurationContainsLegacyOverride_RemainsCanonicalAndValidationRejectsOverride()
+    {
+        using var fixture = new AubQrphTestFixture();
+        var staleOptions = new AubQrphOptions
+        {
+            Enabled = fixture.Options.Enabled,
+            GatewayUrl = fixture.Options.GatewayUrl,
+            MerchantId = fixture.Options.MerchantId,
+            MerchantProfile = fixture.Options.MerchantProfile,
+            Environment = fixture.Options.Environment,
+            SigningPrivateKeyPath = fixture.Options.SigningPrivateKeyPath,
+            SigningPublicKeySpkiSha256 = fixture.Options.SigningPublicKeySpkiSha256,
+            PlatformVerificationKeyPath = fixture.Options.PlatformVerificationKeyPath,
+            PlatformVerificationKeySpkiSha256 = fixture.Options.PlatformVerificationKeySpkiSha256,
+            NotificationUrl = fixture.Options.NotificationUrl,
+            MerchantCreateIp = fixture.Options.MerchantCreateIp,
+            ProviderProductCode = "AUB_QRPH_DEV",
+            TimeoutSeconds = fixture.Options.TimeoutSeconds,
+            QrExpiryMinutes = fixture.Options.QrExpiryMinutes
+        };
+        var adapter = new AubQrphPaymentAdapter(
+            fixture.CreateClient(new CapturingHandler((_, _) => CapturingHandler.Xml(string.Empty))),
+            Options.Create(staleOptions),
+            fixture.Codec,
+            fixture.SignatureService);
+
+        Assert.Equal("AUB_QRPH", adapter.ProviderProduct);
+        Assert.Contains("ProviderProductCode must be AUB_QRPH.", staleOptions.Validate());
+    }
+
+    [Fact]
     public async Task CreatePaymentSessionAsync_WithQrPh_MapsExplicitQrHandoff()
     {
         using var fixture = new AubQrphTestFixture();

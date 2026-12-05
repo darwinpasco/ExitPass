@@ -28,6 +28,7 @@ public sealed class WebPayPaymentIntentHandler
     private const string ActivePaymentAttemptExists = "ACTIVE_PAYMENT_ATTEMPT_EXISTS";
     private const string ApprovedDecisionResult = "APPROVED";
     private const string AppliedApplicationStatus = "APPLIED";
+    private const int CommercialTermsEvidenceSchemaVersion = 1;
 
     private readonly ICentralPmsWebPayClient _centralPmsClient;
     private readonly IPaymentProviderRoutingPolicyResolver _routingPolicyResolver;
@@ -418,7 +419,8 @@ public sealed class WebPayPaymentIntentHandler
                     cancelUrl,
                     "/v1/provider/webhooks",
                     metadata,
-                    customerDisplayName),
+                    customerDisplayName,
+                    BuildOriginalCommercialTerms(resolvedParking)),
                 cancellationToken);
         }
         catch (ProviderSessionInitiationPendingException exception)
@@ -737,7 +739,8 @@ public sealed class WebPayPaymentIntentHandler
                     cancelUrl,
                     "/v1/provider/webhooks",
                     metadata,
-                    BuildCustomerDisplayName()),
+                    BuildCustomerDisplayName(),
+                    BuildOriginalCommercialTerms(fallbackParking)),
                 cancellationToken);
 
             _metrics.WebPayPaymentIntentCreated(paymentMethod, secondaryProvider);
@@ -810,6 +813,21 @@ public sealed class WebPayPaymentIntentHandler
         Guid correlationId,
         CancellationToken cancellationToken)
     {
+        if (!TryReadOriginalCommercialTerms(
+                rejectedPrimary,
+                request.StatutoryDiscountDecisionCommandId,
+                correlationId,
+                out var authoritativeOriginalParking))
+        {
+            return PaymentAttemptResolution.Failure(BuildProviderReconciliationError(
+                rejectedPrimary,
+                originalParking,
+                paymentMethod,
+                originalParking.NetPayableMinorUnits!.Value,
+                originalParking.Currency!,
+                correlationId));
+        }
+
         var statusResult = await _centralPmsClient.GetPaymentAttemptStatusAsync(
             rejectedPrimary.PaymentAttemptId,
             correlationId,
@@ -823,7 +841,7 @@ public sealed class WebPayPaymentIntentHandler
         if (!MatchesRejectedPrimaryAttempt(
                 status,
                 rejectedPrimary,
-                originalParking,
+                authoritativeOriginalParking,
                 paymentMethod))
         {
             return PaymentAttemptResolution.Failure(BuildProviderReconciliationError(
@@ -864,7 +882,7 @@ public sealed class WebPayPaymentIntentHandler
 
         var refreshed = await RefreshEquivalentFallbackParkingAsync(
             request,
-            originalParking,
+            authoritativeOriginalParking,
             paymentMethod,
             rejectedPrimary.ProviderCode,
             secondaryProvider,
@@ -1092,6 +1110,193 @@ public sealed class WebPayPaymentIntentHandler
              string.Equals(request.ExpectedCurrency, refreshed.Currency, StringComparison.OrdinalIgnoreCase));
     }
 
+    private static bool ProductsIdentifySamePersistedBinding(
+        string providerCode,
+        string left,
+        string right) =>
+        (string.Equals(providerCode, ProviderCode.Aub, StringComparison.OrdinalIgnoreCase) &&
+         ProviderProductCode.IsPersistedAubQrPh(left) &&
+         ProviderProductCode.IsPersistedAubQrPh(right)) ||
+        string.Equals(left, right, StringComparison.OrdinalIgnoreCase);
+
+    private static ProviderPaymentCommercialTerms? BuildOriginalCommercialTerms(
+        CentralPmsResolvedParking parking)
+    {
+        if (parking.ParkingSessionId is not { } parkingSessionId || parkingSessionId == Guid.Empty ||
+            parking.TariffSnapshotId is not { } tariffSnapshotId || tariffSnapshotId == Guid.Empty ||
+            parking.GrossAmountMinorUnits is not { } grossAmountMinorUnits || grossAmountMinorUnits < 0 ||
+            parking.CouponDiscountAmountMinorUnits is not { } couponDiscountAmountMinorUnits || couponDiscountAmountMinorUnits < 0 ||
+            parking.NetPayableMinorUnits is not { } netPayableMinorUnits || netPayableMinorUnits < 0 ||
+            string.IsNullOrWhiteSpace(parking.Currency) ||
+            string.IsNullOrWhiteSpace(parking.VendorSystemId))
+        {
+            return null;
+        }
+
+        return new ProviderPaymentCommercialTerms(
+            CommercialTermsEvidenceSchemaVersion,
+            parkingSessionId,
+            tariffSnapshotId,
+            parking.SiteGroupId,
+            parking.SiteId,
+            parking.VendorSystemId,
+            BlankToNull(parking.TicketReference),
+            BlankToNull(parking.PlateNumber),
+            parking.EntryTime,
+            grossAmountMinorUnits,
+            couponDiscountAmountMinorUnits,
+            netPayableMinorUnits,
+            parking.Currency,
+            BlankToNull(parking.TariffName),
+            BlankToNull(parking.TariffVersion),
+            BlankToNull(parking.TariffSource),
+            BlankToNull(parking.VehicleTypeCode),
+            parking.ManualExitRequired,
+            parking.StatutoryDiscountApplied,
+            parking.StatutoryDiscountValidationId,
+            parking.StatutoryDiscountApplicationId,
+            parking.StatutoryDiscountDecisionCommandId,
+            parking.OriginalTariffSnapshotId,
+            parking.EffectiveTariffSnapshotId,
+            parking.AppliedTariffSnapshotId,
+            BlankToNull(parking.PolicyResolutionBasis),
+            parking.StatutoryDiscountPolicyReferenceId,
+            BlankToNull(parking.BenefitType),
+            BlankToNull(parking.StatutoryDiscountEntitlementType),
+            parking.StatutoryDiscountAmountMinorUnits,
+            parking.StatutoryDiscountFinalPayableMinorUnits,
+            parking.StatutoryDiscountDecisionTimestamp);
+    }
+
+    private static bool TryReadOriginalCommercialTerms(
+        ProviderSessionRecord providerSession,
+        Guid? expectedStatutoryDecisionCommandId,
+        Guid correlationId,
+        out CentralPmsResolvedParking parking)
+    {
+        parking = default!;
+        if (string.IsNullOrWhiteSpace(providerSession.RequestPayloadJson))
+        {
+            return false;
+        }
+
+        try
+        {
+            var request = JsonSerializer.Deserialize<InitiateProviderPaymentRequest>(providerSession.RequestPayloadJson);
+            var terms = request?.OriginalCommercialTerms;
+            if (request is null ||
+                terms is null ||
+                terms.SchemaVersion != CommercialTermsEvidenceSchemaVersion ||
+                terms.ParkingSessionId == Guid.Empty ||
+                terms.TariffSnapshotId == Guid.Empty ||
+                terms.GrossAmountMinorUnits < 0 ||
+                terms.CouponDiscountAmountMinorUnits < 0 ||
+                terms.NetPayableMinorUnits < 0 ||
+                string.IsNullOrWhiteSpace(terms.Currency) ||
+                string.IsNullOrWhiteSpace(terms.VendorSystemId) ||
+                !HasCompleteOriginalStatutoryEvidence(terms, expectedStatutoryDecisionCommandId) ||
+                request.PaymentAttemptId != providerSession.PaymentAttemptId ||
+                !string.Equals(request.ProviderCode, providerSession.ProviderCode, StringComparison.OrdinalIgnoreCase) ||
+                !ProductsIdentifySamePersistedBinding(
+                    providerSession.ProviderCode,
+                    request.ProviderProduct,
+                    providerSession.ProviderProduct) ||
+                request.AmountMinor != terms.NetPayableMinorUnits ||
+                providerSession.AmountMinorUnits != terms.NetPayableMinorUnits ||
+                !string.Equals(request.Currency, terms.Currency, StringComparison.OrdinalIgnoreCase) ||
+                !string.Equals(providerSession.CurrencyCode, terms.Currency, StringComparison.OrdinalIgnoreCase) ||
+                (providerSession.ParkingSessionId is Guid persistedParkingSessionId &&
+                 persistedParkingSessionId != terms.ParkingSessionId))
+            {
+                return false;
+            }
+
+            parking = new CentralPmsResolvedParking(
+                terms.ParkingSessionId,
+                terms.TariffSnapshotId,
+                terms.NetPayableMinorUnits,
+                terms.Currency,
+                terms.VendorSystemId,
+                correlationId,
+                TicketReference: terms.TicketReference,
+                PlateNumber: terms.PlateNumber,
+                EntryTime: terms.EntryTime,
+                SiteGroupId: terms.SiteGroupId,
+                SiteId: terms.SiteId,
+                TariffSource: terms.TariffSource,
+                ManualExitRequired: terms.ManualExitRequired,
+                VehicleTypeCode: terms.VehicleTypeCode,
+                TariffVersion: terms.TariffVersion,
+                StatutoryDiscountApplied: terms.StatutoryDiscountApplied,
+                StatutoryDiscountValidationId: terms.StatutoryDiscountValidationId,
+                StatutoryDiscountApplicationId: terms.StatutoryDiscountApplicationId,
+                StatutoryDiscountDecisionCommandId: terms.StatutoryDiscountDecisionCommandId,
+                OriginalTariffSnapshotId: terms.OriginalTariffSnapshotId,
+                EffectiveTariffSnapshotId: terms.EffectiveTariffSnapshotId,
+                AppliedTariffSnapshotId: terms.AppliedTariffSnapshotId,
+                PolicyResolutionBasis: terms.PolicyResolutionBasis,
+                StatutoryDiscountPolicyReferenceId: terms.StatutoryDiscountPolicyReferenceId,
+                BenefitType: terms.BenefitType,
+                StatutoryDiscountEntitlementType: terms.StatutoryDiscountEntitlementType,
+                StatutoryDiscountAmountMinorUnits: terms.StatutoryDiscountAmountMinorUnits,
+                StatutoryDiscountFinalPayableMinorUnits: terms.StatutoryDiscountFinalPayableMinorUnits,
+                StatutoryDiscountDecisionTimestamp: terms.StatutoryDiscountDecisionTimestamp,
+                GrossAmountMinorUnits: terms.GrossAmountMinorUnits,
+                CouponDiscountAmountMinorUnits: terms.CouponDiscountAmountMinorUnits)
+            {
+                TariffName = terms.TariffName
+            };
+            return true;
+        }
+        catch (JsonException)
+        {
+            return false;
+        }
+        catch (NotSupportedException)
+        {
+            return false;
+        }
+    }
+
+    private static bool HasCompleteOriginalStatutoryEvidence(
+        ProviderPaymentCommercialTerms terms,
+        Guid? expectedDecisionCommandId)
+    {
+        if (!terms.StatutoryDiscountApplied)
+        {
+            return !expectedDecisionCommandId.HasValue &&
+                !terms.StatutoryDiscountValidationId.HasValue &&
+                !terms.StatutoryDiscountApplicationId.HasValue &&
+                !terms.StatutoryDiscountDecisionCommandId.HasValue &&
+                !terms.OriginalTariffSnapshotId.HasValue &&
+                !terms.EffectiveTariffSnapshotId.HasValue &&
+                !terms.AppliedTariffSnapshotId.HasValue &&
+                string.IsNullOrWhiteSpace(terms.PolicyResolutionBasis) &&
+                !terms.StatutoryDiscountPolicyReferenceId.HasValue &&
+                string.IsNullOrWhiteSpace(terms.BenefitType) &&
+                string.IsNullOrWhiteSpace(terms.StatutoryDiscountEntitlementType) &&
+                !terms.StatutoryDiscountAmountMinorUnits.HasValue &&
+                !terms.StatutoryDiscountFinalPayableMinorUnits.HasValue &&
+                !terms.StatutoryDiscountDecisionTimestamp.HasValue;
+        }
+
+        return terms.StatutoryDiscountValidationId is { } validationId && validationId != Guid.Empty &&
+            terms.StatutoryDiscountApplicationId is { } applicationId && applicationId != Guid.Empty &&
+            terms.StatutoryDiscountDecisionCommandId is { } decisionCommandId && decisionCommandId != Guid.Empty &&
+            (!expectedDecisionCommandId.HasValue || expectedDecisionCommandId.Value == decisionCommandId) &&
+            terms.OriginalTariffSnapshotId is { } originalSnapshotId && originalSnapshotId != Guid.Empty &&
+            terms.EffectiveTariffSnapshotId == terms.TariffSnapshotId &&
+            terms.AppliedTariffSnapshotId == terms.TariffSnapshotId &&
+            originalSnapshotId != terms.TariffSnapshotId &&
+            !string.IsNullOrWhiteSpace(terms.PolicyResolutionBasis) &&
+            terms.StatutoryDiscountPolicyReferenceId is { } policyReferenceId && policyReferenceId != Guid.Empty &&
+            !string.IsNullOrWhiteSpace(terms.BenefitType) &&
+            !string.IsNullOrWhiteSpace(terms.StatutoryDiscountEntitlementType) &&
+            terms.StatutoryDiscountAmountMinorUnits is >= 0 &&
+            terms.StatutoryDiscountFinalPayableMinorUnits == terms.NetPayableMinorUnits &&
+            terms.StatutoryDiscountDecisionTimestamp.HasValue;
+    }
+
     private static bool HasEquivalentStatutoryPayableBasis(
         CentralPmsResolvedParking original,
         CentralPmsResolvedParking refreshed)
@@ -1124,8 +1329,7 @@ public sealed class WebPayPaymentIntentHandler
             original.StatutoryDiscountAmountMinorUnits == refreshed.StatutoryDiscountAmountMinorUnits &&
             original.StatutoryDiscountFinalPayableMinorUnits == refreshed.StatutoryDiscountFinalPayableMinorUnits &&
             original.StatutoryDiscountDecisionTimestamp == refreshed.StatutoryDiscountDecisionTimestamp &&
-            (original.TariffSnapshotId == refreshed.TariffSnapshotId ||
-             original.OriginalTariffSnapshotId == refreshed.OriginalTariffSnapshotId);
+            original.OriginalTariffSnapshotId == refreshed.OriginalTariffSnapshotId;
     }
 
     private static bool HasConsistentAppliedStatutorySnapshot(CentralPmsResolvedParking parking) =>
@@ -1333,10 +1537,10 @@ public sealed class WebPayPaymentIntentHandler
             return WebPayPaymentIntentResult.Failure(MapCentralPmsError(statusResult.Error, correlationId));
         }
 
-        if (!string.Equals(
+        if (!ProductsIdentifySamePersistedBinding(
+                providerSession.ProviderCode,
                 providerSession.ProviderProduct,
-                expectedProviderProduct,
-                StringComparison.OrdinalIgnoreCase) ||
+                expectedProviderProduct) ||
             !MatchesReusableProviderSessionAttempt(
                 statusResult.Value,
                 providerSession,

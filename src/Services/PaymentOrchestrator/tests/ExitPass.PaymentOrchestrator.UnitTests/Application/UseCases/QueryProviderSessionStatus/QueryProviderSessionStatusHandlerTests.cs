@@ -507,14 +507,14 @@ public sealed class QueryProviderSessionStatusHandlerTests
     }
 
     [Fact]
-    public async Task HandleAsync_WhenAubTransactionWasPersistedByNotification_KeepsMerchantOrderForInquiry()
+    public async Task HandleAsync_WhenLegacyAubProductWasPersisted_OrdinaryInquiryKeepsOrderAndTransactionBindings()
     {
         var repository = Substitute.For<IProviderSessionRepository>();
         var session = new ProviderSessionRecord(
             Guid.Parse("30000000-0000-0000-0000-000000000003"),
             Guid.Parse("be88ff8e-90a7-45a7-bb7d-3505cfce9076"),
             "AUB",
-            "AUB_QRPH",
+            "AUB_QRPH_DEV",
             "1234567890123456",
             "AUB-TXN-1",
             "PENDING",
@@ -558,10 +558,14 @@ public sealed class QueryProviderSessionStatusHandlerTests
                 Diagnostics: new Dictionary<string, string>()));
         var handler = CreateHandler(repository, adapter);
 
-        await handler.HandleAsync(
-            new QueryProviderSessionStatusCommand("AUB", "AUB_QRPH", session.ProviderSessionId, CorrelationId),
+        var result = await handler.HandleAsync(
+            new QueryProviderSessionStatusCommand("AUB", "AUB_QRPH_DEV", session.ProviderSessionId, CorrelationId),
             CancellationToken.None);
 
+        Assert.Equal("AUB_QRPH", result.ProviderProduct);
+        Assert.Equal("AUB_DEV", session.MerchantProfileCode);
+        Assert.Equal("EP_ORDER_0001", session.MerchantOrderReference);
+        Assert.Equal("AUB-TXN-1", session.ProviderReference);
         await adapter.Received(1).QueryProviderSessionStatusAsync(
             Arg.Is<ProviderStatusQueryCommand>(query =>
                 query.ProviderSessionId == session.ProviderSessionId &&

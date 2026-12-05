@@ -90,13 +90,57 @@ public sealed class InitiateProviderPaymentHandlerTests
                 [AubQrphPaymentAdapter.MerchantProfileCodeMetadataKey] = "AUB_DEV",
                 [AubQrphPaymentAdapter.MerchantIdMetadataKey] = fixture.Options.MerchantId,
                 [AubQrphPaymentAdapter.ProviderEnvironmentMetadataKey] = "TEST"
-            });
+            },
+            CustomerDisplayName: null,
+            OriginalCommercialTerms: new ProviderPaymentCommercialTerms(
+                SchemaVersion: 1,
+                ParkingSessionId: parkingSessionId,
+                TariffSnapshotId: Guid.Parse("dddddddd-0000-0000-0000-000000000001"),
+                SiteGroupId: null,
+                SiteId: null,
+                VendorSystemId: "HIKCENTRAL",
+                TicketReference: "25741199001",
+                PlateNumber: "DURABLE1",
+                EntryTime: DateTimeOffset.Parse("2026-12-05T08:00:00+08:00"),
+                GrossAmountMinorUnits: 5000,
+                CouponDiscountAmountMinorUnits: 0,
+                NetPayableMinorUnits: 5000,
+                Currency: "PHP",
+                TariffName: "TEST TARIFF",
+                TariffVersion: "v1",
+                TariffSource: "HIKCENTRAL",
+                VehicleTypeCode: "CAR",
+                ManualExitRequired: false,
+                StatutoryDiscountApplied: false,
+                StatutoryDiscountValidationId: null,
+                StatutoryDiscountApplicationId: null,
+                StatutoryDiscountDecisionCommandId: null,
+                OriginalTariffSnapshotId: null,
+                EffectiveTariffSnapshotId: null,
+                AppliedTariffSnapshotId: null,
+                PolicyResolutionBasis: null,
+                StatutoryDiscountPolicyReferenceId: null,
+                BenefitType: null,
+                StatutoryDiscountEntitlementType: null,
+                StatutoryDiscountAmountMinorUnits: null,
+                StatutoryDiscountFinalPayableMinorUnits: null,
+                StatutoryDiscountDecisionTimestamp: null));
 
         var initiated = await initiate.HandleAsync(request, CancellationToken.None);
         var persistedAfterCreate = Assert.Single(repository.Records);
         Assert.Null(initiated.ProviderReference);
         Assert.Null(persistedAfterCreate.ProviderReference);
         Assert.Equal("EP_ORDER_0001", persistedAfterCreate.MerchantOrderReference);
+        using (var persistedRequest = JsonDocument.Parse(persistedAfterCreate.RequestPayloadJson))
+        {
+            var commercialTerms = persistedRequest.RootElement.GetProperty("OriginalCommercialTerms");
+            Assert.Equal(1, commercialTerms.GetProperty("SchemaVersion").GetInt32());
+            Assert.Equal(5000, commercialTerms.GetProperty("GrossAmountMinorUnits").GetInt64());
+            Assert.Equal(0, commercialTerms.GetProperty("CouponDiscountAmountMinorUnits").GetInt64());
+            Assert.Equal(5000, commercialTerms.GetProperty("NetPayableMinorUnits").GetInt64());
+            Assert.Equal("PHP", commercialTerms.GetProperty("Currency").GetString());
+        }
+        Assert.DoesNotContain("OriginalCommercialTerms", transport.RequestBodies[0], StringComparison.Ordinal);
 
         var query = new QueryProviderSessionStatusHandler(
             NullLogger<QueryProviderSessionStatusHandler>.Instance,

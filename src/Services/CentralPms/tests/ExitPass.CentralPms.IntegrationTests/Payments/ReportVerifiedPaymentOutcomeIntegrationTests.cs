@@ -1,7 +1,9 @@
 using ExitPass.CentralPms.IntegrationTests.Api;
 using ExitPass.CentralPms.IntegrationTests.Shared;
+using ExitPass.CentralPms.Application.ManagementPlatform;
 using ExitPass.CentralPms.Application.Payments;
 using ExitPass.CentralPms.Application.VendorParking.Routing;
+using ExitPass.CentralPms.Infrastructure.ManagementPlatform;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using System.Net;
@@ -454,6 +456,34 @@ public sealed class ReportVerifiedPaymentOutcomeIntegrationTests
             Assert.Equal(created.PaymentAttemptId, persistedConfirmation!.PaymentAttemptId);
             Assert.Equal(providerReference, persistedConfirmation.ProviderReference);
             Assert.Equal("PHP", persistedConfirmation.CurrencyCode);
+            Assert.NotNull(persistedConfirmation.PaymentRailId);
+            Assert.NotEqual(Guid.Empty, persistedConfirmation.PaymentRailId.Value);
+            Assert.Equal("AUB_QRPH", persistedConfirmation.PaymentRailCode);
+
+            var managementRepository = new PostgresManagementPaymentReconciliationReportingRepository(
+                ConnectionString);
+            var managementScope = new ManagementDashboardScopeSnapshot(
+                ManagementDashboardReportingValues.ScopeSite,
+                context.SiteId,
+                "AUB payment reconciliation test site",
+                persistedConfirmation.VerifiedTimestamp,
+                [new ManagementDashboardSiteSnapshot(
+                    context.SiteId,
+                    "ACTIVE",
+                    true,
+                    persistedConfirmation.VerifiedTimestamp)]);
+            var managementResult = await managementRepository.ReadSummaryAsync(
+                managementScope,
+                persistedConfirmation.VerifiedTimestamp.AddMinutes(-1),
+                persistedConfirmation.VerifiedTimestamp.AddMinutes(1),
+                CancellationToken.None);
+            Assert.Equal(ManagementPaymentReconciliationReadStatus.Resolved, managementResult.Status);
+            var aubConfirmation = Assert.Single(
+                managementResult.Snapshot!.Confirmations,
+                row => row.ProviderCode == "AUB" && row.ChannelCode == "AUB_QRPH");
+            Assert.Equal("PHP", aubConfirmation.CurrencyCode);
+            Assert.Equal(1, aubConfirmation.Count);
+            Assert.Equal(100.00m, aubConfirmation.Amount);
             Assert.Equal(2, exitAuthorization.CallCount);
             Assert.All(
                 exitAuthorization.Commands,
