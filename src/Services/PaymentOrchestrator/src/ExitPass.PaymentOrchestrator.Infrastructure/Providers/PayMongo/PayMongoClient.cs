@@ -588,12 +588,12 @@ public sealed class PayMongoClient
                 if (error.ValueKind != JsonValueKind.Object ||
                     !error.TryGetProperty("code", out var code) ||
                     code.ValueKind != JsonValueKind.String ||
-                    string.IsNullOrWhiteSpace(code.GetString()))
+                    !TryValidateProviderReasonCode(code.GetString(), out var validatedCode))
                 {
                     return InvalidErrorEnvelope(hasContradictoryProviderOrderEvidence);
                 }
 
-                reasonCodes.Add(code.GetString()!.Trim());
+                reasonCodes.Add(validatedCode);
             }
 
             if (reasonCodes.Count != 1)
@@ -632,16 +632,51 @@ public sealed class PayMongoClient
             HasCompleteErrorEnvelope: false,
             hasContradictoryProviderOrderEvidence);
 
-    private static bool ContainsContradictoryProviderOrderEvidence(JsonElement root)
+    private static bool TryValidateProviderReasonCode(string? value, out string validated)
     {
-        foreach (var property in root.EnumerateObject())
+        validated = ProviderDiagnosticTokenSafety.OptionalSafeToken(
+                        value,
+                        maximumLength: 64,
+                        lowercaseOnly: true) ??
+                    string.Empty;
+        return validated.Length > 0;
+    }
+
+    private static bool ContainsContradictoryProviderOrderEvidence(JsonElement root) =>
+        ContainsContradictoryProviderOrderEvidence(root, insideErrorEnvelope: false);
+
+    private static bool ContainsContradictoryProviderOrderEvidence(
+        JsonElement element,
+        bool insideErrorEnvelope)
+    {
+        if (element.ValueKind == JsonValueKind.Array)
         {
-            if (property.NameEquals("errors"))
+            foreach (var item in element.EnumerateArray())
             {
-                continue;
+                if (ContainsContradictoryProviderOrderEvidence(item, insideErrorEnvelope))
+                {
+                    return true;
+                }
             }
 
-            if (property.NameEquals("data") && HasMeaningfulProviderValue(property.Value))
+            return false;
+        }
+
+        if (element.ValueKind != JsonValueKind.Object)
+        {
+            return false;
+        }
+
+        if (insideErrorEnvelope && IsProviderOrderResource(element))
+        {
+            return true;
+        }
+
+        foreach (var property in element.EnumerateObject())
+        {
+            if (!insideErrorEnvelope &&
+                property.NameEquals("data") &&
+                HasMeaningfulProviderValue(property.Value))
             {
                 return true;
             }
@@ -652,32 +687,46 @@ public sealed class PayMongoClient
                 return true;
             }
 
-            if (property.Value.ValueKind == JsonValueKind.Object &&
-                ContainsContradictoryProviderOrderEvidence(property.Value))
+            if (property.Value.ValueKind is JsonValueKind.Object or JsonValueKind.Array &&
+                ContainsContradictoryProviderOrderEvidence(
+                    property.Value,
+                    insideErrorEnvelope || property.NameEquals("errors")))
             {
                 return true;
-            }
-
-            if (property.Value.ValueKind == JsonValueKind.Array)
-            {
-                foreach (var item in property.Value.EnumerateArray())
-                {
-                    if (item.ValueKind == JsonValueKind.Object &&
-                        ContainsContradictoryProviderOrderEvidence(item))
-                    {
-                        return true;
-                    }
-                }
             }
         }
 
         return false;
     }
 
+    private static bool IsProviderOrderResource(JsonElement element)
+    {
+        if (!element.TryGetProperty("id", out var id) ||
+            !HasMeaningfulProviderValue(id) ||
+            !element.TryGetProperty("type", out var type) ||
+            type.ValueKind != JsonValueKind.String)
+        {
+            return false;
+        }
+
+        return type.GetString() is
+            "checkout_session" or
+            "payment" or
+            "payment_intent" or
+            "order" or
+            "payment_order";
+    }
+
     private static bool IsProviderOrderEvidenceProperty(string propertyName) =>
         propertyName is
+            "checkout" or
+            "checkout_session" or
             "checkout_session_id" or
             "checkout_url" or
+            "order" or
+            "order_id" or
+            "order_reference" or
+            "payment" or
             "payment_intent" or
             "payment_intent_id" or
             "payment_id" or

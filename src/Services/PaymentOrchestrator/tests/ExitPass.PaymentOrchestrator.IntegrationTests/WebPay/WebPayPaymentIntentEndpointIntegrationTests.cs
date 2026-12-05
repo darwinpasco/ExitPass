@@ -140,7 +140,7 @@ public sealed class WebPayPaymentIntentEndpointIntegrationTests
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
         Assert.True(state.CreatePaymentAttemptWasCalled);
         Assert.Equal("AUB_QRPH", state.CapturedPaymentProvider);
-        Assert.Equal("AUB_QRPH_DEV", state.CapturedInitiateRequest!.ProviderProduct);
+        Assert.Equal("AUB_QRPH", state.CapturedInitiateRequest!.ProviderProduct);
         Assert.Equal("QRPH", state.CapturedInitiateRequest.PaymentMethod);
         var body = await response.Content.ReadFromJsonAsync<WebPayPaymentIntentResponse>();
         Assert.NotNull(body);
@@ -188,7 +188,7 @@ public sealed class WebPayPaymentIntentEndpointIntegrationTests
             Guid.Parse("88888888-8888-8888-8888-888888888888"),
             Guid.Parse("66666666-6666-6666-6666-666666666666"),
             "AUB",
-            "AUB_QRPH_DEV",
+            "AUB_QRPH",
             "aub_invoice_pending",
             "EPpending",
             "PENDING",
@@ -1289,7 +1289,8 @@ public sealed class WebPayPaymentIntentEndpointIntegrationTests
                 10000,
                 "PHP",
                 "HIKCENTRAL",
-                Guid.Parse("33333333-3333-3333-3333-333333333333")));
+                Guid.Parse("33333333-3333-3333-3333-333333333333"),
+                EffectiveTariffSnapshotId: TariffSnapshotId));
 
         public CentralPmsWebPayResult<CentralPmsPaymentAttempt>? CreateAttemptResult { get; set; }
 
@@ -1402,7 +1403,7 @@ public sealed class WebPayPaymentIntentEndpointIntegrationTests
             }
 
             return Task.FromResult(CreateAttemptResult ?? CentralPmsWebPayResult<CentralPmsPaymentAttempt>.Success(
-                new CentralPmsPaymentAttempt(PaymentAttemptId, "PENDING_PROVIDER", paymentProvider, false)));
+                new CentralPmsPaymentAttempt(PaymentAttemptId, "REQUESTED", paymentProvider, false)));
         }
 
         public Task<CentralPmsWebPayResult<CentralPmsPaymentAttempt>> FinalizePaymentAttemptAsync(
@@ -1451,7 +1452,7 @@ public sealed class WebPayPaymentIntentEndpointIntegrationTests
 
         string IProviderStatusQueryAdapter.ProviderProduct =>
             string.Equals(_selectedProvider, "AUB", StringComparison.OrdinalIgnoreCase)
-                ? "AUB_QRPH_DEV"
+                ? "AUB_QRPH"
                 : "PAYMONGO_CHECKOUT_SESSION";
 
         public Task<ProviderStatusQueryResult> QueryProviderSessionStatusAsync(
@@ -1461,7 +1462,7 @@ public sealed class WebPayPaymentIntentEndpointIntegrationTests
             return Task.FromResult(new ProviderStatusQueryResult(
                 _selectedProvider ?? "PAYMONGO",
                 string.Equals(_selectedProvider, "AUB", StringComparison.OrdinalIgnoreCase)
-                    ? "AUB_QRPH_DEV"
+                    ? "AUB_QRPH"
                     : "PAYMONGO_CHECKOUT_SESSION",
                 command.ProviderSessionId,
                 command.ProviderReference,
@@ -1566,7 +1567,7 @@ public sealed class WebPayPaymentIntentEndpointIntegrationTests
         public string ResolveProviderProduct(string providerCode, string paymentMethod)
         {
             return string.Equals(providerCode, "AUB", StringComparison.OrdinalIgnoreCase)
-                ? "AUB_QRPH_DEV"
+                ? "AUB_QRPH"
                 : "PAYMONGO_CHECKOUT_SESSION";
         }
 
@@ -1615,7 +1616,7 @@ public sealed class WebPayPaymentIntentEndpointIntegrationTests
             ReservedProviderSession = new ProviderSessionRecord(
                 reservation.ProviderSessionRecordId,
                 reservation.PaymentAttemptId,
-                string.Equals(reservation.ProviderProduct, "AUB_QRPH_DEV", StringComparison.OrdinalIgnoreCase)
+                string.Equals(reservation.ProviderProduct, "AUB_QRPH", StringComparison.OrdinalIgnoreCase)
                     ? "AUB"
                     : "PAYMONGO",
                 reservation.ProviderProduct,

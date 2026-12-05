@@ -93,18 +93,18 @@ public sealed class RecoverProviderPaymentOutcomeHandlerTests
     }
 
     [Fact]
-    public async Task HandleAsync_WhenAubCreateResponseWasLost_UsesPersistedAttemptReservationWithoutInventingInvoice()
+    public async Task HandleAsync_WhenLegacyAubCreateResponseWasLost_UsesPersistedAttemptReservationWithoutInventingInvoice()
     {
         var repository = Substitute.For<IProviderSessionRepository>();
         var session = CreateAubLostCreateReservation();
         repository.FindLatestByPaymentAttemptIdAsync(PaymentAttemptId, Arg.Any<CancellationToken>()).Returns(session);
         var adapter = Substitute.For<IProviderStatusQueryAdapter>();
         adapter.ProviderCode.Returns("AUB");
-        adapter.ProviderProduct.Returns("AUB_QRPH_DEV");
+        adapter.ProviderProduct.Returns("AUB_QRPH");
         adapter.QueryProviderSessionStatusAsync(Arg.Any<ProviderStatusQueryCommand>(), Arg.Any<CancellationToken>())
             .Returns(new ProviderStatusQueryResult(
                 "AUB",
-                "AUB_QRPH_DEV",
+                "AUB_QRPH",
                 string.Empty,
                 "AUB-TXN-1",
                 "SUCCESS",
@@ -139,7 +139,7 @@ public sealed class RecoverProviderPaymentOutcomeHandlerTests
     }
 
     [Fact]
-    public async Task HandleAsync_WhenCentralReportingTemporarilyFails_RetryKeepsMerchantOrderAndProviderTransactionDistinct()
+    public async Task HandleAsync_WhenLegacyAubCentralReportingTemporarilyFails_RetryKeepsMerchantOrderAndProviderTransactionDistinct()
     {
         var repository = Substitute.For<IProviderSessionRepository>();
         var session = CreateAubProviderSession(providerReference: null);
@@ -162,14 +162,14 @@ public sealed class RecoverProviderPaymentOutcomeHandlerTests
         var commands = new List<ProviderStatusQueryCommand>();
         var adapter = Substitute.For<IProviderStatusQueryAdapter>();
         adapter.ProviderCode.Returns("AUB");
-        adapter.ProviderProduct.Returns("AUB_QRPH_DEV");
+        adapter.ProviderProduct.Returns("AUB_QRPH");
         adapter.QueryProviderSessionStatusAsync(Arg.Any<ProviderStatusQueryCommand>(), Arg.Any<CancellationToken>())
             .Returns(call =>
             {
                 commands.Add(call.Arg<ProviderStatusQueryCommand>());
                 return new ProviderStatusQueryResult(
                     "AUB",
-                    "AUB_QRPH_DEV",
+                    "AUB_QRPH",
                     session.ProviderSessionId,
                     "AUB-TXN-1",
                     "SUCCESS",

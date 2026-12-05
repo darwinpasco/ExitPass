@@ -50,7 +50,7 @@ public sealed class AubQrphPaymentAdapter : IPaymentProviderAdapter, IProviderSt
 
     public string ProviderCode => ExitPass.PaymentOrchestrator.Contracts.Providers.ProviderCode.Aub;
 
-    public string ProviderProduct => _options.ProviderProductCode;
+    public string ProviderProduct => ProviderProductCode.AubQrPh;
 
     public async Task<CreateProviderPaymentSessionResult> CreatePaymentSessionAsync(
         CreateProviderPaymentSessionCommand command,
@@ -102,12 +102,23 @@ public sealed class AubQrphPaymentAdapter : IPaymentProviderAdapter, IProviderSt
         }
         catch (AubQrphProtocolException exception)
         {
+            var diagnostic = exception.Diagnostic;
             throw new ProviderPaymentInitiationException(
                 "AUB_QRPH_INITIATION_FAILED",
                 SafeInitiationFailureMessage(exception.Classification),
                 MapInitiationFailureClassification(exception.Classification),
                 providerDiagnosticCode: exception.Code,
-                providerFailureStage: "CREATE");
+                providerFailureStage: diagnostic?.FailureStage ?? "CREATE",
+                providerHttpStatusCode: diagnostic?.HttpStatusCode,
+                providerOperation: diagnostic?.Operation ?? AubQrphClient.CreateService,
+                observedAtUtc: diagnostic?.ObservedAtUtc,
+                providerStatus: diagnostic?.Status,
+                providerMessage: diagnostic?.Message,
+                providerResultCode: diagnostic?.ResultCode,
+                providerErrorCode: diagnostic?.ErrorCode,
+                providerErrorMessage: diagnostic?.ErrorMessage,
+                providerSignatureState: diagnostic is null ? null : ToEvidenceSignatureState(diagnostic.SignatureState),
+                providerTextVerification: diagnostic?.ProviderTextVerification);
         }
     }
 
@@ -170,7 +181,8 @@ public sealed class AubQrphPaymentAdapter : IPaymentProviderAdapter, IProviderSt
                 command,
                 ex.Code,
                 ex.Message,
-                retryable: ex.Classification == AubQrphFailureClassification.DispatchUncertain);
+                retryable: ex.Classification == AubQrphFailureClassification.DispatchUncertain,
+                diagnostics: CreateSafeDiagnostics(ex.Diagnostic));
         }
 
         if (response.PaymentCompleted &&
@@ -382,11 +394,21 @@ public sealed class AubQrphPaymentAdapter : IPaymentProviderAdapter, IProviderSt
             _ => "AUB QRPh rejected the create request or its configuration could not be verified."
         };
 
+    private static string ToEvidenceSignatureState(AubQrphSignatureState state) => state switch
+    {
+        AubQrphSignatureState.NotEvaluated => "NOT_EVALUATED",
+        AubQrphSignatureState.Missing => "MISSING",
+        AubQrphSignatureState.Invalid => "INVALID",
+        AubQrphSignatureState.Verified => "VERIFIED",
+        _ => "NOT_EVALUATED"
+    };
+
     private ProviderStatusQueryResult StatusFailure(
         ProviderStatusQueryCommand command,
         string code,
         string message,
-        bool retryable) => new(
+        bool retryable,
+        IReadOnlyDictionary<string, string>? diagnostics = null) => new(
             ProviderCode,
             ProviderProduct,
             command.ProviderSessionId?.Trim() ?? string.Empty,
@@ -403,7 +425,38 @@ public sealed class AubQrphPaymentAdapter : IPaymentProviderAdapter, IProviderSt
             command.CorrelationId,
             code,
             message,
-            new Dictionary<string, string>());
+            diagnostics ?? new Dictionary<string, string>());
+
+    private static IReadOnlyDictionary<string, string> CreateSafeDiagnostics(AubQrphResponseDiagnostic? diagnostic)
+    {
+        var result = new Dictionary<string, string>(StringComparer.Ordinal);
+        if (diagnostic is null)
+        {
+            return result;
+        }
+
+        Add(result, "provider_http_status", diagnostic.HttpStatusCode?.ToString(CultureInfo.InvariantCulture));
+        Add(result, "provider_operation", diagnostic.Operation);
+        Add(result, "provider_failure_stage", diagnostic.FailureStage);
+        Add(result, "provider_status", diagnostic.Status);
+        Add(result, "provider_message", diagnostic.Message);
+        Add(result, "provider_result_code", diagnostic.ResultCode);
+        Add(result, "provider_error_code", diagnostic.ErrorCode);
+        Add(result, "provider_error_message", diagnostic.ErrorMessage);
+        Add(result, "provider_signature_state", ToEvidenceSignatureState(diagnostic.SignatureState));
+        Add(result, "provider_text_verification", diagnostic.ProviderTextVerification);
+        Add(result, "provider_diagnostic_code", diagnostic.InternalDiagnosticCode);
+        Add(result, "observed_at_utc", diagnostic.ObservedAtUtc.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture));
+        return result;
+    }
+
+    private static void Add(IDictionary<string, string> diagnostics, string name, string? value)
+    {
+        if (!string.IsNullOrWhiteSpace(value))
+        {
+            diagnostics[name] = value;
+        }
+    }
 
     private static IReadOnlyDictionary<string, string> CreateSafeDiagnostics(AubQrphStatusEvidence response)
     {

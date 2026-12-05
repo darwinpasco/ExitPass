@@ -350,7 +350,7 @@ public sealed class CreateOrReusePaymentAttemptHandler : ICreateOrReusePaymentAt
         {
             ParkingSessionId = command.ParkingSessionId,
             TariffSnapshotId = command.TariffSnapshotId,
-            PaymentProviderCode = command.PaymentProviderCode,
+            PaymentProviderCode = provider.Code,
             PaymentMethodCode = command.PaymentMethodCode,
             IdempotencyKey = command.IdempotencyKey,
             RequestedBy = command.RequestedBy,
@@ -448,13 +448,29 @@ public sealed class CreateOrReusePaymentAttemptHandler : ICreateOrReusePaymentAt
             return true;
         }
 
+        if (provider.Equals(PaymentProvider.AubQrPh) &&
+            string.Equals(replayRecord.ProviderCode, "AUB", StringComparison.OrdinalIgnoreCase) &&
+            string.Equals(replayRecord.RailCode, "AUB_QRPH", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
         /*
          * The current payment_attempts schema stores payment_rail_id, not the caller's WebPay method code.
          * Some seeded rails resolve GCASH/MAYA/CARD through generic provider rows such as PAYMONGO.
-         * Treat those generic PayMongo rows as non-discriminating for replay; if a future schema stores the
-         * submitted method directly, the explicit rail/provider comparison above will enforce it.
+         * Treat those generic PayMongo rows as non-discriminating only for the established non-AUB aliases;
+         * if a future schema stores the submitted method directly, the explicit comparison above will enforce it.
          */
-        return IsPayMongoBackedRail(replayRecord);
+        return IsSupportedPayMongoAlias(provider) && IsPayMongoBackedRail(replayRecord);
+    }
+
+    private static bool IsSupportedPayMongoAlias(PaymentProvider provider)
+    {
+        return provider.Equals(PaymentProvider.GCash)
+            || provider.Equals(PaymentProvider.Maya)
+            || provider.Equals(PaymentProvider.Card)
+            || provider.Equals(PaymentProvider.Bank)
+            || provider.Equals(PaymentProvider.PayMongoCheckoutSession);
     }
 
     private static bool IsPayMongoBackedRail(PaymentAttemptReplayRecord replayRecord)

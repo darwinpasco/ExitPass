@@ -164,7 +164,23 @@ public sealed class CentralPmsWebPayClient : ICentralPmsWebPayClient, ICentralPm
             payload.TariffSource,
             payload.ManualExitRequired,
             payload.VehicleTypeCode,
-            payload.TariffVersion));
+            payload.TariffVersion,
+            payload.StatutoryDiscountApplied,
+            payload.StatutoryDiscountValidationId,
+            payload.StatutoryDiscountApplicationId,
+            payload.StatutoryDiscountDecisionCommandId,
+            payload.OriginalTariffSnapshotId,
+            payload.EffectiveTariffSnapshotId,
+            payload.AppliedTariffSnapshotId,
+            payload.PolicyResolutionBasis,
+            payload.StatutoryDiscountPolicyReferenceId,
+            payload.BenefitType,
+            payload.StatutoryDiscountEntitlementType,
+            payload.StatutoryDiscountAmountMinorUnits,
+            payload.StatutoryDiscountFinalPayableMinorUnits,
+            payload.StatutoryDiscountDecisionTimestamp,
+            payload.GrossAmountMinorUnits,
+            payload.CouponDiscountAmountMinorUnits));
     }
 
     /// <inheritdoc />
@@ -1182,7 +1198,8 @@ public sealed class CentralPmsWebPayClient : ICentralPmsWebPayClient, ICentralPm
             payload.CompletionAuthority,
             payload.ExitAuthorizationEligibility,
             payload.ZeroPayableFiscalCompletion,
-            payload.ExitAuthorization);
+            payload.ExitAuthorization,
+            payload.BenefitType);
 
     private static CentralPmsStatutoryDiscountAvailability ToStatutoryAvailability(StatutoryDiscountAvailabilityResponse payload) =>
         new(
@@ -1313,7 +1330,23 @@ public sealed class CentralPmsWebPayClient : ICentralPmsWebPayClient, ICentralPm
         string? TariffSource,
         bool ManualExitRequired,
         string? VehicleTypeCode,
-        string? TariffVersion);
+        string? TariffVersion,
+        bool StatutoryDiscountApplied,
+        Guid? StatutoryDiscountValidationId,
+        Guid? StatutoryDiscountApplicationId,
+        Guid? StatutoryDiscountDecisionCommandId,
+        Guid? OriginalTariffSnapshotId,
+        Guid? EffectiveTariffSnapshotId,
+        Guid? AppliedTariffSnapshotId,
+        string? PolicyResolutionBasis,
+        Guid? StatutoryDiscountPolicyReferenceId,
+        string? BenefitType,
+        string? StatutoryDiscountEntitlementType,
+        long? StatutoryDiscountAmountMinorUnits,
+        long? StatutoryDiscountFinalPayableMinorUnits,
+        DateTimeOffset? StatutoryDiscountDecisionTimestamp,
+        long? GrossAmountMinorUnits,
+        long? CouponDiscountAmountMinorUnits);
 
     private sealed record CreatePaymentAttemptRequest(
         Guid ParkingSessionId,
@@ -1559,7 +1592,8 @@ public sealed class CentralPmsWebPayClient : ICentralPmsWebPayClient, ICentralPm
         JsonElement? CompletionAuthority = null,
         JsonElement? ExitAuthorizationEligibility = null,
         JsonElement? ZeroPayableFiscalCompletion = null,
-        JsonElement? ExitAuthorization = null);
+        JsonElement? ExitAuthorization = null,
+        string? BenefitType = null);
 
     private sealed record StatutoryEvidenceBootstrapRequest(
         Guid StatutoryDiscountDecisionCommandId,

@@ -1,4 +1,6 @@
 using ExitPass.PaymentOrchestrator.Application.Abstractions.Persistence;
+using ExitPass.PaymentOrchestrator.Application.Abstractions.Providers;
+using ExitPass.PaymentOrchestrator.Contracts.Providers;
 using ExitPass.PaymentOrchestrator.Infrastructure.Persistence;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -708,6 +710,389 @@ public sealed class ProviderSessionRepositorySqlContractTests
         await command.ExecuteNonQueryAsync();
     }
 
+    /// <summary>
+    /// Verifies diagnostic-only persistence leaves the pending business state unchanged and
+    /// fails closed after either prior diagnostics or stronger verified provider evidence.
+    /// </summary>
+    [Fact]
+    public async Task ProviderSessionRepository_DiagnosticOnlyWrite_PreservesStateAndCannotOverwriteStrongerEvidence()
+    {
+        await ApplySqlFileAsync(Path.Combine("infra", "db", "seed", "ExitPass_Reference_Data_v1.2.sql"));
+        await ApplySqlFileAsync(Path.Combine("infra", "db", "patches", "ExitPass_PayMongoPaymentRailReferenceData_v1.2.sql"));
+        await ApplySqlFileAsync(Path.Combine("infra", "db", "patches", "ExitPass_PaymentProviderRoutingPolicy_v1.2.sql"));
+        await ApplySqlFileAsync(Path.Combine("infra", "db", "patches", "ExitPass_WebPayAubQrphProviderFallback_v1.3.sql"));
+
+        var serviceIdentityId = await QueryGuidAsync(
+            "select service_identity_id from identity.service_identities where service_identity_code = 'payment-orchestrator';");
+        var vendorSystemId = await QueryGuidAsync(
+            "select vendor_system_id from integration.vendor_systems where vendor_code = 'MOCK_VENDOR_PMS' and environment_code = 'DEV';");
+        var siteGroupId = await QueryGuidAsync(
+            "select site_group_id from sites.site_groups where site_group_code = 'DEV_PROPERTY';");
+        var siteId = await QueryGuidAsync(
+            """
+            select s.site_id
+            from sites.sites s
+            join sites.site_groups sg on sg.site_group_id = s.site_group_id
+            where sg.site_group_code = 'DEV_PROPERTY'
+              and s.site_code = 'DEV_PARKING';
+            """);
+        var parkingSessionId = Guid.NewGuid();
+        var tariffSnapshotId = Guid.NewGuid();
+        var paymentAttemptId = Guid.NewGuid();
+        var providerSessionRecordId = Guid.NewGuid();
+        var correlationId = Guid.NewGuid();
+        var observedAt = DateTimeOffset.Parse("2026-12-04T00:36:59.652Z");
+
+        await InsertPaymentAttemptFixtureAsync(
+            parkingSessionId,
+            tariffSnapshotId,
+            paymentAttemptId,
+            vendorSystemId,
+            siteGroupId,
+            siteId,
+            serviceIdentityId);
+
+        try
+        {
+            var repository = new ProviderSessionRepository(
+                CreateConfiguration(),
+                NullLogger<ProviderSessionRepository>.Instance);
+            await repository.TryReserveInitiationAsync(
+                new ProviderSessionInitiationReservation(
+                    providerSessionRecordId,
+                    paymentAttemptId,
+                    "PAYMONGO_CHECKOUT_SESSION",
+                    "diagnostic-only-idempotency",
+                    correlationId,
+                    "{\"AmountMinor\":5000,\"Currency\":\"PHP\"}",
+                    5000,
+                    "PHP",
+                    observedAt,
+                    ParkingSessionId: parkingSessionId),
+                CancellationToken.None);
+            await repository.MarkInitiationDispatchStartedAsync(
+                providerSessionRecordId,
+                paymentAttemptId,
+                CancellationToken.None);
+
+            var evidence = new ProviderPaymentInitiationDiagnosticEvidence(
+                "PAYMONGO_REQUEST_REJECTED",
+                ProviderPaymentInitiationFailureClassification.SecurityOrConfiguration,
+                401,
+                "PAYMONGO_ERROR_ENVELOPE_VALID",
+                "synthetic_unsupported_auth",
+                "CREATE",
+                "CREATE_HTTP_RESPONSE",
+                HasCompleteErrorEnvelope: true,
+                HasContradictoryProviderOrderEvidence: false,
+                ObservedAtUtc: observedAt,
+                CorrelationId: correlationId,
+                ProviderStatus: "0",
+                ProviderMessage: "Communication accepted",
+                ProviderResultCode: "ORDER_AUTHORIZATION_MISSING",
+                ProviderErrorCode: "PARENT_NOT_AUTHORIZED",
+                ProviderErrorMessage: "Parent merchant do not have order authorisation",
+                ProviderSignatureState: "VERIFIED",
+                ProviderTextVerification: "VERIFIED");
+
+            Assert.True(await repository.TryRecordInitiationFailureDiagnosticsAsync(
+                providerSessionRecordId,
+                paymentAttemptId,
+                evidence,
+                CancellationToken.None));
+
+            var persisted = await repository.FindLatestByPaymentAttemptIdAsync(
+                paymentAttemptId,
+                CancellationToken.None);
+            Assert.NotNull(persisted);
+            Assert.Equal("CREATED", persisted!.SessionStatus);
+            Assert.Equal("DISPATCHING", persisted.DispatchState);
+            var originalDiagnostics = persisted.ResponsePayloadJson;
+            using (var document = JsonDocument.Parse(originalDiagnostics))
+            {
+                var root = document.RootElement;
+                Assert.Equal("SECURITY_OR_CONFIGURATION", root.GetProperty("failure_classification").GetString());
+                Assert.Equal(401, root.GetProperty("provider_http_status").GetInt32());
+                Assert.Equal("PAYMONGO_ERROR_ENVELOPE_VALID", root.GetProperty("provider_diagnostic_code").GetString());
+                Assert.Equal("synthetic_unsupported_auth", root.GetProperty("provider_reason_code").GetString());
+                Assert.Equal("CREATE", root.GetProperty("provider_operation").GetString());
+                Assert.True(root.GetProperty("error_envelope_complete").GetBoolean());
+                Assert.False(root.GetProperty("contradictory_order_evidence").GetBoolean());
+                Assert.Equal(providerSessionRecordId, root.GetProperty("provider_session_record_id").GetGuid());
+                Assert.Equal(paymentAttemptId, root.GetProperty("payment_attempt_id").GetGuid());
+                Assert.Equal(correlationId, root.GetProperty("correlation_id").GetGuid());
+                Assert.Equal("0", root.GetProperty("provider_status").GetString());
+                Assert.Equal("Communication accepted", root.GetProperty("provider_message").GetString());
+                Assert.Equal("ORDER_AUTHORIZATION_MISSING", root.GetProperty("provider_result_code").GetString());
+                Assert.Equal("PARENT_NOT_AUTHORIZED", root.GetProperty("provider_error_code").GetString());
+                Assert.Equal("Parent merchant do not have order authorisation", root.GetProperty("provider_error_message").GetString());
+                Assert.Equal("VERIFIED", root.GetProperty("provider_signature_state").GetString());
+                Assert.Equal("VERIFIED", root.GetProperty("provider_text_verification").GetString());
+                Assert.Equal(observedAt, root.GetProperty("observed_at_utc").GetDateTimeOffset());
+            }
+
+            Assert.False(await repository.TryRecordInitiationFailureDiagnosticsAsync(
+                providerSessionRecordId,
+                paymentAttemptId,
+                evidence,
+                CancellationToken.None));
+
+            await repository.MarkVerifiedOutcomeByRecordIdAsync(
+                providerSessionRecordId,
+                "pay_test_stronger_evidence",
+                "PAID",
+                CancellationToken.None);
+            Assert.False(await repository.TryRecordInitiationFailureDiagnosticsAsync(
+                providerSessionRecordId,
+                paymentAttemptId,
+                evidence with { ProviderReasonCode = "different_diagnostic" },
+                CancellationToken.None));
+
+            var afterStrongerEvidence = await repository.FindLatestByPaymentAttemptIdAsync(
+                paymentAttemptId,
+                CancellationToken.None);
+            Assert.NotNull(afterStrongerEvidence);
+            Assert.Equal("PAID", afterStrongerEvidence!.SessionStatus);
+            Assert.Equal("pay_test_stronger_evidence", afterStrongerEvidence.ProviderReference);
+            Assert.Equal(originalDiagnostics, afterStrongerEvidence.ResponsePayloadJson);
+        }
+        finally
+        {
+            await DeletePaymentAttemptFixtureAsync(providerSessionRecordId, paymentAttemptId, tariffSnapshotId, parkingSessionId);
+        }
+    }
+
+    /// <summary>
+    /// Verifies a verified failed PayMongo attempt remains as audit evidence while one AUB
+    /// session acquires collectible ownership on a distinct governed replacement attempt.
+    /// </summary>
+    [Fact]
+    public async Task ProviderSessionRepository_VerifiedPayMongoRejection_PreservesPrimaryAndAllowsAubOnReplacementAttempt()
+    {
+        await ApplySqlFileAsync(Path.Combine("infra", "db", "seed", "ExitPass_Reference_Data_v1.2.sql"));
+        await ApplySqlFileAsync(Path.Combine("infra", "db", "patches", "ExitPass_PayMongoPaymentRailReferenceData_v1.2.sql"));
+        await ApplySqlFileAsync(Path.Combine("infra", "db", "patches", "ExitPass_PaymentProviderRoutingPolicy_v1.2.sql"));
+        await ApplySqlFileAsync(Path.Combine("infra", "db", "patches", "ExitPass_WebPayAubQrphProviderFallback_v1.3.sql"));
+
+        var serviceIdentityId = await QueryGuidAsync(
+            "select service_identity_id from identity.service_identities where service_identity_code = 'payment-orchestrator';");
+        var vendorSystemId = await QueryGuidAsync(
+            "select vendor_system_id from integration.vendor_systems where vendor_code = 'MOCK_VENDOR_PMS' and environment_code = 'DEV';");
+        var siteGroupId = await QueryGuidAsync(
+            "select site_group_id from sites.site_groups where site_group_code = 'DEV_PROPERTY';");
+        var siteId = await QueryGuidAsync(
+            """
+            select s.site_id
+            from sites.sites s
+            join sites.site_groups sg on sg.site_group_id = s.site_group_id
+            where sg.site_group_code = 'DEV_PROPERTY'
+              and s.site_code = 'DEV_PARKING';
+            """);
+        var parkingSessionId = Guid.NewGuid();
+        var primaryTariffSnapshotId = Guid.NewGuid();
+        var replacementTariffSnapshotId = Guid.NewGuid();
+        var primaryPaymentAttemptId = Guid.NewGuid();
+        var replacementPaymentAttemptId = Guid.NewGuid();
+        var payMongoSessionRecordId = Guid.NewGuid();
+        var aubSessionRecordId = Guid.NewGuid();
+        var observedAt = DateTimeOffset.Parse("2026-12-04T00:36:59.652Z");
+
+        try
+        {
+            await InsertPaymentAttemptFixtureAsync(
+                parkingSessionId,
+                primaryTariffSnapshotId,
+                primaryPaymentAttemptId,
+                vendorSystemId,
+                siteGroupId,
+                siteId,
+                serviceIdentityId);
+            await FailPrimaryAndInsertReplacementPaymentAttemptFixtureAsync(
+                parkingSessionId,
+                primaryPaymentAttemptId,
+                replacementTariffSnapshotId,
+                replacementPaymentAttemptId,
+                vendorSystemId,
+                serviceIdentityId);
+
+            var repository = new ProviderSessionRepository(
+                CreateConfiguration(),
+                NullLogger<ProviderSessionRepository>.Instance);
+            var primary = await repository.TryReserveInitiationAsync(
+                new ProviderSessionInitiationReservation(
+                    payMongoSessionRecordId,
+                    primaryPaymentAttemptId,
+                    "PAYMONGO_CHECKOUT_SESSION",
+                    "failed-primary-paymongo",
+                    Guid.NewGuid(),
+                    "{\"AmountMinor\":5000,\"Currency\":\"PHP\"}",
+                    5000,
+                    "PHP",
+                    observedAt,
+                    FallbackProviderCode: "AUB",
+                    ParkingSessionId: parkingSessionId),
+                CancellationToken.None);
+            Assert.Equal(ProviderSessionInitiationReservationOutcome.Acquired, primary.Outcome);
+            await repository.MarkInitiationDispatchStartedAsync(
+                payMongoSessionRecordId,
+                primaryPaymentAttemptId,
+                CancellationToken.None);
+            await repository.MarkInitiationRejectedAfterDispatchAsync(
+                payMongoSessionRecordId,
+                primaryPaymentAttemptId,
+                new ProviderPaymentInitiationDiagnosticEvidence(
+                    "PAYMONGO_CREATE_REJECTED_NO_ORDER",
+                    ProviderPaymentInitiationFailureClassification.VerifiedCreateRejectedNoOrder,
+                    401,
+                    "PAYMONGO_ERROR_ENVELOPE_VALID",
+                    "api_key_not_found",
+                    "CREATE",
+                    "CREATE_HTTP_RESPONSE",
+                    HasCompleteErrorEnvelope: true,
+                    HasContradictoryProviderOrderEvidence: false,
+                    ObservedAtUtc: observedAt),
+                CancellationToken.None);
+
+            var secondary = await repository.TryReserveInitiationAsync(
+                new ProviderSessionInitiationReservation(
+                    aubSessionRecordId,
+                    replacementPaymentAttemptId,
+                    ProviderProductCode.AubQrPh,
+                    "replacement-attempt-aub",
+                    Guid.NewGuid(),
+                    "{\"AmountMinor\":5000,\"Currency\":\"PHP\"}",
+                    5000,
+                    "PHP",
+                    observedAt.AddSeconds(1),
+                    MerchantProfileCode: "AUB_DEV",
+                    ProviderEnvironment: "TEST",
+                    MerchantOrderReference: $"EP{replacementPaymentAttemptId:N}",
+                    FallbackProviderCode: null,
+                    ParkingSessionId: parkingSessionId),
+                CancellationToken.None);
+
+            Assert.Equal(ProviderSessionInitiationReservationOutcome.Acquired, secondary.Outcome);
+            Assert.Equal(replacementPaymentAttemptId, secondary.ProviderSession.PaymentAttemptId);
+            Assert.Equal(ProviderProductCode.AubQrPh, secondary.ProviderSession.ProviderProduct);
+            Assert.Equal(1, await CountProviderSessionsAsync(primaryPaymentAttemptId));
+            Assert.Equal(1, await CountProviderSessionsAsync(replacementPaymentAttemptId));
+            var persistedPrimary = await repository.FindLatestByPaymentAttemptIdAsync(
+                primaryPaymentAttemptId,
+                CancellationToken.None);
+            Assert.NotNull(persistedPrimary);
+            Assert.Equal(payMongoSessionRecordId, persistedPrimary!.ProviderSessionRecordId);
+            Assert.Equal("FAILED", persistedPrimary.SessionStatus);
+            Assert.Equal("DISPATCH_CONFIRMED", persistedPrimary.DispatchState);
+            var latest = await repository.FindLatestByPaymentAttemptIdAsync(
+                replacementPaymentAttemptId,
+                CancellationToken.None);
+            Assert.NotNull(latest);
+            Assert.Equal(aubSessionRecordId, latest!.ProviderSessionRecordId);
+            Assert.Equal("CREATED", latest.SessionStatus);
+        }
+        finally
+        {
+            await DeleteReplacementPaymentAttemptFixtureAsync(
+                payMongoSessionRecordId,
+                aubSessionRecordId,
+                primaryPaymentAttemptId,
+                replacementPaymentAttemptId,
+                primaryTariffSnapshotId,
+                replacementTariffSnapshotId,
+                parkingSessionId);
+        }
+    }
+
+    private static async Task FailPrimaryAndInsertReplacementPaymentAttemptFixtureAsync(
+        Guid parkingSessionId,
+        Guid primaryPaymentAttemptId,
+        Guid replacementTariffSnapshotId,
+        Guid replacementPaymentAttemptId,
+        Guid vendorSystemId,
+        Guid serviceIdentityId)
+    {
+        await using var connection = new NpgsqlConnection(ConnectionString);
+        await connection.OpenAsync();
+        await using var command = new NpgsqlCommand(
+            """
+            update core.payment_attempts
+            set attempt_status = 'FAILED'
+            where payment_attempt_id = @primary_payment_attempt_id;
+
+            update core.tariff_snapshots as snapshot
+            set snapshot_status = 'CONSUMED',
+                consumed_at = coalesce(snapshot.consumed_at, now()),
+                updated_at = now(),
+                row_version = snapshot.row_version + 1
+            from core.payment_attempts as attempt
+            where attempt.payment_attempt_id = @primary_payment_attempt_id
+              and snapshot.tariff_snapshot_id = attempt.tariff_snapshot_id;
+
+            insert into core.tariff_snapshots (
+                tariff_snapshot_id,
+                parking_session_id,
+                vendor_system_id,
+                currency_code,
+                gross_amount,
+                statutory_discount_amount,
+                coupon_discount_amount,
+                net_amount,
+                snapshot_status,
+                calculated_at,
+                expires_at,
+                created_by_service_identity_id
+            )
+            values (
+                @replacement_tariff_snapshot_id,
+                @parking_session_id,
+                @vendor_system_id,
+                'PHP',
+                12500,
+                0,
+                0,
+                12500,
+                'ACTIVE',
+                now(),
+                now() + interval '30 minutes',
+                @service_identity_id
+            );
+
+            insert into core.payment_attempts (
+                payment_attempt_id,
+                parking_session_id,
+                tariff_snapshot_id,
+                idempotency_key,
+                currency_code,
+                amount,
+                attempt_status,
+                requested_at,
+                expires_at,
+                created_by_service_identity_id
+            )
+            values (
+                @replacement_payment_attempt_id,
+                @parking_session_id,
+                @replacement_tariff_snapshot_id,
+                @replacement_idempotency_key,
+                'PHP',
+                12500,
+                'REQUESTED',
+                now(),
+                now() + interval '30 minutes',
+                @service_identity_id
+            );
+            """,
+            connection);
+        command.Parameters.AddWithValue("parking_session_id", parkingSessionId);
+        command.Parameters.AddWithValue("primary_payment_attempt_id", primaryPaymentAttemptId);
+        command.Parameters.AddWithValue("replacement_tariff_snapshot_id", replacementTariffSnapshotId);
+        command.Parameters.AddWithValue("replacement_payment_attempt_id", replacementPaymentAttemptId);
+        command.Parameters.AddWithValue("replacement_idempotency_key", $"replacement-payment-attempt-{replacementPaymentAttemptId:N}");
+        command.Parameters.AddWithValue("vendor_system_id", vendorSystemId);
+        command.Parameters.AddWithValue("service_identity_id", serviceIdentityId);
+        await command.ExecuteNonQueryAsync();
+    }
+
     private static async Task InsertPaymentAttemptFixtureAsync(
         Guid parkingSessionId,
         Guid tariffSnapshotId,
@@ -829,6 +1214,39 @@ public sealed class ProviderSessionRepositorySqlContractTests
         command.Parameters.AddWithValue("provider_session_id", providerSessionRecordId);
         command.Parameters.AddWithValue("payment_attempt_id", paymentAttemptId);
         command.Parameters.AddWithValue("tariff_snapshot_id", tariffSnapshotId);
+        command.Parameters.AddWithValue("parking_session_id", parkingSessionId);
+        await command.ExecuteNonQueryAsync();
+    }
+
+    private static async Task DeleteReplacementPaymentAttemptFixtureAsync(
+        Guid primaryProviderSessionRecordId,
+        Guid replacementProviderSessionRecordId,
+        Guid primaryPaymentAttemptId,
+        Guid replacementPaymentAttemptId,
+        Guid primaryTariffSnapshotId,
+        Guid replacementTariffSnapshotId,
+        Guid parkingSessionId)
+    {
+        await using var connection = new NpgsqlConnection(ConnectionString);
+        await connection.OpenAsync();
+        await using var command = new NpgsqlCommand(
+            """
+            delete from payments.provider_sessions
+            where provider_session_id in (@primary_provider_session_id, @replacement_provider_session_id)
+               or payment_attempt_id in (@primary_payment_attempt_id, @replacement_payment_attempt_id);
+            delete from core.payment_attempts
+            where payment_attempt_id in (@primary_payment_attempt_id, @replacement_payment_attempt_id);
+            delete from core.tariff_snapshots
+            where tariff_snapshot_id in (@primary_tariff_snapshot_id, @replacement_tariff_snapshot_id);
+            delete from core.parking_sessions where parking_session_id = @parking_session_id;
+            """,
+            connection);
+        command.Parameters.AddWithValue("primary_provider_session_id", primaryProviderSessionRecordId);
+        command.Parameters.AddWithValue("replacement_provider_session_id", replacementProviderSessionRecordId);
+        command.Parameters.AddWithValue("primary_payment_attempt_id", primaryPaymentAttemptId);
+        command.Parameters.AddWithValue("replacement_payment_attempt_id", replacementPaymentAttemptId);
+        command.Parameters.AddWithValue("primary_tariff_snapshot_id", primaryTariffSnapshotId);
+        command.Parameters.AddWithValue("replacement_tariff_snapshot_id", replacementTariffSnapshotId);
         command.Parameters.AddWithValue("parking_session_id", parkingSessionId);
         await command.ExecuteNonQueryAsync();
     }

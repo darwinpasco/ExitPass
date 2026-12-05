@@ -154,15 +154,50 @@ public sealed class InitiateProviderPaymentHandler
                     request.ProviderCode,
                     request.ProviderProduct,
                     exception.Classification.ToString());
+                var diagnosticEvidence = new ProviderPaymentInitiationDiagnosticEvidence(
+                    exception.ErrorCode,
+                    exception.Classification,
+                    exception.ProviderHttpStatusCode,
+                    exception.ProviderDiagnosticCode,
+                    exception.ProviderReasonCode,
+                    exception.ProviderOperation,
+                    exception.ProviderFailureStage,
+                    exception.HasCompleteErrorEnvelope,
+                    exception.HasContradictoryProviderOrderEvidence,
+                    exception.ObservedAtUtc,
+                    TryGetCorrelationId(request.Metadata),
+                    exception.ProviderStatus,
+                    exception.ProviderMessage,
+                    exception.ProviderResultCode,
+                    exception.ProviderErrorCode,
+                    exception.ProviderErrorMessage,
+                    exception.ProviderSignatureState,
+                    exception.ProviderTextVerification);
+
                 _logger.LogWarning(
-                    "Provider create failed with a controlled classification. PaymentAttemptId {PaymentAttemptId}, ProviderCode {ProviderCode}, ProviderProduct {ProviderProduct}, Classification {Classification}, ErrorCode {ErrorCode}, ProviderDiagnosticCode {ProviderDiagnosticCode}, ProviderFailureStage {ProviderFailureStage}",
+                    "Provider create failed with a controlled classification. PaymentAttemptId {PaymentAttemptId}, ProviderSessionRecordId {ProviderSessionRecordId}, CorrelationId {CorrelationId}, ProviderCode {ProviderCode}, ProviderProduct {ProviderProduct}, Classification {Classification}, ErrorCode {ErrorCode}, ProviderHttpStatusCode {ProviderHttpStatusCode}, ProviderDiagnosticCode {ProviderDiagnosticCode}, ProviderReasonCode {ProviderReasonCode}, ProviderOperation {ProviderOperation}, ProviderFailureStage {ProviderFailureStage}, CompleteErrorEnvelope {CompleteErrorEnvelope}, ContradictoryProviderOrderEvidence {ContradictoryProviderOrderEvidence}, ProviderStatus {ProviderStatus}, ProviderMessage {ProviderMessage}, ProviderResultCode {ProviderResultCode}, ProviderErrorCode {ProviderErrorCode}, ProviderErrorMessage {ProviderErrorMessage}, ProviderSignatureState {ProviderSignatureState}, ProviderTextVerification {ProviderTextVerification}, ObservedAtUtc {ObservedAtUtc}",
                     request.PaymentAttemptId,
+                    reservation.ProviderSession.ProviderSessionRecordId,
+                    diagnosticEvidence.CorrelationId,
                     request.ProviderCode,
                     request.ProviderProduct,
                     exception.Classification,
                     exception.ErrorCode,
+                    exception.ProviderHttpStatusCode,
                     exception.ProviderDiagnosticCode,
-                    exception.ProviderFailureStage);
+                    exception.ProviderReasonCode,
+                    exception.ProviderOperation,
+                    exception.ProviderFailureStage,
+                    exception.HasCompleteErrorEnvelope,
+                    exception.HasContradictoryProviderOrderEvidence,
+                    exception.ProviderStatus,
+                    exception.ProviderMessage,
+                    exception.ProviderResultCode,
+                    exception.ProviderErrorCode,
+                    exception.ProviderErrorMessage,
+                    exception.ProviderSignatureState,
+                    exception.ProviderTextVerification,
+                    exception.ObservedAtUtc);
 
                 if (exception.Classification == ProviderPaymentInitiationFailureClassification.ConclusivePreDispatchUnavailable)
                 {
@@ -178,14 +213,34 @@ public sealed class InitiateProviderPaymentHandler
                     await _providerSessionRepository.MarkInitiationRejectedAfterDispatchAsync(
                         reservation.ProviderSession.ProviderSessionRecordId,
                         request.PaymentAttemptId,
-                        exception.ErrorCode,
-                        exception.ProviderDiagnosticCode
-                            ?? throw new InvalidOperationException(
-                                "Verified create rejection requires a provider diagnostic code."),
-                        exception.ProviderFailureStage
-                            ?? throw new InvalidOperationException(
-                                "Verified create rejection requires a provider failure stage."),
+                        diagnosticEvidence,
                         cancellationToken);
+                }
+                else
+                {
+                    try
+                    {
+                        var stored = await _providerSessionRepository.TryRecordInitiationFailureDiagnosticsAsync(
+                            reservation.ProviderSession.ProviderSessionRecordId,
+                            request.PaymentAttemptId,
+                            diagnosticEvidence,
+                            cancellationToken);
+                        if (!stored)
+                        {
+                            _logger.LogWarning(
+                                "Provider initiation diagnostics were not stored because the reservation no longer allowed a diagnostic-only update. PaymentAttemptId {PaymentAttemptId}, ProviderSessionRecordId {ProviderSessionRecordId}",
+                                request.PaymentAttemptId,
+                                reservation.ProviderSession.ProviderSessionRecordId);
+                        }
+                    }
+                    catch (Exception diagnosticException) when (diagnosticException is not OperationCanceledException)
+                    {
+                        _logger.LogError(
+                            diagnosticException,
+                            "Provider initiation diagnostics could not be stored. The original controlled failure remains authoritative. PaymentAttemptId {PaymentAttemptId}, ProviderSessionRecordId {ProviderSessionRecordId}",
+                            request.PaymentAttemptId,
+                            reservation.ProviderSession.ProviderSessionRecordId);
+                    }
                 }
 
                 var controlled = MapControlledInitiationFailure(exception.Classification);

@@ -8,6 +8,7 @@ using System.Threading.Tasks;
 using ExitPass.PaymentOrchestrator.Application.Abstractions.Persistence;
 using ExitPass.PaymentOrchestrator.Application.Abstractions.Providers;
 using ExitPass.PaymentOrchestrator.Contracts.Payments;
+using ExitPass.PaymentOrchestrator.Contracts.Providers;
 using Microsoft.Extensions.Logging;
 
 namespace ExitPass.PaymentOrchestrator.Application.UseCases.QueryProviderSessionStatus;
@@ -99,7 +100,8 @@ public sealed class QueryProviderSessionStatusHandler
         var providerCode = command.ProviderCode.Trim();
         var providerProduct = command.ProviderProduct.Trim();
         var providerSessionId = command.ProviderSessionId.Trim();
-        var adapterKey = BuildAdapterKey(providerCode, providerProduct);
+        var adapterProduct = CanonicalizeAdapterProduct(providerCode, providerProduct);
+        var adapterKey = BuildAdapterKey(providerCode, adapterProduct);
 
         if (!_statusQueryAdapters.TryGetValue(adapterKey, out var adapter))
         {
@@ -146,7 +148,10 @@ public sealed class QueryProviderSessionStatusHandler
                 errorMessage: "Provider session was not found.");
         }
 
-        if (!string.Equals(providerSession.ProviderProduct, providerProduct, StringComparison.OrdinalIgnoreCase))
+        if (!ProductsIdentifySamePersistedBinding(
+                providerCode,
+                providerSession.ProviderProduct,
+                providerProduct))
         {
             _logger.LogWarning(
                 "Provider status query rejected because provider product does not match persisted session. ProviderCode {ProviderCode}, RequestedProduct {RequestedProduct}, PersistedProduct {PersistedProduct}, ProviderSessionId {ProviderSessionId}",
@@ -315,7 +320,10 @@ public sealed class QueryProviderSessionStatusHandler
             CanonicalPaymentOutcomeStatus.Expired or
             CanonicalPaymentOutcomeStatus.Cancelled &&
         string.Equals(result.ProviderCode, providerSession.ProviderCode, StringComparison.OrdinalIgnoreCase) &&
-        string.Equals(result.ProviderProduct, providerSession.ProviderProduct, StringComparison.OrdinalIgnoreCase) &&
+        ProductsIdentifySamePersistedBinding(
+            providerSession.ProviderCode,
+            result.ProviderProduct,
+            providerSession.ProviderProduct) &&
         string.Equals(result.ProviderSessionId, providerSession.ProviderSessionId, StringComparison.Ordinal) &&
         (providerSession.AmountMinorUnits is null || result.AmountMinor == providerSession.AmountMinorUnits) &&
         (string.IsNullOrWhiteSpace(providerSession.CurrencyCode) ||
@@ -363,4 +371,19 @@ public sealed class QueryProviderSessionStatusHandler
     {
         return $"{providerCode.Trim()}::{providerProduct.Trim()}";
     }
+
+    private static string CanonicalizeAdapterProduct(string providerCode, string providerProduct) =>
+        string.Equals(providerCode, ProviderCode.Aub, StringComparison.OrdinalIgnoreCase) &&
+        ProviderProductCode.IsPersistedAubQrPh(providerProduct)
+            ? ProviderProductCode.AubQrPh
+            : providerProduct;
+
+    private static bool ProductsIdentifySamePersistedBinding(
+        string providerCode,
+        string left,
+        string right) =>
+        (string.Equals(providerCode, ProviderCode.Aub, StringComparison.OrdinalIgnoreCase) &&
+         ProviderProductCode.IsPersistedAubQrPh(left) &&
+         ProviderProductCode.IsPersistedAubQrPh(right)) ||
+        string.Equals(left, right, StringComparison.OrdinalIgnoreCase);
 }

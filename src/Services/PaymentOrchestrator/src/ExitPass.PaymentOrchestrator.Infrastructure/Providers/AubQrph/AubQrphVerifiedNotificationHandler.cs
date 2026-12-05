@@ -90,10 +90,8 @@ public sealed class AubQrphVerifiedNotificationHandler : IAubQrphVerifiedNotific
             return "AUB_QRPH_NOTIFICATION_ATTEMPT_MISMATCH";
         if (!string.Equals(persisted.ProviderSessionId, verification.ProviderSessionId, StringComparison.Ordinal))
             return "AUB_QRPH_NOTIFICATION_SESSION_MISMATCH";
-        if (!string.Equals(
-                persisted.ProviderProduct,
-                ExitPass.PaymentOrchestrator.Contracts.Providers.ProviderProductCode.AubQrPh,
-                StringComparison.Ordinal))
+        if (!ExitPass.PaymentOrchestrator.Contracts.Providers.ProviderProductCode.IsPersistedAubQrPh(
+                persisted.ProviderProduct))
             return "AUB_QRPH_NOTIFICATION_PRODUCT_MISMATCH";
         if (persisted.AmountMinorUnits != verification.AmountMinor)
             return "AUB_QRPH_NOTIFICATION_AMOUNT_MISMATCH";

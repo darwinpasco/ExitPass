@@ -65,49 +65,60 @@ public sealed class AubQrphClient
         fields["attach"] = request.Attach;
         fields["expiration_date"] = FormatManilaTimestamp(request.ExpirationUtc);
 
-        var responseFields = await SendSignedAsync(fields, isCreateOperation: true, cancellationToken);
-        RequireResponseIdentity(responseFields);
-        RequireProtocolSuccess(responseFields);
-        RequireMerchant(responseFields);
-        var invoiceId = RequireOne(
-            responseFields,
-            AubQrphFailureClassification.DispatchUncertain,
-            "invoiceId",
-            "invoice_id");
-        var qrPayload = RequireOne(
-            responseFields,
-            AubQrphFailureClassification.DispatchUncertain,
-            "code_url");
-        var qrImageUrl = RequireOne(
-            responseFields,
-            AubQrphFailureClassification.DispatchUncertain,
-            "code_img_url");
-        var expirationText = RequireOne(
-            responseFields,
-            AubQrphFailureClassification.DispatchUncertain,
-            "expiration_date");
-        var expirationUtc = ParseManilaTimestamp(expirationText);
-        if (expirationUtc is null)
+        var signedResponse = await SendSignedAsync(fields, isCreateOperation: true, cancellationToken);
+        var responseFields = signedResponse.Fields;
+        try
         {
-            throw new AubQrphProtocolException(
-                "AUB_QRPH_INVALID_EXPIRATION",
-                "AUB QRPh create response contained an invalid expiration timestamp.",
-                AubQrphFailureClassification.DispatchUncertain);
-        }
-        var outTradeNo = GetOptional(responseFields, "out_trade_no") ?? request.OutTradeNo;
-        if (!string.Equals(outTradeNo, request.OutTradeNo, StringComparison.Ordinal))
-        {
-            throw new AubQrphProtocolException("AUB_QRPH_ORDER_MISMATCH", "AUB QRPh create response order did not match the request.");
-        }
+            RequireResponseIdentity(responseFields);
+            RequireProtocolSuccess(responseFields);
+            RequireMerchant(responseFields);
+            var invoiceId = RequireOne(
+                responseFields,
+                AubQrphFailureClassification.DispatchUncertain,
+                "invoiceId",
+                "invoice_id");
+            var qrPayload = RequireOne(
+                responseFields,
+                AubQrphFailureClassification.DispatchUncertain,
+                "code_url");
+            var qrImageUrl = RequireOne(
+                responseFields,
+                AubQrphFailureClassification.DispatchUncertain,
+                "code_img_url");
+            var expirationText = RequireOne(
+                responseFields,
+                AubQrphFailureClassification.DispatchUncertain,
+                "expiration_date");
+            var expirationUtc = ParseManilaTimestamp(expirationText);
+            if (expirationUtc is null)
+            {
+                throw new AubQrphProtocolException(
+                    "AUB_QRPH_INVALID_EXPIRATION",
+                    "AUB QRPh create response contained an invalid expiration timestamp.",
+                    AubQrphFailureClassification.DispatchUncertain);
+            }
+            var outTradeNo = GetOptional(responseFields, "out_trade_no") ?? request.OutTradeNo;
+            if (!string.Equals(outTradeNo, request.OutTradeNo, StringComparison.Ordinal))
+            {
+                throw new AubQrphProtocolException("AUB_QRPH_ORDER_MISMATCH", "AUB QRPh create response order did not match the request.");
+            }
 
-        return new AubQrphCreateResponse(
-            invoiceId,
-            outTradeNo,
-            GetOptional(responseFields, "transaction_id"),
-            qrPayload,
-            qrImageUrl,
-            expirationUtc,
-            responseFields);
+            return new AubQrphCreateResponse(
+                invoiceId,
+                outTradeNo,
+                GetOptional(responseFields, "transaction_id"),
+                qrPayload,
+                qrImageUrl,
+                expirationUtc,
+                responseFields);
+        }
+        catch (AubQrphProtocolException exception) when (exception.Diagnostic is null)
+        {
+            throw exception.WithDiagnostic(signedResponse.Diagnostic with
+            {
+                FailureStage = "CREATE_RESPONSE_VALIDATION"
+            });
+        }
     }
 
     /// <summary>
@@ -134,62 +145,73 @@ public sealed class AubQrphClient
         if (!string.IsNullOrWhiteSpace(request.OutTradeNo)) fields["out_trade_no"] = request.OutTradeNo;
         if (!string.IsNullOrWhiteSpace(request.TransactionId)) fields["transaction_id"] = request.TransactionId;
 
-        var responseFields = await SendSignedAsync(fields, isCreateOperation: false, cancellationToken);
-        RequireResponseIdentity(responseFields);
-        RequireProtocolSuccess(responseFields);
-        RequireMerchant(responseFields);
-        if (!string.Equals(RequireOne(responseFields, "trade_type"), CreateService, StringComparison.Ordinal))
+        var signedResponse = await SendSignedAsync(fields, isCreateOperation: false, cancellationToken);
+        var responseFields = signedResponse.Fields;
+        try
         {
-            throw new AubQrphProtocolException("AUB_QRPH_PRODUCT_MISMATCH", "AUB QRPh query response product did not match the requested product.");
-        }
+            RequireResponseIdentity(responseFields);
+            RequireProtocolSuccess(responseFields);
+            RequireMerchant(responseFields);
+            if (!string.Equals(RequireOne(responseFields, "trade_type"), CreateService, StringComparison.Ordinal))
+            {
+                throw new AubQrphProtocolException("AUB_QRPH_PRODUCT_MISMATCH", "AUB QRPh query response product did not match the requested product.");
+            }
 
-        var invoiceId = RequireOne(responseFields, "invoice_id", "invoiceId");
-        if (!string.Equals(invoiceId, request.InvoiceId, StringComparison.Ordinal))
+            var invoiceId = RequireOne(responseFields, "invoice_id", "invoiceId");
+            if (!string.Equals(invoiceId, request.InvoiceId, StringComparison.Ordinal))
+            {
+                throw new AubQrphProtocolException("AUB_QRPH_INVOICE_MISMATCH", "AUB QRPh query response invoice did not match the request.");
+            }
+
+            var outTradeNo = GetOptional(responseFields, "out_trade_no");
+            if (!string.IsNullOrWhiteSpace(request.OutTradeNo) &&
+                !string.Equals(outTradeNo, request.OutTradeNo, StringComparison.Ordinal))
+            {
+                throw new AubQrphProtocolException("AUB_QRPH_ORDER_MISMATCH", "AUB QRPh query response order did not match the expected order.");
+            }
+
+            var transactionId = RequireOne(responseFields, "transaction_id");
+            if (!string.IsNullOrWhiteSpace(request.TransactionId) &&
+                !string.Equals(transactionId, request.TransactionId, StringComparison.Ordinal))
+            {
+                throw new AubQrphProtocolException("AUB_QRPH_TRANSACTION_MISMATCH", "AUB QRPh query response transaction did not match the expected transaction.");
+            }
+
+            var totalFee = ParseInt64(RequireOne(responseFields, "total_fee"));
+            var completedAt = ParseManilaTimestamp(RequireOne(responseFields, "time_end"));
+            if (totalFee is null || completedAt is null)
+            {
+                throw new AubQrphProtocolException("AUB_QRPH_INVALID_PAYMENT_EVIDENCE", "AUB QRPh query response did not contain valid payment evidence.");
+            }
+
+            // AUB documents fee_type as optional for the specific Instapay inquiry as well.
+            // This integration is explicitly PHP-only; omission therefore uses the persisted
+            // product currency, while any explicit non-PHP value remains a hard mismatch.
+            var currency = GetOptional(responseFields, "fee_type") ?? "PHP";
+            if (!string.Equals(currency, "PHP", StringComparison.Ordinal))
+            {
+                throw new AubQrphProtocolException(
+                    "AUB_QRPH_STATUS_CURRENCY_MISMATCH",
+                    "AUB QRPh query currency did not match the configured QRPh currency.");
+            }
+
+            return new AubQrphQueryResponse(
+                invoiceId,
+                outTradeNo,
+                transactionId,
+                PaymentCompleted: true,
+                totalFee,
+                currency,
+                completedAt,
+                responseFields);
+        }
+        catch (AubQrphProtocolException exception) when (exception.Diagnostic is null)
         {
-            throw new AubQrphProtocolException("AUB_QRPH_INVOICE_MISMATCH", "AUB QRPh query response invoice did not match the request.");
+            throw exception.WithDiagnostic(signedResponse.Diagnostic with
+            {
+                FailureStage = "INQUIRY_RESPONSE_VALIDATION"
+            });
         }
-
-        var outTradeNo = GetOptional(responseFields, "out_trade_no");
-        if (!string.IsNullOrWhiteSpace(request.OutTradeNo) &&
-            !string.Equals(outTradeNo, request.OutTradeNo, StringComparison.Ordinal))
-        {
-            throw new AubQrphProtocolException("AUB_QRPH_ORDER_MISMATCH", "AUB QRPh query response order did not match the expected order.");
-        }
-
-        var transactionId = RequireOne(responseFields, "transaction_id");
-        if (!string.IsNullOrWhiteSpace(request.TransactionId) &&
-            !string.Equals(transactionId, request.TransactionId, StringComparison.Ordinal))
-        {
-            throw new AubQrphProtocolException("AUB_QRPH_TRANSACTION_MISMATCH", "AUB QRPh query response transaction did not match the expected transaction.");
-        }
-
-        var totalFee = ParseInt64(RequireOne(responseFields, "total_fee"));
-        var completedAt = ParseManilaTimestamp(RequireOne(responseFields, "time_end"));
-        if (totalFee is null || completedAt is null)
-        {
-            throw new AubQrphProtocolException("AUB_QRPH_INVALID_PAYMENT_EVIDENCE", "AUB QRPh query response did not contain valid payment evidence.");
-        }
-
-        // AUB documents fee_type as optional for the specific Instapay inquiry as well.
-        // This integration is explicitly PHP-only; omission therefore uses the persisted
-        // product currency, while any explicit non-PHP value remains a hard mismatch.
-        var currency = GetOptional(responseFields, "fee_type") ?? "PHP";
-        if (!string.Equals(currency, "PHP", StringComparison.Ordinal))
-        {
-            throw new AubQrphProtocolException(
-                "AUB_QRPH_STATUS_CURRENCY_MISMATCH",
-                "AUB QRPh query currency did not match the configured QRPh currency.");
-        }
-
-        return new AubQrphQueryResponse(
-            invoiceId,
-            outTradeNo,
-            transactionId,
-            PaymentCompleted: true,
-            totalFee,
-            currency,
-            completedAt,
-            responseFields);
     }
 
     /// <summary>
@@ -212,102 +234,113 @@ public sealed class AubQrphClient
             fields["transaction_id"] = request.TransactionId;
         }
 
-        var responseFields = await SendSignedAsync(fields, isCreateOperation: false, cancellationToken);
-        RequireResponseIdentity(responseFields);
-        var communicationStatus = RequireOne(responseFields, "status");
-        if (!string.Equals(communicationStatus, "0", StringComparison.Ordinal))
+        var signedResponse = await SendSignedAsync(fields, isCreateOperation: false, cancellationToken);
+        var responseFields = signedResponse.Fields;
+        try
         {
-            throw new AubQrphProtocolException(
-                "AUB_QRPH_RECONCILIATION_COMMUNICATION_FAILED",
-                "AUB merchant-order inquiry did not establish a provider result.",
-                AubQrphFailureClassification.DispatchUncertain);
-        }
+            RequireResponseIdentity(responseFields);
+            var communicationStatus = RequireOne(responseFields, "status");
+            if (!string.Equals(communicationStatus, "0", StringComparison.Ordinal))
+            {
+                throw new AubQrphProtocolException(
+                    "AUB_QRPH_RECONCILIATION_COMMUNICATION_FAILED",
+                    "AUB merchant-order inquiry did not establish a provider result.",
+                    AubQrphFailureClassification.DispatchUncertain);
+            }
 
-        RequireMerchant(responseFields);
-        var resultCode = RequireOne(responseFields, "result_code");
-        if (!string.Equals(resultCode, "0", StringComparison.Ordinal))
-        {
+            RequireMerchant(responseFields);
+            var resultCode = RequireOne(responseFields, "result_code");
+            if (!string.Equals(resultCode, "0", StringComparison.Ordinal))
+            {
+                return new AubQrphMerchantOrderQueryResponse(
+                    request.OutTradeNo,
+                    TransactionId: null,
+                    SourceStatus: $"RESULT_{resultCode}",
+                    PaymentCompleted: false,
+                    TotalFee: null,
+                    Currency: null,
+                    CompletedAtUtc: null,
+                    responseFields);
+            }
+
+            // The generic-query table omits invoice_id and cannot recover the QR handoff. The
+            // accompanying contract conditions payment fields on trade_state=SUCCESS, so absent
+            // or non-success trade_state remains reconciliation-required rather than finality.
+            var tradeState = GetOptional(responseFields, "trade_state");
+            if (!string.Equals(tradeState, "SUCCESS", StringComparison.Ordinal))
+            {
+                return new AubQrphMerchantOrderQueryResponse(
+                    request.OutTradeNo,
+                    TransactionId: null,
+                    SourceStatus: tradeState ?? "RECONCILIATION_REQUIRED",
+                    PaymentCompleted: false,
+                    TotalFee: null,
+                    Currency: null,
+                    CompletedAtUtc: null,
+                    responseFields);
+            }
+
+            if (!string.Equals(RequireOne(responseFields, "trade_type"), CreateService, StringComparison.Ordinal))
+            {
+                throw new AubQrphProtocolException(
+                    "AUB_QRPH_PRODUCT_MISMATCH",
+                    "AUB merchant-order inquiry paid evidence did not match the QRPh product.");
+            }
+
+            var outTradeNo = RequireOne(responseFields, "out_trade_no");
+            if (!string.Equals(outTradeNo, request.OutTradeNo, StringComparison.Ordinal))
+            {
+                throw new AubQrphProtocolException(
+                    "AUB_QRPH_ORDER_MISMATCH",
+                    "AUB merchant-order inquiry response did not match the persisted order.");
+            }
+
+            var transactionId = RequireOne(responseFields, "transaction_id");
+            if (!string.IsNullOrWhiteSpace(request.TransactionId) &&
+                !string.Equals(transactionId, request.TransactionId, StringComparison.Ordinal))
+            {
+                throw new AubQrphProtocolException(
+                    "AUB_QRPH_TRANSACTION_MISMATCH",
+                    "AUB merchant-order inquiry transaction did not match the expected transaction.");
+            }
+
+            var totalFee = ParseInt64(RequireOne(responseFields, "total_fee"));
+            // AUB documents fee_type as optional on the generic-query response. QRPh for
+            // this integration is PHP-only, so an omitted signed field uses the product's
+            // configured currency instead of turning otherwise valid paid evidence into an
+            // unrecoverable protocol failure.
+            var currency = GetOptional(responseFields, "fee_type") ?? "PHP";
+            if (!string.Equals(currency, "PHP", StringComparison.Ordinal))
+            {
+                throw new AubQrphProtocolException(
+                    "AUB_QRPH_STATUS_CURRENCY_MISMATCH",
+                    "AUB merchant-order inquiry currency did not match the configured QRPh currency.");
+            }
+            var completedAt = ParseManilaTimestamp(RequireOne(responseFields, "time_end"));
+            if (totalFee is null || totalFee <= 0 || completedAt is null)
+            {
+                throw new AubQrphProtocolException(
+                    "AUB_QRPH_INVALID_PAYMENT_EVIDENCE",
+                    "AUB merchant-order inquiry did not contain valid signed payment evidence.");
+            }
+
             return new AubQrphMerchantOrderQueryResponse(
-                request.OutTradeNo,
-                TransactionId: null,
-                SourceStatus: $"RESULT_{resultCode}",
-                PaymentCompleted: false,
-                TotalFee: null,
-                Currency: null,
-                CompletedAtUtc: null,
+                outTradeNo,
+                transactionId,
+                tradeState!,
+                PaymentCompleted: true,
+                totalFee,
+                currency,
+                completedAt,
                 responseFields);
         }
-
-        // The generic-query table omits invoice_id and cannot recover the QR handoff. The
-        // accompanying contract conditions payment fields on trade_state=SUCCESS, so absent
-        // or non-success trade_state remains reconciliation-required rather than finality.
-        var tradeState = GetOptional(responseFields, "trade_state");
-        if (!string.Equals(tradeState, "SUCCESS", StringComparison.Ordinal))
+        catch (AubQrphProtocolException exception) when (exception.Diagnostic is null)
         {
-            return new AubQrphMerchantOrderQueryResponse(
-                request.OutTradeNo,
-                TransactionId: null,
-                SourceStatus: tradeState ?? "RECONCILIATION_REQUIRED",
-                PaymentCompleted: false,
-                TotalFee: null,
-                Currency: null,
-                CompletedAtUtc: null,
-                responseFields);
+            throw exception.WithDiagnostic(signedResponse.Diagnostic with
+            {
+                FailureStage = "INQUIRY_RESPONSE_VALIDATION"
+            });
         }
-
-        if (!string.Equals(RequireOne(responseFields, "trade_type"), CreateService, StringComparison.Ordinal))
-        {
-            throw new AubQrphProtocolException(
-                "AUB_QRPH_PRODUCT_MISMATCH",
-                "AUB merchant-order inquiry paid evidence did not match the QRPh product.");
-        }
-
-        var outTradeNo = RequireOne(responseFields, "out_trade_no");
-        if (!string.Equals(outTradeNo, request.OutTradeNo, StringComparison.Ordinal))
-        {
-            throw new AubQrphProtocolException(
-                "AUB_QRPH_ORDER_MISMATCH",
-                "AUB merchant-order inquiry response did not match the persisted order.");
-        }
-
-        var transactionId = RequireOne(responseFields, "transaction_id");
-        if (!string.IsNullOrWhiteSpace(request.TransactionId) &&
-            !string.Equals(transactionId, request.TransactionId, StringComparison.Ordinal))
-        {
-            throw new AubQrphProtocolException(
-                "AUB_QRPH_TRANSACTION_MISMATCH",
-                "AUB merchant-order inquiry transaction did not match the expected transaction.");
-        }
-
-        var totalFee = ParseInt64(RequireOne(responseFields, "total_fee"));
-        // AUB documents fee_type as optional on the generic-query response. QRPh for
-        // this integration is PHP-only, so an omitted signed field uses the product's
-        // configured currency instead of turning otherwise valid paid evidence into an
-        // unrecoverable protocol failure.
-        var currency = GetOptional(responseFields, "fee_type") ?? "PHP";
-        if (!string.Equals(currency, "PHP", StringComparison.Ordinal))
-        {
-            throw new AubQrphProtocolException(
-                "AUB_QRPH_STATUS_CURRENCY_MISMATCH",
-                "AUB merchant-order inquiry currency did not match the configured QRPh currency.");
-        }
-        var completedAt = ParseManilaTimestamp(RequireOne(responseFields, "time_end"));
-        if (totalFee is null || totalFee <= 0 || completedAt is null)
-        {
-            throw new AubQrphProtocolException(
-                "AUB_QRPH_INVALID_PAYMENT_EVIDENCE",
-                "AUB merchant-order inquiry did not contain valid signed payment evidence.");
-        }
-
-        return new AubQrphMerchantOrderQueryResponse(
-            outTradeNo,
-            transactionId,
-            tradeState!,
-            PaymentCompleted: true,
-            totalFee,
-            currency,
-            completedAt,
-            responseFields);
     }
 
     private Dictionary<string, string?> CreateCommonFields(string service, string? nonce) => new(StringComparer.Ordinal)
@@ -320,11 +353,15 @@ public sealed class AubQrphClient
         ["nonce_str"] = string.IsNullOrWhiteSpace(nonce) ? GenerateNonce() : nonce
     };
 
-    private async Task<IReadOnlyDictionary<string, string>> SendSignedAsync(
+    private async Task<AubQrphSignedResponse> SendSignedAsync(
         Dictionary<string, string?> fields,
         bool isCreateOperation,
         CancellationToken cancellationToken)
     {
+        var operation = fields.TryGetValue("service", out var configuredService)
+            ? configuredService
+            : isCreateOperation ? CreateService : QueryService;
+        var stagePrefix = isCreateOperation ? "CREATE" : "INQUIRY";
         fields["sign"] = _signatureService.Sign(fields);
         var xml = _xmlCodec.Serialize(fields);
 
@@ -344,13 +381,22 @@ public sealed class AubQrphClient
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
+            var observedAtUtc = DateTimeOffset.UtcNow;
             throw new AubQrphProtocolException(
                 "AUB_QRPH_DISPATCH_TIMEOUT",
                 "AUB QRPh dispatch result is uncertain after a transport timeout.",
-                AubQrphFailureClassification.DispatchUncertain);
+                AubQrphFailureClassification.DispatchUncertain,
+                AubQrphResponseDiagnostic.Create(
+                    null,
+                    operation,
+                    $"{stagePrefix}_TRANSPORT",
+                    AubQrphSignatureState.NotEvaluated,
+                    internalDiagnosticCode: "AUB_QRPH_DISPATCH_TIMEOUT",
+                    observedAtUtc: observedAtUtc));
         }
         catch (HttpRequestException ex) when (ex.HttpRequestError == HttpRequestError.NameResolutionError)
         {
+            var observedAtUtc = DateTimeOffset.UtcNow;
             throw new AubQrphProtocolException(
                 isCreateOperation
                     ? "AUB_QRPH_NAME_RESOLUTION_FAILED"
@@ -360,30 +406,57 @@ public sealed class AubQrphClient
                     : "AUB QRPh inquiry could not reach the provider and remains eligible for reconciliation retry.",
                 isCreateOperation
                     ? AubQrphFailureClassification.ConclusivePreDispatchUnavailable
-                    : AubQrphFailureClassification.DispatchUncertain);
+                    : AubQrphFailureClassification.DispatchUncertain,
+                AubQrphResponseDiagnostic.Create(
+                    null,
+                    operation,
+                    $"{stagePrefix}_PRE_DISPATCH",
+                    AubQrphSignatureState.NotEvaluated,
+                    internalDiagnosticCode: isCreateOperation
+                        ? "AUB_QRPH_NAME_RESOLUTION_FAILED"
+                        : "AUB_QRPH_INQUIRY_NAME_RESOLUTION_FAILED",
+                    observedAtUtc: observedAtUtc));
         }
         catch (HttpRequestException)
         {
+            var observedAtUtc = DateTimeOffset.UtcNow;
             throw new AubQrphProtocolException(
                 "AUB_QRPH_DISPATCH_TRANSPORT_FAILURE",
                 "AUB QRPh dispatch result is uncertain after a transport failure.",
-                AubQrphFailureClassification.DispatchUncertain);
+                AubQrphFailureClassification.DispatchUncertain,
+                AubQrphResponseDiagnostic.Create(
+                    null,
+                    operation,
+                    $"{stagePrefix}_TRANSPORT",
+                    AubQrphSignatureState.NotEvaluated,
+                    internalDiagnosticCode: "AUB_QRPH_DISPATCH_TRANSPORT_FAILURE",
+                    observedAtUtc: observedAtUtc));
         }
 
+        var responseObservedAtUtc = DateTimeOffset.UtcNow;
         using (response)
         {
 
             if (!response.IsSuccessStatusCode)
             {
                 var classification = ClassifyHttpFailure(response.StatusCode);
+                var diagnostic = await CaptureHttpErrorDiagnosticAsync(
+                    response,
+                    operation,
+                    $"{stagePrefix}_HTTP_RESPONSE",
+                    responseObservedAtUtc,
+                    timeout.Token,
+                    cancellationToken);
+                var code = classification == AubQrphFailureClassification.SecurityOrConfiguration
+                    ? "AUB_QRPH_HTTP_CONFIGURATION_REJECTED"
+                    : "AUB_QRPH_DISPATCH_HTTP_FAILURE";
                 throw new AubQrphProtocolException(
-                    classification == AubQrphFailureClassification.SecurityOrConfiguration
-                        ? "AUB_QRPH_HTTP_CONFIGURATION_REJECTED"
-                        : "AUB_QRPH_DISPATCH_HTTP_FAILURE",
+                    code,
                     classification == AubQrphFailureClassification.SecurityOrConfiguration
                         ? "AUB QRPh gateway rejected the request because of an authentication, endpoint, or request-configuration error."
                         : "AUB QRPh dispatch result is uncertain after an unsuccessful gateway response.",
-                    classification);
+                    classification,
+                    diagnostic with { InternalDiagnosticCode = code });
             }
 
             string responseXml;
@@ -396,14 +469,38 @@ public sealed class AubQrphClient
                 throw new AubQrphProtocolException(
                     "AUB_QRPH_RESPONSE_TIMEOUT",
                     "AUB QRPh dispatch result is uncertain because the response body timed out.",
-                    AubQrphFailureClassification.DispatchUncertain);
+                    AubQrphFailureClassification.DispatchUncertain,
+                    AubQrphResponseDiagnostic.Create(
+                        (int)response.StatusCode,
+                        operation,
+                        $"{stagePrefix}_RESPONSE_BODY",
+                        AubQrphSignatureState.NotEvaluated,
+                        internalDiagnosticCode: "AUB_QRPH_RESPONSE_TIMEOUT",
+                        observedAtUtc: responseObservedAtUtc));
             }
             catch (IOException)
             {
                 throw new AubQrphProtocolException(
                     "AUB_QRPH_RESPONSE_READ_FAILURE",
                     "AUB QRPh dispatch result is uncertain because the response body could not be read.",
-                    AubQrphFailureClassification.DispatchUncertain);
+                    AubQrphFailureClassification.DispatchUncertain,
+                    AubQrphResponseDiagnostic.Create(
+                        (int)response.StatusCode,
+                        operation,
+                        $"{stagePrefix}_RESPONSE_BODY",
+                        AubQrphSignatureState.NotEvaluated,
+                        internalDiagnosticCode: "AUB_QRPH_RESPONSE_READ_FAILURE",
+                        observedAtUtc: responseObservedAtUtc));
+            }
+            catch (AubQrphProtocolException exception) when (exception.Diagnostic is null)
+            {
+                throw exception.WithDiagnostic(AubQrphResponseDiagnostic.Create(
+                    (int)response.StatusCode,
+                    operation,
+                    $"{stagePrefix}_RESPONSE_BODY",
+                    AubQrphSignatureState.NotEvaluated,
+                    internalDiagnosticCode: exception.Code,
+                    observedAtUtc: responseObservedAtUtc));
             }
 
             AubQrphXmlMessage message;
@@ -416,17 +513,126 @@ public sealed class AubQrphClient
                 throw new AubQrphProtocolException(
                     ex.Code,
                     "AUB QRPh dispatch result is uncertain because the provider response was malformed.",
-                    AubQrphFailureClassification.DispatchUncertain);
+                    AubQrphFailureClassification.DispatchUncertain,
+                    AubQrphResponseDiagnostic.Create(
+                        (int)response.StatusCode,
+                        operation,
+                        $"{stagePrefix}_RESPONSE_PARSE",
+                        AubQrphSignatureState.NotEvaluated,
+                        internalDiagnosticCode: ex.Code,
+                        observedAtUtc: responseObservedAtUtc));
             }
-            if (!message.Fields.TryGetValue("sign", out var signature) ||
-                !_signatureService.Verify(message.Fields.Select(pair =>
-                    new KeyValuePair<string, string?>(pair.Key, pair.Value)), signature))
+            if (!message.Fields.TryGetValue("sign", out var signature) || string.IsNullOrWhiteSpace(signature))
             {
-                throw new AubQrphProtocolException("AUB_QRPH_INVALID_SIGNATURE", "AUB QRPh response signature verification failed.");
+                throw new AubQrphProtocolException(
+                    "AUB_QRPH_INVALID_SIGNATURE",
+                    "AUB QRPh response signature verification failed.",
+                    AubQrphFailureClassification.SecurityOrConfiguration,
+                    AubQrphResponseDiagnostic.Create(
+                        (int)response.StatusCode,
+                        operation,
+                        $"{stagePrefix}_RESPONSE_SIGNATURE",
+                        AubQrphSignatureState.Missing,
+                        message.Fields,
+                        "AUB_QRPH_INVALID_SIGNATURE",
+                        responseObservedAtUtc));
             }
 
-            return message.Fields;
+            bool signatureVerified;
+            try
+            {
+                signatureVerified = _signatureService.Verify(message.Fields.Select(pair =>
+                    new KeyValuePair<string, string?>(pair.Key, pair.Value)), signature);
+            }
+            catch (AubQrphProtocolException exception) when (exception.Diagnostic is null)
+            {
+                throw exception.WithDiagnostic(AubQrphResponseDiagnostic.Create(
+                    (int)response.StatusCode,
+                    operation,
+                    $"{stagePrefix}_RESPONSE_SIGNATURE",
+                    AubQrphSignatureState.NotEvaluated,
+                    message.Fields,
+                    exception.Code,
+                    responseObservedAtUtc));
+            }
+            if (!signatureVerified)
+            {
+                throw new AubQrphProtocolException(
+                    "AUB_QRPH_INVALID_SIGNATURE",
+                    "AUB QRPh response signature verification failed.",
+                    AubQrphFailureClassification.SecurityOrConfiguration,
+                    AubQrphResponseDiagnostic.Create(
+                        (int)response.StatusCode,
+                        operation,
+                        $"{stagePrefix}_RESPONSE_SIGNATURE",
+                        AubQrphSignatureState.Invalid,
+                        message.Fields,
+                        "AUB_QRPH_INVALID_SIGNATURE",
+                        responseObservedAtUtc));
+            }
+
+            return new AubQrphSignedResponse(
+                message.Fields,
+                AubQrphResponseDiagnostic.Create(
+                    (int)response.StatusCode,
+                    operation,
+                    $"{stagePrefix}_RESPONSE_VALIDATION",
+                    AubQrphSignatureState.Verified,
+                    message.Fields,
+                    observedAtUtc: responseObservedAtUtc));
         }
+    }
+
+    private async Task<AubQrphResponseDiagnostic> CaptureHttpErrorDiagnosticAsync(
+        HttpResponseMessage response,
+        string? operation,
+        string failureStage,
+        DateTimeOffset observedAtUtc,
+        CancellationToken bodyCancellationToken,
+        CancellationToken callerCancellationToken)
+    {
+        IReadOnlyDictionary<string, string>? fields = null;
+        var signatureState = AubQrphSignatureState.NotEvaluated;
+        try
+        {
+            var responseXml = await ReadBoundedAsync(response.Content, bodyCancellationToken);
+            fields = _xmlCodec.Parse(responseXml).Fields;
+            if (!fields.TryGetValue("sign", out var signature) || string.IsNullOrWhiteSpace(signature))
+            {
+                signatureState = AubQrphSignatureState.Missing;
+            }
+            else
+            {
+                try
+                {
+                    signatureState = _signatureService.Verify(fields.Select(pair =>
+                        new KeyValuePair<string, string?>(pair.Key, pair.Value)), signature)
+                        ? AubQrphSignatureState.Verified
+                        : AubQrphSignatureState.Invalid;
+                }
+                catch (AubQrphProtocolException)
+                {
+                    signatureState = AubQrphSignatureState.NotEvaluated;
+                }
+            }
+        }
+        catch (Exception exception) when (
+            (exception is AubQrphProtocolException or HttpRequestException or IOException) ||
+            (exception is OperationCanceledException && !callerCancellationToken.IsCancellationRequested))
+        {
+            // HTTP status remains authoritative for transport classification. A missing,
+            // unreadable, oversized, malformed, or unverifiable body contributes no text.
+            fields = null;
+            signatureState = AubQrphSignatureState.NotEvaluated;
+        }
+
+        return AubQrphResponseDiagnostic.Create(
+            (int)response.StatusCode,
+            operation,
+            failureStage,
+            signatureState,
+            fields,
+            observedAtUtc: observedAtUtc);
     }
 
     private static async Task<string> ReadBoundedAsync(HttpContent content, CancellationToken cancellationToken)
@@ -577,6 +783,10 @@ public sealed class AubQrphClient
             ? AubQrphFailureClassification.SecurityOrConfiguration
             : AubQrphFailureClassification.DispatchUncertain;
     }
+
+    private sealed record AubQrphSignedResponse(
+        IReadOnlyDictionary<string, string> Fields,
+        AubQrphResponseDiagnostic Diagnostic);
 
     private static void ValidateOutTradeNo(string value)
     {

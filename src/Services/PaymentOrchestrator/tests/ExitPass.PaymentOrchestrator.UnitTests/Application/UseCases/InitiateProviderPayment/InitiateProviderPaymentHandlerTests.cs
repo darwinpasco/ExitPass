@@ -1,4 +1,6 @@
 using System.Net;
+using System.Text.Json;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using ExitPass.PaymentOrchestrator.Application.Abstractions.Integrations;
 using ExitPass.PaymentOrchestrator.Application.Abstractions.Persistence;
@@ -59,7 +61,7 @@ public sealed class InitiateProviderPaymentHandlerTests
             fixture.Codec,
             fixture.SignatureService);
         var registry = Substitute.For<IPaymentProviderRegistry>();
-        registry.GetRequired("AUB", "AUB_QRPH_DEV").Returns(adapter);
+        registry.GetRequired("AUB", "AUB_QRPH").Returns(adapter);
         var repository = new InMemoryProviderSessionRepository();
         var initiate = new InitiateProviderPaymentHandler(
             NullLogger<InitiateProviderPaymentHandler>.Instance,
@@ -69,7 +71,7 @@ public sealed class InitiateProviderPaymentHandlerTests
         var request = new InitiateProviderPaymentRequest(
             StablePaymentAttemptId,
             "AUB",
-            "AUB_QRPH_DEV",
+            "AUB_QRPH",
             "QRPH",
             5000,
             "PHP",
@@ -88,13 +90,60 @@ public sealed class InitiateProviderPaymentHandlerTests
                 [AubQrphPaymentAdapter.MerchantProfileCodeMetadataKey] = "AUB_DEV",
                 [AubQrphPaymentAdapter.MerchantIdMetadataKey] = fixture.Options.MerchantId,
                 [AubQrphPaymentAdapter.ProviderEnvironmentMetadataKey] = "TEST"
-            });
+            },
+            CustomerDisplayName: null,
+            OriginalCommercialTerms: new ProviderPaymentCommercialTerms(
+                SchemaVersion: 1,
+                ParkingSessionId: parkingSessionId,
+                TariffSnapshotId: Guid.Parse("dddddddd-0000-0000-0000-000000000001"),
+                SiteGroupId: null,
+                SiteId: null,
+                VendorSystemId: "HIKCENTRAL",
+                TicketReference: "25741199001",
+                PlateNumber: "DURABLE1",
+                EntryTime: DateTimeOffset.Parse("2026-12-05T08:00:00+08:00"),
+                GrossAmountMinorUnits: 5000,
+                CouponDiscountAmountMinorUnits: 0,
+                NetPayableMinorUnits: 5000,
+                Currency: "PHP",
+                TariffName: "TEST TARIFF",
+                TariffVersion: "v1",
+                TariffSource: "HIKCENTRAL",
+                VehicleTypeCode: "CAR",
+                ManualExitRequired: false,
+                StatutoryDiscountApplied: false,
+                StatutoryDiscountValidationId: null,
+                StatutoryDiscountApplicationId: null,
+                StatutoryDiscountDecisionCommandId: null,
+                OriginalTariffSnapshotId: null,
+                EffectiveTariffSnapshotId: Guid.Parse("dddddddd-0000-0000-0000-000000000001"),
+                AppliedTariffSnapshotId: null,
+                PolicyResolutionBasis: null,
+                StatutoryDiscountPolicyReferenceId: null,
+                BenefitType: null,
+                StatutoryDiscountEntitlementType: null,
+                StatutoryDiscountAmountMinorUnits: null,
+                StatutoryDiscountFinalPayableMinorUnits: null,
+                StatutoryDiscountDecisionTimestamp: null));
 
         var initiated = await initiate.HandleAsync(request, CancellationToken.None);
         var persistedAfterCreate = Assert.Single(repository.Records);
         Assert.Null(initiated.ProviderReference);
         Assert.Null(persistedAfterCreate.ProviderReference);
         Assert.Equal("EP_ORDER_0001", persistedAfterCreate.MerchantOrderReference);
+        using (var persistedRequest = JsonDocument.Parse(persistedAfterCreate.RequestPayloadJson))
+        {
+            var commercialTerms = persistedRequest.RootElement.GetProperty("OriginalCommercialTerms");
+            Assert.Equal(1, commercialTerms.GetProperty("SchemaVersion").GetInt32());
+            Assert.Equal(5000, commercialTerms.GetProperty("GrossAmountMinorUnits").GetInt64());
+            Assert.Equal(0, commercialTerms.GetProperty("CouponDiscountAmountMinorUnits").GetInt64());
+            Assert.Equal(5000, commercialTerms.GetProperty("NetPayableMinorUnits").GetInt64());
+            Assert.Equal("PHP", commercialTerms.GetProperty("Currency").GetString());
+            Assert.Equal(
+                Guid.Parse("dddddddd-0000-0000-0000-000000000001"),
+                commercialTerms.GetProperty("EffectiveTariffSnapshotId").GetGuid());
+        }
+        Assert.DoesNotContain("OriginalCommercialTerms", transport.RequestBodies[0], StringComparison.Ordinal);
 
         var query = new QueryProviderSessionStatusHandler(
             NullLogger<QueryProviderSessionStatusHandler>.Instance,
@@ -433,6 +482,9 @@ public sealed class InitiateProviderPaymentHandlerTests
             () => handler.HandleAsync(DefaultRequest(), CancellationToken.None));
 
         Assert.Equal("PAYMENT_PROVIDER_HANDOFF_REJECTED", exception.ErrorCode);
+        Assert.Equal(
+            ProviderPaymentInitiationFailureClassification.SecurityOrConfiguration,
+            exception.FailureClassification);
         Assert.False(exception.Retryable);
         Assert.Equal("DISPATCHING", exception.Status);
         Assert.DoesNotContain("provider message", exception.Message, StringComparison.OrdinalIgnoreCase);
@@ -484,10 +536,198 @@ public sealed class InitiateProviderPaymentHandlerTests
             "VERIFIED_CREATE_REJECTED_NO_ORDER",
             persisted.ResponsePayloadJson,
             StringComparison.Ordinal);
-        Assert.DoesNotContain(expectedDiagnosticCode, persisted.ResponsePayloadJson, StringComparison.Ordinal);
+        Assert.Contains(expectedDiagnosticCode, persisted.ResponsePayloadJson, StringComparison.Ordinal);
+        if (string.Equals(expectedDiagnosticCode, "PAYMONGO_ERROR_ENVELOPE_VALID", StringComparison.Ordinal))
+        {
+            Assert.Contains("synthetic_unsupported_auth", persisted.ResponsePayloadJson, StringComparison.Ordinal);
+        }
+        Assert.Contains("SECURITY_OR_CONFIGURATION", persisted.ResponsePayloadJson, StringComparison.Ordinal);
+        Assert.DoesNotContain("provider detail", persisted.ResponsePayloadJson, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("Authorization", persisted.ResponsePayloadJson, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("Basic", persisted.ResponsePayloadJson, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("sk_test_review_fixture_credential", persisted.ResponsePayloadJson, StringComparison.Ordinal);
+        Assert.DoesNotContain("cs_nested_review_fixture", persisted.ResponsePayloadJson, StringComparison.Ordinal);
+        Assert.DoesNotContain("pi_nested_review_fixture", persisted.ResponsePayloadJson, StringComparison.Ordinal);
+        Assert.Equal(1, repository.DiagnosticOnlyCallCount);
         Assert.Equal(0, repository.RejectedAfterDispatchCallCount);
         Assert.Equal(0, repository.FailedBeforeDispatchCallCount);
         Assert.Equal(0, repository.CompleteCallCount);
+    }
+
+    [Fact]
+    public async Task HandleAsync_WhenAdapterSuppliesCredentialLikeDiagnostics_DoesNotLogOrPersistThem()
+    {
+        const string credentialLikeToken = "sk_test_review_fixture_credential";
+        const string bearerCredential = "provider-bearer-credential";
+        const string basicCredential = "provider-basic-credential";
+        var adapter = new CapturingPaymentProviderAdapter
+        {
+            InitiationFailure = new ProviderPaymentInitiationException(
+                credentialLikeToken,
+                $"A provider rejected the request with {credentialLikeToken}.",
+                ProviderPaymentInitiationFailureClassification.SecurityOrConfiguration,
+                providerDiagnosticCode: credentialLikeToken,
+                providerFailureStage: credentialLikeToken,
+                providerHttpStatusCode: (int)HttpStatusCode.Unauthorized,
+                providerReasonCode: credentialLikeToken,
+                providerOperation: credentialLikeToken,
+                hasCompleteErrorEnvelope: false,
+                hasContradictoryProviderOrderEvidence: false,
+                providerMessage: $"Authorization\t :\r\nBearer\t{bearerCredential}",
+                providerErrorCode: credentialLikeToken,
+                providerErrorMessage: $"Basic\r\n{basicCredential}",
+                providerSignatureState: "INVALID",
+                providerTextVerification: "UNVERIFIED")
+        };
+        var repository = new InMemoryProviderSessionRepository();
+        var logger = new CapturingLogger<InitiateProviderPaymentHandler>();
+        var handler = new InitiateProviderPaymentHandler(
+            logger,
+            new FakePaymentProviderRegistry(adapter),
+            repository);
+
+        var exception = await Assert.ThrowsAsync<ProviderSessionInitiationPendingException>(
+            () => handler.HandleAsync(DefaultRequest(), CancellationToken.None));
+
+        Assert.Equal("PAYMENT_PROVIDER_HANDOFF_REJECTED", exception.ErrorCode);
+        Assert.Equal(
+            ProviderPaymentInitiationFailureClassification.SecurityOrConfiguration,
+            exception.FailureClassification);
+        var persisted = Assert.Single(repository.Records);
+        Assert.DoesNotContain(credentialLikeToken, persisted.ResponsePayloadJson, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain(
+            logger.Messages,
+            message => message.Contains(credentialLikeToken, StringComparison.OrdinalIgnoreCase));
+        Assert.DoesNotContain(bearerCredential, persisted.ResponsePayloadJson, StringComparison.Ordinal);
+        Assert.DoesNotContain(basicCredential, persisted.ResponsePayloadJson, StringComparison.Ordinal);
+        Assert.DoesNotContain(
+            logger.Messages,
+            message => message.Contains(bearerCredential, StringComparison.Ordinal));
+        Assert.DoesNotContain(
+            logger.Messages,
+            message => message.Contains(basicCredential, StringComparison.Ordinal));
+        Assert.Contains("REDACTED", persisted.ResponsePayloadJson, StringComparison.Ordinal);
+        Assert.Equal(1, repository.DiagnosticOnlyCallCount);
+        Assert.Equal(0, repository.RejectedAfterDispatchCallCount);
+        Assert.Equal(0, repository.CompleteCallCount);
+    }
+
+    [Fact]
+    public async Task HandleAsync_WhenAubReturnsSignedBusinessRejection_PersistsVerifiedSanitizedDiagnostics()
+    {
+        using var fixture = new AubQrphTestFixture();
+        var providerResponse = fixture.SignProviderFields(new Dictionary<string, string?>
+        {
+            ["status"] = "0",
+            ["message"] = "Communication accepted",
+            ["result_code"] = "ORDER_AUTHORIZATION_MISSING",
+            ["err_code"] = "PARENT_NOT_AUTHORIZED",
+            ["err_msg"] = "Parent merchant do not have order authorisation",
+            ["mch_id"] = fixture.Options.MerchantId,
+            ["out_trade_no"] = "EP_ORDER_0001"
+        });
+        var providerSignature = fixture.Codec.Parse(providerResponse).Fields["sign"];
+        var transport = new CapturingHandler((_, _) => CapturingHandler.Xml(providerResponse));
+        var adapter = new AubQrphPaymentAdapter(
+            fixture.CreateClient(transport),
+            Options.Create(fixture.Options),
+            fixture.Codec,
+            fixture.SignatureService);
+        var registry = Substitute.For<IPaymentProviderRegistry>();
+        registry.GetRequired("AUB", fixture.Options.ProviderProductCode).Returns(adapter);
+        var repository = new InMemoryProviderSessionRepository();
+        var handler = new InitiateProviderPaymentHandler(
+            NullLogger<InitiateProviderPaymentHandler>.Instance,
+            registry,
+            repository);
+        var correlationId = Guid.Parse("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb");
+        var request = DefaultRequest() with
+        {
+            ProviderCode = "AUB",
+            ProviderProduct = fixture.Options.ProviderProductCode,
+            AmountMinor = 5000,
+            Metadata = new Dictionary<string, string>
+            {
+                ["payment_attempt_id"] = StablePaymentAttemptId.ToString("D"),
+                ["correlation_id"] = correlationId.ToString("D"),
+                [AubQrphPaymentAdapter.MerchantOrderReferenceMetadataKey] = "EP_ORDER_0001",
+                [AubQrphPaymentAdapter.MerchantProfileCodeMetadataKey] = fixture.Options.MerchantProfile,
+                [AubQrphPaymentAdapter.MerchantIdMetadataKey] = fixture.Options.MerchantId,
+                [AubQrphPaymentAdapter.ProviderEnvironmentMetadataKey] = fixture.Options.Environment
+            }
+        };
+
+        var exception = await Assert.ThrowsAsync<ProviderSessionInitiationPendingException>(() =>
+            handler.HandleAsync(request, CancellationToken.None));
+
+        Assert.Equal("PAYMENT_PROVIDER_HANDOFF_REJECTED", exception.ErrorCode);
+        Assert.Equal(
+            ProviderPaymentInitiationFailureClassification.SecurityOrConfiguration,
+            exception.FailureClassification);
+        Assert.Equal(1, transport.CallCount);
+        var persisted = Assert.Single(repository.Records);
+        using var document = JsonDocument.Parse(persisted.ResponsePayloadJson);
+        var evidence = document.RootElement;
+        Assert.Equal("AUB_QRPH_BUSINESS_REJECTED", evidence.GetProperty("provider_diagnostic_code").GetString());
+        Assert.Equal(AubQrphClient.CreateService, evidence.GetProperty("provider_operation").GetString());
+        Assert.Equal("CREATE_RESPONSE_VALIDATION", evidence.GetProperty("provider_failure_stage").GetString());
+        Assert.Equal("ORDER_AUTHORIZATION_MISSING", evidence.GetProperty("provider_result_code").GetString());
+        Assert.Equal("PARENT_NOT_AUTHORIZED", evidence.GetProperty("provider_error_code").GetString());
+        Assert.Equal("Parent merchant do not have order authorisation", evidence.GetProperty("provider_error_message").GetString());
+        Assert.Equal("VERIFIED", evidence.GetProperty("provider_signature_state").GetString());
+        Assert.Equal("VERIFIED", evidence.GetProperty("provider_text_verification").GetString());
+        Assert.Equal(correlationId, evidence.GetProperty("correlation_id").GetGuid());
+        Assert.DoesNotContain(providerSignature, persisted.ResponsePayloadJson, StringComparison.Ordinal);
+        Assert.Equal("DISPATCHING", persisted.DispatchState);
+        Assert.Equal(1, repository.DiagnosticOnlyCallCount);
+        Assert.Equal(0, repository.RejectedAfterDispatchCallCount);
+        Assert.Equal(0, repository.FailedBeforeDispatchCallCount);
+        Assert.Equal(0, repository.CompleteCallCount);
+    }
+
+    [Fact]
+    public async Task HandleAsync_WhenStrongerEvidenceWinsDiagnosticRace_DoesNotOverwriteIt()
+    {
+        var transport = new StaticPayMongoResponseHandler(
+            """{ "errors": [ { "code": "synthetic_unsupported_auth" } ] }""");
+        var options = Options.Create(new PayMongoOptions
+        {
+            Enabled = true,
+            BaseUrl = "https://api.paymongo.test",
+            SecretKey = "sk_test_unit",
+            PublicKey = "pk_test_unit",
+            WebhookSecretKey = "whsec_unit",
+            IsLiveMode = false,
+            AllowedPaymentMethodTypes = new[] { "qrph" }
+        });
+        var adapter = new PayMongoCheckoutAdapter(
+            new PayMongoClient(new HttpClient(transport), options),
+            options);
+        var registry = Substitute.For<IPaymentProviderRegistry>();
+        registry.GetRequired("PAYMONGO", "PAYMONGO_CHECKOUT_SESSION").Returns(adapter);
+        var repository = new InMemoryProviderSessionRepository
+        {
+            AdvanceToPaidBeforeDiagnosticOnlyWrite = true
+        };
+        var handler = new InitiateProviderPaymentHandler(
+            NullLogger<InitiateProviderPaymentHandler>.Instance,
+            registry,
+            repository);
+
+        var exception = await Assert.ThrowsAsync<ProviderSessionInitiationPendingException>(
+            () => handler.HandleAsync(DefaultRequest(), CancellationToken.None));
+
+        Assert.Equal(
+            ProviderPaymentInitiationFailureClassification.SecurityOrConfiguration,
+            exception.FailureClassification);
+        var persisted = Assert.Single(repository.Records);
+        Assert.Equal("PAID", persisted.SessionStatus);
+        Assert.Equal("DISPATCH_CONFIRMED", persisted.DispatchState);
+        Assert.Equal("pi_concurrent_verified", persisted.ProviderReference);
+        Assert.Contains("verified_provider_outcome", persisted.ResponsePayloadJson, StringComparison.Ordinal);
+        Assert.DoesNotContain("synthetic_unsupported_auth", persisted.ResponsePayloadJson, StringComparison.Ordinal);
+        Assert.Equal(0, repository.DiagnosticOnlyCallCount);
+        Assert.Equal(0, repository.RejectedAfterDispatchCallCount);
     }
 
     [Fact]
@@ -528,8 +768,13 @@ public sealed class InitiateProviderPaymentHandlerTests
                 "PAYMONGO_CREATE_REJECTED_NO_ORDER",
                 "safe provider message",
                 ProviderPaymentInitiationFailureClassification.VerifiedCreateRejectedNoOrder,
+                "PAYMONGO_ERROR_ENVELOPE_VALID",
+                "CREATE_HTTP_RESPONSE",
+                (int)HttpStatusCode.Unauthorized,
                 "api_key_not_found",
-                "CREATE_HTTP_RESPONSE")
+                "CREATE",
+                hasCompleteErrorEnvelope: true,
+                hasContradictoryProviderOrderEvidence: false)
         };
         var repository = new InMemoryProviderSessionRepository();
         var handler = new InitiateProviderPaymentHandler(
@@ -733,6 +978,11 @@ public sealed class InitiateProviderPaymentHandlerTests
     {
         yield return new object[]
         {
+            """{ "errors": [ { "code": "synthetic_unsupported_auth" } ] }""",
+            "PAYMONGO_ERROR_ENVELOPE_VALID"
+        };
+        yield return new object[]
+        {
             """{ "errors": [ { "code": "api_key_not_found" }, {} ] }""",
             "PAYMONGO_INVALID_ERROR_ENVELOPE"
         };
@@ -749,6 +999,37 @@ public sealed class InitiateProviderPaymentHandlerTests
                   "payment_intent": { "id": "pi_review_fixture" }
                 }
               }
+            }
+            """,
+            "PAYMONGO_CONTRADICTORY_ORDER_EVIDENCE"
+        };
+        yield return new object[]
+        {
+            """{ "errors": [ { "code": "api_key_not_found\r\nAuthorization=Basic credential" } ] }""",
+            "PAYMONGO_INVALID_ERROR_ENVELOPE"
+        };
+        yield return new object[]
+        {
+            """{ "errors": [ { "code": "sk_test_review_fixture_credential" } ] }""",
+            "PAYMONGO_INVALID_ERROR_ENVELOPE"
+        };
+        yield return new object[]
+        {
+            """
+            {
+              "errors": [
+                {
+                  "code": "api_key_not_found",
+                  "data": {
+                    "id": "cs_nested_review_fixture",
+                    "type": "checkout_session",
+                    "attributes": {
+                      "checkout_url": "https://checkout.paymongo.com/nested-review-fixture",
+                      "payment_intent": { "id": "pi_nested_review_fixture" }
+                    }
+                  }
+                }
+              ]
             }
             """,
             "PAYMONGO_CONTRADICTORY_ORDER_EVIDENCE"
@@ -835,6 +1116,10 @@ public sealed class InitiateProviderPaymentHandlerTests
         public int FailedBeforeDispatchCallCount { get; private set; }
 
         public int RejectedAfterDispatchCallCount { get; private set; }
+
+        public int DiagnosticOnlyCallCount { get; private set; }
+
+        public bool AdvanceToPaidBeforeDiagnosticOnlyWrite { get; init; }
 
         public IReadOnlyList<ProviderSessionRecord> Records
         {
@@ -952,9 +1237,7 @@ public sealed class InitiateProviderPaymentHandlerTests
         public Task MarkInitiationRejectedAfterDispatchAsync(
             Guid providerSessionRecordId,
             Guid paymentAttemptId,
-            string failureEvidenceCode,
-            string providerDiagnosticCode,
-            string providerFailureStage,
+            ProviderPaymentInitiationDiagnosticEvidence evidence,
             CancellationToken cancellationToken)
         {
             lock (_gate)
@@ -972,13 +1255,87 @@ public sealed class InitiateProviderPaymentHandlerTests
                 {
                     SessionStatus = "FAILED",
                     DispatchState = "DISPATCH_CONFIRMED",
-                    ResponsePayloadJson =
-                        $"{{\"failure_classification\":\"VERIFIED_CREATE_REJECTED_NO_ORDER\",\"failure_evidence_code\":\"{failureEvidenceCode}\",\"provider_diagnostic_code\":\"{providerDiagnosticCode}\",\"provider_failure_stage\":\"{providerFailureStage}\"}}"
+                    ResponsePayloadJson = DiagnosticJson(providerSessionRecordId, paymentAttemptId, evidence)
                 };
             }
 
             return Task.CompletedTask;
         }
+
+        public Task<bool> TryRecordInitiationFailureDiagnosticsAsync(
+            Guid providerSessionRecordId,
+            Guid paymentAttemptId,
+            ProviderPaymentInitiationDiagnosticEvidence evidence,
+            CancellationToken cancellationToken)
+        {
+            lock (_gate)
+            {
+                var index = _records.FindIndex(record =>
+                    record.ProviderSessionRecordId == providerSessionRecordId &&
+                    record.PaymentAttemptId == paymentAttemptId);
+                if (index >= 0 && AdvanceToPaidBeforeDiagnosticOnlyWrite)
+                {
+                    AdvanceToPaid(index);
+                }
+
+                if (index < 0 ||
+                    !string.Equals(_records[index].SessionStatus, "CREATED", StringComparison.Ordinal) ||
+                    !string.Equals(_records[index].DispatchState, "DISPATCHING", StringComparison.Ordinal) ||
+                    !string.Equals(_records[index].ResponsePayloadJson, "{}", StringComparison.Ordinal))
+                {
+                    return Task.FromResult(false);
+                }
+
+                DiagnosticOnlyCallCount++;
+                _records[index] = _records[index] with
+                {
+                    ResponsePayloadJson = DiagnosticJson(providerSessionRecordId, paymentAttemptId, evidence)
+                };
+                return Task.FromResult(true);
+            }
+        }
+
+        private void AdvanceToPaid(int index)
+        {
+            _records[index] = _records[index] with
+            {
+                SessionStatus = "PAID",
+                DispatchState = "DISPATCH_CONFIRMED",
+                ProviderReference = "pi_concurrent_verified",
+                ResponsePayloadJson = "{\"outcome\":\"verified_provider_outcome\"}"
+            };
+        }
+
+        private static string DiagnosticJson(
+            Guid providerSessionRecordId,
+            Guid paymentAttemptId,
+            ProviderPaymentInitiationDiagnosticEvidence evidence) =>
+            JsonSerializer.Serialize(new Dictionary<string, object?>
+            {
+                ["failure_classification"] = evidence.Classification ==
+                    ProviderPaymentInitiationFailureClassification.VerifiedCreateRejectedNoOrder
+                        ? "VERIFIED_CREATE_REJECTED_NO_ORDER"
+                        : "SECURITY_OR_CONFIGURATION",
+                ["failure_evidence_code"] = evidence.FailureEvidenceCode,
+                ["provider_http_status"] = evidence.HttpStatusCode,
+                ["provider_diagnostic_code"] = evidence.InternalDiagnosticCode,
+                ["provider_reason_code"] = evidence.ProviderReasonCode,
+                ["provider_operation"] = evidence.ProviderOperation,
+                ["provider_failure_stage"] = evidence.FailureStage,
+                ["error_envelope_complete"] = evidence.HasCompleteErrorEnvelope,
+                ["contradictory_order_evidence"] = evidence.HasContradictoryProviderOrderEvidence,
+                ["provider_session_record_id"] = providerSessionRecordId,
+                ["payment_attempt_id"] = paymentAttemptId,
+                ["correlation_id"] = evidence.CorrelationId,
+                ["provider_status"] = evidence.ProviderStatus,
+                ["provider_message"] = evidence.ProviderMessage,
+                ["provider_result_code"] = evidence.ProviderResultCode,
+                ["provider_error_code"] = evidence.ProviderErrorCode,
+                ["provider_error_message"] = evidence.ProviderErrorMessage,
+                ["provider_signature_state"] = evidence.ProviderSignatureState,
+                ["provider_text_verification"] = evidence.ProviderTextVerification,
+                ["observed_at_utc"] = evidence.ObservedAtUtc
+            });
 
         public Task AddAsync(ProviderSessionRecord record, CancellationToken cancellationToken)
         {
@@ -1067,6 +1424,23 @@ public sealed class InitiateProviderPaymentHandlerTests
                 Content = new StringContent(_responseJson)
             });
         }
+    }
+
+    private sealed class CapturingLogger<T> : ILogger<T>
+    {
+        public List<string> Messages { get; } = new();
+
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+
+        public bool IsEnabled(LogLevel logLevel) => true;
+
+        public void Log<TState>(
+            LogLevel logLevel,
+            EventId eventId,
+            TState state,
+            Exception? exception,
+            Func<TState, Exception?, string> formatter) =>
+            Messages.Add(formatter(state, exception));
     }
 
     private sealed class SequencedAubHandler : HttpMessageHandler

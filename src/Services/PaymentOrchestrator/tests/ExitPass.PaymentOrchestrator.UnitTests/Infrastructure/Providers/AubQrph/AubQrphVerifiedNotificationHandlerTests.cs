@@ -18,10 +18,12 @@ public sealed class AubQrphVerifiedNotificationHandlerTests
     private static readonly Guid CorrelationId = Guid.Parse("6de95bb4-8f5a-4170-9184-e8eb4cb15c57");
 
     [Fact]
-    public async Task ProcessAsync_WithExactPersistedBinding_AcknowledgesOnlyAfterDurableFinalityReport()
+    public async Task ProcessAsync_WithLegacyPersistedProductBinding_AcknowledgesOnlyAfterDurableFinalityReport()
     {
         using var fixture = new AubQrphTestFixture();
-        var dependencies = CreateDependencies(fixture, PersistedSession());
+        var dependencies = CreateDependencies(
+            fixture,
+            PersistedSession() with { ProviderProduct = "AUB_QRPH_DEV" });
         var processor = CreateProcessor(fixture, dependencies);
 
         var result = await processor.ProcessAsync(ValidRequest(fixture), CancellationToken.None);
@@ -229,7 +231,7 @@ public sealed class AubQrphVerifiedNotificationHandlerTests
         Guid.Parse("10000000-0000-0000-0000-000000000010"),
         PaymentAttemptId,
         "AUB",
-        "AUB_QRPH_DEV",
+        "AUB_QRPH",
         "1234567890123456",
         null,
         "PENDING",

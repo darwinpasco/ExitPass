@@ -31,6 +31,7 @@ namespace ExitPass.PaymentOrchestrator.Contracts.Internal;
 /// <param name="WebhookUrl">The provider callback URL exposed by POA.</param>
 /// <param name="Metadata">Additional metadata to correlate provider activity with ExitPass records.</param>
 /// <param name="CustomerDisplayName">Customer-facing product or line-item name shown by the provider, when supported.</param>
+/// <param name="OriginalCommercialTerms">Authoritative Central PMS commercial terms retained before provider dispatch for governed fallback recovery.</param>
 public sealed record InitiateProviderPaymentRequest(
     Guid PaymentAttemptId,
     string ProviderCode,
@@ -45,4 +46,47 @@ public sealed record InitiateProviderPaymentRequest(
     string CancelUrl,
     string WebhookUrl,
     IReadOnlyDictionary<string, string> Metadata,
-    string? CustomerDisplayName = null);
+    string? CustomerDisplayName = null,
+    ProviderPaymentCommercialTerms? OriginalCommercialTerms = null);
+
+/// <summary>
+/// Immutable authoritative payable-basis evidence retained with a provider-session reservation.
+/// </summary>
+/// <remarks>
+/// BRD v1.2 References: Sections 9.9, 9.13, and 12.
+/// SDD v1.2 References: Sections 10.5.1 and 10.7.
+/// Authority Boundary: Central PMS supplies the terms; Payment Orchestrator only compares them before governed fallback.
+/// </remarks>
+public sealed record ProviderPaymentCommercialTerms(
+    int SchemaVersion,
+    Guid ParkingSessionId,
+    Guid TariffSnapshotId,
+    Guid? SiteGroupId,
+    Guid? SiteId,
+    string VendorSystemId,
+    string? TicketReference,
+    string? PlateNumber,
+    DateTimeOffset? EntryTime,
+    long GrossAmountMinorUnits,
+    long CouponDiscountAmountMinorUnits,
+    long NetPayableMinorUnits,
+    string Currency,
+    string? TariffName,
+    string? TariffVersion,
+    string? TariffSource,
+    string? VehicleTypeCode,
+    bool ManualExitRequired,
+    bool StatutoryDiscountApplied,
+    Guid? StatutoryDiscountValidationId,
+    Guid? StatutoryDiscountApplicationId,
+    Guid? StatutoryDiscountDecisionCommandId,
+    Guid? OriginalTariffSnapshotId,
+    Guid? EffectiveTariffSnapshotId,
+    Guid? AppliedTariffSnapshotId,
+    string? PolicyResolutionBasis,
+    Guid? StatutoryDiscountPolicyReferenceId,
+    string? BenefitType,
+    string? StatutoryDiscountEntitlementType,
+    long? StatutoryDiscountAmountMinorUnits,
+    long? StatutoryDiscountFinalPayableMinorUnits,
+    DateTimeOffset? StatutoryDiscountDecisionTimestamp);

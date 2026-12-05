@@ -1,4 +1,11 @@
+using ExitPass.CentralPms.IntegrationTests.Api;
 using ExitPass.CentralPms.IntegrationTests.Shared;
+using ExitPass.CentralPms.Application.ManagementPlatform;
+using ExitPass.CentralPms.Application.Payments;
+using ExitPass.CentralPms.Application.VendorParking.Routing;
+using ExitPass.CentralPms.Infrastructure.ManagementPlatform;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
 using System.Net;
 using System.Net.Http.Json;
 using Xunit;
@@ -353,13 +360,14 @@ public sealed class ReportVerifiedPaymentOutcomeIntegrationTests
     }
 
     /// <summary>
-    /// Verifies that a provider-neutral report carrying AUB success evidence finalizes the attempt and issues exit authorization.
+    /// Verifies that the real API pipeline persists AUB-attributed payment finality once across a repeated report.
+    /// Exit-authorization issuance is isolated because its real contract requires a separately recorded fiscal document.
     /// </summary>
     [Fact]
-    public async Task CentralPms_WhenVerifiedAubSuccessReported_FinalizesPaymentAndIssuesExitAuthorization()
+    public async Task CentralPms_WhenVerifiedAubSuccessReported_PersistsAubConfirmationAndReplaysIdempotently()
     {
         var context = PaymentTestContext.Create(
-            nameof(CentralPms_WhenVerifiedAubSuccessReported_FinalizesPaymentAndIssuesExitAuthorization));
+            nameof(CentralPms_WhenVerifiedAubSuccessReported_PersistsAubConfirmationAndReplaysIdempotently));
 
         await PaymentTestDataHelper.ResetAndSeedAsync(
             ConnectionString,
@@ -372,18 +380,32 @@ public sealed class ReportVerifiedPaymentOutcomeIntegrationTests
                 ConnectionString,
                 context,
                 $"idem-create-aub-{Guid.NewGuid():N}",
-                "aub-outcome-test");
+                "aub-outcome-test",
+                paymentProviderCode: "AUB_QRPH");
 
-            using var client = CreateClient();
+            Assert.Equal("AUB_QRPH", created.PaymentProviderCode);
+
+            var exitAuthorization = new StableExitAuthorizationUseCase(created.TariffSnapshotId);
+            await using var application = new CustomWebApplicationFactory()
+                .WithServiceOverrides(services =>
+                {
+                    services.TryAddSingleton<ISiteVendorAdapterRouteRegistry, MissingSiteVendorAdapterRouteRegistry>();
+                    services.RemoveAll<IIssueExitAuthorizationUseCase>();
+                    services.AddSingleton<IIssueExitAuthorizationUseCase>(exitAuthorization);
+                });
+            using var client = application.CreateClient();
+
+            var providerReference = $"aub-ref-{Guid.NewGuid():N}";
+            var request = BuildOutcomeRequest(
+                created.PaymentAttemptId,
+                context.ParkingSessionId,
+                providerReference,
+                providerStatus: "SUCCESS",
+                finalAttemptStatus: "CONFIRMED");
 
             var response = await PostReportVerifiedPaymentOutcomeAsync(
                 client,
-                request: BuildOutcomeRequest(
-                    created.PaymentAttemptId,
-                    context.ParkingSessionId,
-                    providerReference: $"aub-ref-{Guid.NewGuid():N}",
-                    providerStatus: "SUCCESS",
-                    finalAttemptStatus: "CONFIRMED"),
+                request,
                 includeCorrelationId: true,
                 correlationId: context.CorrelationId,
                 includeIdempotencyKey: true,
@@ -391,14 +413,81 @@ public sealed class ReportVerifiedPaymentOutcomeIntegrationTests
 
             var body = await response.Content.ReadFromJsonAsync<ReportVerifiedPaymentOutcomeResponse>();
 
+            var replayResponse = await PostReportVerifiedPaymentOutcomeAsync(
+                client,
+                request,
+                includeCorrelationId: true,
+                correlationId: context.CorrelationId,
+                includeIdempotencyKey: true,
+                idempotencyKey: $"idem-aub-success-replay-{Guid.NewGuid():N}");
+
+            var replayBody = await replayResponse.Content.ReadFromJsonAsync<ReportVerifiedPaymentOutcomeResponse>();
+
             Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+            Assert.Equal(HttpStatusCode.OK, replayResponse.StatusCode);
             Assert.NotNull(body);
+            Assert.NotNull(replayBody);
             Assert.Equal(created.PaymentAttemptId, body!.PaymentAttemptId);
             Assert.Equal("CONFIRMED", body.AttemptStatus);
             Assert.NotEqual(Guid.Empty, body.PaymentConfirmationId);
             Assert.NotNull(body.ExitAuthorizationId);
             Assert.Equal("ISSUED", body.AuthorizationStatus);
             Assert.False(string.IsNullOrWhiteSpace(body.AuthorizationToken));
+
+            Assert.Equal(body.PaymentConfirmationId, replayBody!.PaymentConfirmationId);
+            Assert.Equal(body.ExitAuthorizationId, replayBody.ExitAuthorizationId);
+            Assert.Equal("CONFIRMED", replayBody.AttemptStatus);
+            Assert.Equal("ISSUED", replayBody.AuthorizationStatus);
+
+            var persistedAttempt = await PaymentRoutineTestHelper.GetPaymentAttemptAsync(
+                ConnectionString,
+                created.PaymentAttemptId);
+            var confirmationCount = await PaymentRoutineTestHelper.CountPaymentConfirmationsAsync(
+                ConnectionString,
+                created.PaymentAttemptId);
+            var persistedConfirmation = await PaymentRoutineTestHelper.GetPaymentConfirmationByIdAsync(
+                ConnectionString,
+                body.PaymentConfirmationId);
+            Assert.NotNull(persistedAttempt);
+            Assert.Equal("AUB_QRPH", persistedAttempt!.PaymentProviderCode);
+            Assert.Equal("CONFIRMED", persistedAttempt.AttemptStatus);
+            Assert.Equal(1, confirmationCount);
+            Assert.NotNull(persistedConfirmation);
+            Assert.Equal(created.PaymentAttemptId, persistedConfirmation!.PaymentAttemptId);
+            Assert.Equal(providerReference, persistedConfirmation.ProviderReference);
+            Assert.Equal("PHP", persistedConfirmation.CurrencyCode);
+            Assert.NotNull(persistedConfirmation.PaymentRailId);
+            Assert.NotEqual(Guid.Empty, persistedConfirmation.PaymentRailId.Value);
+            Assert.Equal("AUB_QRPH", persistedConfirmation.PaymentRailCode);
+
+            var managementRepository = new PostgresManagementPaymentReconciliationReportingRepository(
+                ConnectionString);
+            var managementScope = new ManagementDashboardScopeSnapshot(
+                ManagementDashboardReportingValues.ScopeSite,
+                context.SiteId,
+                "AUB payment reconciliation test site",
+                persistedConfirmation.VerifiedTimestamp,
+                [new ManagementDashboardSiteSnapshot(
+                    context.SiteId,
+                    "ACTIVE",
+                    true,
+                    persistedConfirmation.VerifiedTimestamp)]);
+            var managementResult = await managementRepository.ReadSummaryAsync(
+                managementScope,
+                persistedConfirmation.VerifiedTimestamp.AddMinutes(-1),
+                persistedConfirmation.VerifiedTimestamp.AddMinutes(1),
+                CancellationToken.None);
+            Assert.Equal(ManagementPaymentReconciliationReadStatus.Resolved, managementResult.Status);
+            var aubConfirmation = Assert.Single(
+                managementResult.Snapshot!.Confirmations,
+                row => row.ProviderCode == "AUB" && row.ChannelCode == "AUB_QRPH");
+            Assert.Equal("PHP", aubConfirmation.CurrencyCode);
+            Assert.Equal(1, aubConfirmation.Count);
+            Assert.Equal(100.00m, aubConfirmation.Amount);
+            Assert.Equal(2, exitAuthorization.CallCount);
+            Assert.All(
+                exitAuthorization.Commands,
+                command => Assert.Equal(created.PaymentAttemptId, command.PaymentAttemptId));
         }
         finally
         {
@@ -426,7 +515,10 @@ public sealed class ReportVerifiedPaymentOutcomeIntegrationTests
                 ConnectionString,
                 context,
                 $"idem-create-aub-failed-{Guid.NewGuid():N}",
-                "aub-outcome-test");
+                "aub-outcome-test",
+                paymentProviderCode: "AUB_QRPH");
+
+            Assert.Equal("AUB_QRPH", created.PaymentProviderCode);
 
             using var client = CreateClient();
 
@@ -473,6 +565,52 @@ public sealed class ReportVerifiedPaymentOutcomeIntegrationTests
             BaseAddress = ApiBaseUri,
             Timeout = TimeSpan.FromSeconds(30)
         };
+    }
+
+    private sealed class MissingSiteVendorAdapterRouteRegistry : ISiteVendorAdapterRouteRegistry
+    {
+        public Task<SiteVendorAdapterRoute> ResolveAsync(
+            Guid siteId,
+            Guid siteGroupId,
+            Guid? vendorSystemId,
+            CancellationToken cancellationToken) =>
+            throw new SiteVendorAdapterRoutingException("SITE_VENDOR_ADAPTER_ROUTE_NOT_CONFIGURED");
+    }
+
+    private sealed class StableExitAuthorizationUseCase : IIssueExitAuthorizationUseCase
+    {
+        private readonly Guid _exitAuthorizationId = Guid.NewGuid();
+        private readonly DateTimeOffset _issuedAt = DateTimeOffset.UtcNow;
+        private readonly Guid _tariffSnapshotId;
+
+        public StableExitAuthorizationUseCase(Guid tariffSnapshotId)
+        {
+            _tariffSnapshotId = tariffSnapshotId;
+        }
+
+        public List<IssueExitAuthorizationCommand> Commands { get; } = [];
+
+        public int CallCount => Commands.Count;
+
+        public Task<IssueExitAuthorizationResult> ExecuteAsync(
+            IssueExitAuthorizationCommand command,
+            CancellationToken cancellationToken)
+        {
+            Commands.Add(command);
+
+            return Task.FromResult(new IssueExitAuthorizationResult(
+                ExitAuthorizationId: _exitAuthorizationId,
+                ParkingSessionId: command.ParkingSessionId,
+                TariffSnapshotId: _tariffSnapshotId,
+                CompletionBasis: command.CompletionBasis,
+                CompletionAuthorityReferenceId: Assert.IsType<Guid>(command.PaymentAttemptId),
+                PaymentAttemptId: command.PaymentAttemptId,
+                PaymentConfirmationId: null,
+                AuthorizationToken: "aub-api-integration-test-token",
+                AuthorizationStatus: "ISSUED",
+                IssuedAt: _issuedAt,
+                ExpirationTimestamp: _issuedAt.AddMinutes(15)));
+        }
     }
 
     /// <summary>

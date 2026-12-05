@@ -98,6 +98,16 @@ public sealed class ResolveVendorParkingResponse
     public long? NetPayableMinorUnits { get; set; }
 
     /// <summary>
+    /// Gross tariff amount in minor currency units before coupon and statutory adjustments.
+    /// </summary>
+    public long? GrossAmountMinorUnits { get; set; }
+
+    /// <summary>
+    /// Coupon discount amount in minor currency units included in the resolved payable basis.
+    /// </summary>
+    public long? CouponDiscountAmountMinorUnits { get; set; }
+
+    /// <summary>
     /// Indicates whether canonical Sales Invoice customer information exists for this parking session.
     /// No customer-entered values are exposed by this flag.
     /// </summary>

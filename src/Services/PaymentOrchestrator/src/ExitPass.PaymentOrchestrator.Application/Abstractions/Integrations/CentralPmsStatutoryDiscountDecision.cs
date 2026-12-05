@@ -102,4 +102,5 @@ public sealed record CentralPmsStatutoryDiscountDecision(
     JsonElement? CompletionAuthority = null,
     JsonElement? ExitAuthorizationEligibility = null,
     JsonElement? ZeroPayableFiscalCompletion = null,
-    JsonElement? ExitAuthorization = null);
+    JsonElement? ExitAuthorization = null,
+    string? BenefitType = null);

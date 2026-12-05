@@ -387,7 +387,7 @@ public sealed class QueryProviderSessionStatusHandlerTests
             providerSessionRecordId,
             paymentAttemptId,
             "AUB",
-            "AUB_QRPH_DEV",
+            "AUB_QRPH",
             string.Empty,
             null,
             "PENDING",
@@ -408,11 +408,11 @@ public sealed class QueryProviderSessionStatusHandlerTests
         repository.FindLatestByPaymentAttemptIdAsync(paymentAttemptId, Arg.Any<CancellationToken>()).Returns(session);
         var adapter = Substitute.For<IProviderStatusQueryAdapter>();
         adapter.ProviderCode.Returns("AUB");
-        adapter.ProviderProduct.Returns("AUB_QRPH_DEV");
+        adapter.ProviderProduct.Returns("AUB_QRPH");
         adapter.QueryProviderSessionStatusAsync(Arg.Any<ProviderStatusQueryCommand>(), Arg.Any<CancellationToken>())
             .Returns(new ProviderStatusQueryResult(
                 "AUB",
-                "AUB_QRPH_DEV",
+                "AUB_QRPH",
                 string.Empty,
                 "AUB-TXN-1",
                 "SUCCESS",
@@ -433,7 +433,7 @@ public sealed class QueryProviderSessionStatusHandlerTests
         var result = await handler.HandleAsync(
             new QueryProviderSessionStatusCommand(
                 "AUB",
-                "AUB_QRPH_DEV",
+                "AUB_QRPH",
                 string.Empty,
                 CorrelationId,
                 paymentAttemptId),
@@ -465,7 +465,7 @@ public sealed class QueryProviderSessionStatusHandlerTests
             Guid.Parse("30000000-0000-0000-0000-000000000014"),
             Guid.Parse("be88ff8e-90a7-45a7-bb7d-3505cfce9014"),
             "AUB",
-            "AUB_QRPH_DEV",
+            "AUB_QRPH",
             "1234567890123456",
             "EP_ORDER_0001",
             "PENDING",
@@ -487,7 +487,7 @@ public sealed class QueryProviderSessionStatusHandlerTests
             .Returns(session);
         var adapter = Substitute.For<IProviderStatusQueryAdapter>();
         adapter.ProviderCode.Returns("AUB");
-        adapter.ProviderProduct.Returns("AUB_QRPH_DEV");
+        adapter.ProviderProduct.Returns("AUB_QRPH");
         adapter.QueryProviderSessionStatusAsync(Arg.Any<ProviderStatusQueryCommand>(), Arg.Any<CancellationToken>())
             .Returns(CreateStatusResult(
                 CanonicalPaymentOutcomeStatus.PendingProvider,
@@ -498,7 +498,7 @@ public sealed class QueryProviderSessionStatusHandlerTests
         var handler = CreateHandler(repository, adapter);
 
         await handler.HandleAsync(
-            new QueryProviderSessionStatusCommand("AUB", "AUB_QRPH_DEV", session.ProviderSessionId, CorrelationId),
+            new QueryProviderSessionStatusCommand("AUB", "AUB_QRPH", session.ProviderSessionId, CorrelationId),
             CancellationToken.None);
 
         await adapter.Received(1).QueryProviderSessionStatusAsync(
@@ -507,7 +507,7 @@ public sealed class QueryProviderSessionStatusHandlerTests
     }
 
     [Fact]
-    public async Task HandleAsync_WhenAubTransactionWasPersistedByNotification_KeepsMerchantOrderForInquiry()
+    public async Task HandleAsync_WhenLegacyAubProductWasPersisted_OrdinaryInquiryKeepsOrderAndTransactionBindings()
     {
         var repository = Substitute.For<IProviderSessionRepository>();
         var session = new ProviderSessionRecord(
@@ -536,11 +536,11 @@ public sealed class QueryProviderSessionStatusHandlerTests
             .Returns(session);
         var adapter = Substitute.For<IProviderStatusQueryAdapter>();
         adapter.ProviderCode.Returns("AUB");
-        adapter.ProviderProduct.Returns("AUB_QRPH_DEV");
+        adapter.ProviderProduct.Returns("AUB_QRPH");
         adapter.QueryProviderSessionStatusAsync(Arg.Any<ProviderStatusQueryCommand>(), Arg.Any<CancellationToken>())
             .Returns(new ProviderStatusQueryResult(
                 "AUB",
-                "AUB_QRPH_DEV",
+                "AUB_QRPH",
                 session.ProviderSessionId,
                 "AUB-TXN-1",
                 "PENDING",
@@ -558,10 +558,14 @@ public sealed class QueryProviderSessionStatusHandlerTests
                 Diagnostics: new Dictionary<string, string>()));
         var handler = CreateHandler(repository, adapter);
 
-        await handler.HandleAsync(
+        var result = await handler.HandleAsync(
             new QueryProviderSessionStatusCommand("AUB", "AUB_QRPH_DEV", session.ProviderSessionId, CorrelationId),
             CancellationToken.None);
 
+        Assert.Equal("AUB_QRPH", result.ProviderProduct);
+        Assert.Equal("AUB_DEV", session.MerchantProfileCode);
+        Assert.Equal("EP_ORDER_0001", session.MerchantOrderReference);
+        Assert.Equal("AUB-TXN-1", session.ProviderReference);
         await adapter.Received(1).QueryProviderSessionStatusAsync(
             Arg.Is<ProviderStatusQueryCommand>(query =>
                 query.ProviderSessionId == session.ProviderSessionId &&
@@ -578,7 +582,7 @@ public sealed class QueryProviderSessionStatusHandlerTests
             Guid.Parse("30000000-0000-0000-0000-000000000013"),
             Guid.Parse("be88ff8e-90a7-45a7-bb7d-3505cfce9013"),
             "AUB",
-            "AUB_QRPH_DEV",
+            "AUB_QRPH",
             "1234567890123456",
             "EP_ORDER_0001",
             "PENDING",
@@ -600,7 +604,7 @@ public sealed class QueryProviderSessionStatusHandlerTests
             .Returns(session);
         var adapter = Substitute.For<IProviderStatusQueryAdapter>();
         adapter.ProviderCode.Returns("AUB");
-        adapter.ProviderProduct.Returns("AUB_QRPH_DEV");
+        adapter.ProviderProduct.Returns("AUB_QRPH");
         adapter.QueryProviderSessionStatusAsync(Arg.Any<ProviderStatusQueryCommand>(), Arg.Any<CancellationToken>())
             .Returns(CreateStatusResult(
                 CanonicalPaymentOutcomeStatus.PendingProvider,
@@ -611,7 +615,7 @@ public sealed class QueryProviderSessionStatusHandlerTests
         var handler = CreateHandler(repository, adapter);
 
         await handler.HandleAsync(
-            new QueryProviderSessionStatusCommand("AUB", "AUB_QRPH_DEV", session.ProviderSessionId, CorrelationId),
+            new QueryProviderSessionStatusCommand("AUB", "AUB_QRPH", session.ProviderSessionId, CorrelationId),
             CancellationToken.None);
 
         await adapter.Received(1).QueryProviderSessionStatusAsync(

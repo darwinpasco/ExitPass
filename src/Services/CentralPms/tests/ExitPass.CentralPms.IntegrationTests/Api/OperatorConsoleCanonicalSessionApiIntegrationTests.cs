@@ -259,6 +259,18 @@ public sealed class OperatorConsoleCanonicalSessionApiIntegrationTests
     private sealed class StubManagementConfigurationRepository(bool includeSiteGroup)
         : IManagementConfigurationRepository
     {
+        public Task<ManagementWebPayQrphProviderOrder> GetWebPayQrphProviderOrderAsync(
+            CancellationToken cancellationToken) =>
+            throw new NotSupportedException();
+
+        public Task<ManagementWebPayQrphProviderOrder> UpdateWebPayQrphProviderOrderAsync(
+            string primaryProviderCode,
+            string secondaryProviderCode,
+            long expectedRowVersion,
+            Guid actorUserId,
+            CancellationToken cancellationToken) =>
+            throw new NotSupportedException();
+
         public Task<IReadOnlyList<ManagementSite>> ListSitesAsync(CancellationToken cancellationToken) =>
             Task.FromResult<IReadOnlyList<ManagementSite>>
             ([

@@ -541,6 +541,14 @@ public sealed class StatutoryDiscountCanonicalDatabaseFixture : IAsyncLifetime
                     Path.Combine(patchRoot, "infra", "db", "patches", "ExitPass_Core_PaymentAttemptPaymentMethod_v1.3.sql"),
                     ValidatorPath: null),
                 new ApplicationSchemaSource(
+                    "payment-provider routing policy",
+                    Path.Combine(patchRoot, "infra", "db", "patches", "ExitPass_PaymentProviderRoutingPolicy_v1.2.sql"),
+                    ValidatorPath: null),
+                new ApplicationSchemaSource(
+                    "WebPay AUB QRPh provider fallback",
+                    Path.Combine(patchRoot, "infra", "db", "patches", "ExitPass_WebPayAubQrphProviderFallback_v1.3.sql"),
+                    ValidatorPath: null),
+                new ApplicationSchemaSource(
                     "WebPay invoice customer information",
                     Path.Combine(patchRoot, "infra", "db", "patches", "ExitPass_CentralPms_WebPayInvoiceCustomerInformation_v1.2.sql"),
                     ValidatorPath: null),

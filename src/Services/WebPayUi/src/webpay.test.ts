@@ -1048,7 +1048,7 @@ describe("WebPay QR and payment intent helpers", () => {
         paymentMethod: "QRPH",
         selectedProviderCode: "AUB",
         fallbackProviderCode: "PAYMONGO",
-        providerProduct: "AUB_QRPH_DEV",
+        providerProduct: "AUB_QRPH",
         amountMinorUnits: 12500,
         currency: "PHP"
       })
@@ -1065,7 +1065,7 @@ describe("WebPay QR and payment intent helpers", () => {
         paymentAttemptId: "cd8efd00-2222-4222-8222-222222222222",
         selectedProviderCode: "AUB",
         fallbackProviderCode: "PAYMONGO",
-        providerProduct: "AUB_QRPH_DEV",
+        providerProduct: "AUB_QRPH",
         recoveryState: "UNAVAILABLE",
         replacementAllowed: undefined,
         handoff: null

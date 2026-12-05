@@ -22,10 +22,13 @@ public sealed class WebPayPaymentIntentHandler
     private static readonly TimeSpan InitiationOwnershipFreshnessWindow = TimeSpan.FromMinutes(5);
 
     private const string RequestedBy = "webpay-api";
+    private const string CentralRequestedStatus = "REQUESTED";
+    private const string CentralFailedStatus = "FAILED";
     private const string PendingProviderStatus = "PENDING_PROVIDER";
     private const string ActivePaymentAttemptExists = "ACTIVE_PAYMENT_ATTEMPT_EXISTS";
     private const string ApprovedDecisionResult = "APPROVED";
     private const string AppliedApplicationStatus = "APPLIED";
+    private const int CommercialTermsEvidenceSchemaVersion = 1;
 
     private readonly ICentralPmsWebPayClient _centralPmsClient;
     private readonly IPaymentProviderRoutingPolicyResolver _routingPolicyResolver;
@@ -142,6 +145,15 @@ public sealed class WebPayPaymentIntentHandler
             return WebPayPaymentIntentResult.Failure(statutoryReadiness.Error);
         }
 
+        var resolvedStatutoryBasisError = ValidateResolvedStatutoryBasisForAttempt(
+            parking.Value,
+            statutoryReadiness.Decision,
+            correlationId);
+        if (resolvedStatutoryBasisError is not null)
+        {
+            return WebPayPaymentIntentResult.Failure(resolvedStatutoryBasisError);
+        }
+
         var payableBasis = ResolvePayableBasisForAttempt(
             request,
             parking.Value,
@@ -178,7 +190,7 @@ public sealed class WebPayPaymentIntentHandler
 
         var durableRoute = await ApplyVerifiedTerminalFallbackAsync(
             route,
-            parking.Value,
+            payableBasis,
             paymentMethod,
             payableBasis.NetPayableMinorUnits!.Value,
             payableBasis.Currency!,
@@ -191,6 +203,17 @@ public sealed class WebPayPaymentIntentHandler
 
         route = durableRoute.Route
             ?? throw new InvalidOperationException("Durable provider routing returned no route and no error.");
+        var durableFallbackRecovery = durableRoute.FallbackRecovery;
+        if (durableRoute.ReusableProviderSession is { } reusableProviderSession)
+        {
+            return await BuildPersistedProviderSessionReplayAsync(
+                reusableProviderSession,
+                payableBasis,
+                paymentMethod,
+                route,
+                correlationId,
+                cancellationToken);
+        }
 
         var availableRoute = ApplyConclusivePreDispatchFallback(
             route,
@@ -249,30 +272,6 @@ public sealed class WebPayPaymentIntentHandler
                 FallbackProviderCode: route.FallbackProviderCode));
         }
 
-        var idempotencyKey = BuildIdempotencyKey(payableBasis.ParkingSessionId!.Value, paymentMethod, correlationId);
-        var attemptResolution = await CreatePaymentAttemptWithOrphanRecoveryAsync(
-            payableBasis,
-            centralPmsPaymentProviderRail,
-            paymentMethod,
-            MapInvoiceCustomerInformation(request.InvoiceCustomerInformation),
-            idempotencyKey,
-            correlationId,
-            cancellationToken);
-
-        if (attemptResolution.Error is not null)
-        {
-            if (IsActivePaymentAttemptConflictCode(attemptResolution.Error.ErrorCode))
-            {
-                _metrics.ActivePaymentAttemptConflict(paymentMethod, selectedProviderCode);
-            }
-
-            return WebPayPaymentIntentResult.Failure(attemptResolution.Error);
-        }
-
-        var attempt = attemptResolution.Attempt
-            ?? throw new InvalidOperationException("Payment attempt recovery returned no attempt and no error.");
-        var resolvedParking = attemptResolution.Parking ?? parking.Value;
-
         string providerProduct;
         try
         {
@@ -292,13 +291,53 @@ public sealed class WebPayPaymentIntentHandler
 
             return WebPayPaymentIntentResult.Failure(BuildProviderConfigurationError(
                 exception,
-                resolvedParking,
+                payableBasis,
                 paymentMethod,
                 selectedProviderCode,
                 route.FallbackProviderCode,
                 null,
                 correlationId));
         }
+
+        var idempotencyKey = durableFallbackRecovery is null
+            ? BuildIdempotencyKey(payableBasis.ParkingSessionId!.Value, paymentMethod, correlationId)
+            : BuildFallbackAttemptIdempotencyKey(
+                durableFallbackRecovery.PrimaryProviderSession.PaymentAttemptId,
+                selectedProviderCode,
+                paymentMethod);
+        var attemptResolution = durableFallbackRecovery is null
+            ? await CreatePaymentAttemptWithOrphanRecoveryAsync(
+                payableBasis,
+                centralPmsPaymentProviderRail,
+                paymentMethod,
+                MapInvoiceCustomerInformation(request.InvoiceCustomerInformation),
+                idempotencyKey,
+                correlationId,
+                cancellationToken)
+            : await PrepareGovernedFallbackAttemptAsync(
+                request,
+                durableFallbackRecovery.PrimaryProviderSession,
+                payableBasis,
+                paymentMethod,
+                selectedProviderCode,
+                centralPmsPaymentProviderRail,
+                MapInvoiceCustomerInformation(request.InvoiceCustomerInformation),
+                correlationId,
+                cancellationToken);
+
+        if (attemptResolution.Error is not null)
+        {
+            if (IsActivePaymentAttemptConflictCode(attemptResolution.Error.ErrorCode))
+            {
+                _metrics.ActivePaymentAttemptConflict(paymentMethod, selectedProviderCode);
+            }
+
+            return WebPayPaymentIntentResult.Failure(attemptResolution.Error);
+        }
+
+        var attempt = attemptResolution.Attempt
+            ?? throw new InvalidOperationException("Payment attempt recovery returned no attempt and no error.");
+        var resolvedParking = attemptResolution.Parking ?? parking.Value;
 
         _logger.LogInformation(
             "WebPay provider handoff route selected. PaymentMethod {PaymentMethod}, SelectedProviderCode {SelectedProviderCode}, FallbackProviderCode {FallbackProviderCode}, CentralPmsPaymentProviderRail {CentralPmsPaymentProviderRail}, ProviderProduct {ProviderProduct}, CorrelationId {CorrelationId}",
@@ -380,7 +419,8 @@ public sealed class WebPayPaymentIntentHandler
                     cancelUrl,
                     "/v1/provider/webhooks",
                     metadata,
-                    customerDisplayName),
+                    customerDisplayName,
+                    BuildOriginalCommercialTerms(resolvedParking)),
                 cancellationToken);
         }
         catch (ProviderSessionInitiationPendingException exception)
@@ -541,66 +581,34 @@ public sealed class WebPayPaymentIntentHandler
                 correlationId));
         }
 
-        var finalized = await _centralPmsClient.FinalizePaymentAttemptAsync(
-            primaryAttempt.PaymentAttemptId,
-            "FAILED",
-            RequestedBy,
-            $"webpay-runtime-fallback:{primaryAttempt.PaymentAttemptId:N}:{correlationId:N}",
-            correlationId,
-            cancellationToken);
-        if (!finalized.Succeeded)
-        {
-            return WebPayPaymentIntentResult.Failure(MapCentralPmsError(finalized.Error, correlationId));
-        }
-
-        var refreshed = await _centralPmsClient.ResolveVendorParkingAsync(
-            resolvedParking.SiteGroupId,
-            resolvedParking.SiteId,
-            resolvedParking.VendorSystemId,
-            resolvedParking.PlateNumber,
-            resolvedParking.TicketReference,
-            correlationId,
-            cancellationToken);
-        if (!refreshed.Succeeded || refreshed.Value is null)
-        {
-            return WebPayPaymentIntentResult.Failure(MapCentralPmsError(refreshed.Error, correlationId));
-        }
-
-        var fallbackParking = refreshed.Value;
-        if (!HasAuthoritativePayableBasis(fallbackParking) ||
-            fallbackParking.ParkingSessionId != resolvedParking.ParkingSessionId ||
-            fallbackParking.TariffSnapshotId != resolvedParking.TariffSnapshotId ||
-            fallbackParking.NetPayableMinorUnits != resolvedParking.NetPayableMinorUnits ||
-            !string.Equals(fallbackParking.Currency, resolvedParking.Currency, StringComparison.OrdinalIgnoreCase))
-        {
-            return WebPayPaymentIntentResult.Failure(new WebPayPaymentIntentError(
-                409,
-                "PAYABLE_BASIS_CHANGED_DURING_PROVIDER_FALLBACK",
-                "The payable basis changed while selecting the secondary payment provider. Refresh parking details before retrying.",
-                true,
-                correlationId,
-                resolvedParking.ParkingSessionId,
-                primaryAttempt.PaymentAttemptId,
-                PaymentMethod: paymentMethod,
-                AmountMinorUnits: fallbackParking.NetPayableMinorUnits,
-                Currency: fallbackParking.Currency,
-                SiteName: WebPayDisplayNameSanitizer.ResolveSiteName(fallbackParking.SiteName),
-                TicketReference: BlankToNull(fallbackParking.TicketReference),
-                PlateNumber: BlankToNull(fallbackParking.PlateNumber),
-                SelectedProviderCode: primaryProvider,
-                FallbackProviderCode: secondaryProvider));
-        }
-
         var fallbackRail = ResolveCentralPmsPaymentProviderRail(secondaryProvider, paymentMethod);
         if (fallbackRail is null)
         {
             return WebPayPaymentIntentResult.Failure(BuildRuntimeProviderUnavailableError(
-                fallbackParking,
+                resolvedParking,
                 paymentMethod,
                 primaryProvider,
                 secondaryProvider,
                 primaryAttempt.PaymentAttemptId,
                 correlationId));
+        }
+
+        string fallbackProduct;
+        try
+        {
+            fallbackProduct = _providerProductResolver.ResolveProviderProduct(secondaryProvider, paymentMethod);
+        }
+        catch (InvalidOperationException exception)
+        {
+            return WebPayPaymentIntentResult.Failure(BuildProviderConfigurationError(
+                exception,
+                resolvedParking,
+                paymentMethod,
+                secondaryProvider,
+                null,
+                null,
+                correlationId,
+                primaryAttempt.PaymentAttemptId));
         }
 
         var fallbackRoute = primaryRoute with
@@ -613,16 +621,78 @@ public sealed class WebPayPaymentIntentHandler
                     : "FALLBACK_PROVIDER_SELECTED_RUNTIME_PRE_DISPATCH_UNAVAILABLE",
             IsFallbackEligible = false
         };
-        var fallbackIdempotencyKey =
-            $"webpay-runtime-fallback:{primaryAttempt.PaymentAttemptId:N}:{Normalize(secondaryProvider)}:{correlationId:N}";
-        var fallbackAttemptResolution = await CreatePaymentAttemptWithOrphanRecoveryAsync(
-            fallbackParking,
-            fallbackRail,
-            paymentMethod,
-            MapInvoiceCustomerInformation(request.InvoiceCustomerInformation),
-            fallbackIdempotencyKey,
-            correlationId,
-            cancellationToken);
+        var fallbackIdempotencyKey = BuildFallbackAttemptIdempotencyKey(
+            primaryAttempt.PaymentAttemptId,
+            secondaryProvider,
+            paymentMethod);
+        PaymentAttemptResolution fallbackAttemptResolution;
+        if (requiresConfirmedRejectionReadback)
+        {
+            fallbackAttemptResolution = await PrepareGovernedFallbackAttemptAsync(
+                request,
+                latest!,
+                resolvedParking,
+                paymentMethod,
+                secondaryProvider,
+                fallbackRail,
+                MapInvoiceCustomerInformation(request.InvoiceCustomerInformation),
+                correlationId,
+                cancellationToken);
+        }
+        else
+        {
+            var finalized = await _centralPmsClient.FinalizePaymentAttemptAsync(
+                primaryAttempt.PaymentAttemptId,
+                CentralFailedStatus,
+                RequestedBy,
+                BuildFallbackFinalizationIdempotencyKey(primaryAttempt.PaymentAttemptId),
+                correlationId,
+                cancellationToken);
+            if (!finalized.Succeeded || finalized.Value is null)
+            {
+                return WebPayPaymentIntentResult.Failure(MapCentralPmsError(finalized.Error, correlationId));
+            }
+
+            if (finalized.Value.PaymentAttemptId != primaryAttempt.PaymentAttemptId ||
+                !string.Equals(finalized.Value.AttemptStatus, CentralFailedStatus, StringComparison.OrdinalIgnoreCase))
+            {
+                return WebPayPaymentIntentResult.Failure(BuildCentralFallbackStateMismatchError(
+                    resolvedParking,
+                    paymentMethod,
+                    primaryProvider,
+                    primaryAttempt.PaymentAttemptId,
+                    correlationId,
+                    "CENTRAL_PMS_FALLBACK_FINALIZATION_MISMATCH",
+                    "Central PMS did not confirm the failed primary payment attempt."));
+            }
+
+            var fallbackParkingResolution = await RefreshEquivalentFallbackParkingAsync(
+                request,
+                resolvedParking,
+                paymentMethod,
+                primaryProvider,
+                secondaryProvider,
+                primaryAttempt.PaymentAttemptId,
+                correlationId,
+                cancellationToken);
+            if (fallbackParkingResolution.Error is not null)
+            {
+                return WebPayPaymentIntentResult.Failure(fallbackParkingResolution.Error);
+            }
+
+            var refreshedParking = fallbackParkingResolution.Parking
+                ?? throw new InvalidOperationException("Fallback payable-basis refresh returned no parking and no error.");
+            fallbackAttemptResolution = await CreateFallbackPaymentAttemptAsync(
+                refreshedParking,
+                fallbackRail,
+                paymentMethod,
+                MapInvoiceCustomerInformation(request.InvoiceCustomerInformation),
+                fallbackIdempotencyKey,
+                primaryAttempt.PaymentAttemptId,
+                correlationId,
+                cancellationToken);
+        }
+
         if (fallbackAttemptResolution.Error is not null)
         {
             return WebPayPaymentIntentResult.Failure(fallbackAttemptResolution.Error);
@@ -630,25 +700,8 @@ public sealed class WebPayPaymentIntentHandler
 
         var fallbackAttempt = fallbackAttemptResolution.Attempt
             ?? throw new InvalidOperationException("Fallback payment attempt resolution returned no attempt and no error.");
-        fallbackParking = fallbackAttemptResolution.Parking ?? fallbackParking;
-
-        string fallbackProduct;
-        try
-        {
-            fallbackProduct = _providerProductResolver.ResolveProviderProduct(secondaryProvider, paymentMethod);
-        }
-        catch (InvalidOperationException exception)
-        {
-            return WebPayPaymentIntentResult.Failure(BuildProviderConfigurationError(
-                exception,
-                fallbackParking,
-                paymentMethod,
-                secondaryProvider,
-                null,
-                null,
-                correlationId,
-                fallbackAttempt.PaymentAttemptId));
-        }
+        var fallbackParking = fallbackAttemptResolution.Parking
+            ?? throw new InvalidOperationException("Fallback payment attempt resolution returned no parking and no error.");
 
         var metadata = BuildProviderMetadata(
             fallbackAttempt.PaymentAttemptId,
@@ -686,7 +739,8 @@ public sealed class WebPayPaymentIntentHandler
                     cancelUrl,
                     "/v1/provider/webhooks",
                     metadata,
-                    BuildCustomerDisplayName()),
+                    BuildCustomerDisplayName(),
+                    BuildOriginalCommercialTerms(fallbackParking)),
                 cancellationToken);
 
             _metrics.WebPayPaymentIntentCreated(paymentMethod, secondaryProvider);
@@ -748,6 +802,701 @@ public sealed class WebPayPaymentIntentHandler
         }
     }
 
+    private async Task<PaymentAttemptResolution> PrepareGovernedFallbackAttemptAsync(
+        WebPayPaymentIntentRequest request,
+        ProviderSessionRecord rejectedPrimary,
+        CentralPmsResolvedParking originalParking,
+        string paymentMethod,
+        string secondaryProvider,
+        string secondaryRail,
+        CentralPmsInvoiceCustomerInformation? invoiceCustomerInformation,
+        Guid correlationId,
+        CancellationToken cancellationToken)
+    {
+        if (!TryReadOriginalCommercialTerms(
+                rejectedPrimary,
+                request.StatutoryDiscountDecisionCommandId,
+                correlationId,
+                out var authoritativeOriginalParking))
+        {
+            return PaymentAttemptResolution.Failure(BuildProviderReconciliationError(
+                rejectedPrimary,
+                originalParking,
+                paymentMethod,
+                originalParking.NetPayableMinorUnits!.Value,
+                originalParking.Currency!,
+                correlationId));
+        }
+
+        var statusResult = await _centralPmsClient.GetPaymentAttemptStatusAsync(
+            rejectedPrimary.PaymentAttemptId,
+            correlationId,
+            cancellationToken);
+        if (!statusResult.Succeeded || statusResult.Value is null)
+        {
+            return PaymentAttemptResolution.Failure(MapCentralPmsError(statusResult.Error, correlationId));
+        }
+
+        var status = statusResult.Value;
+        if (!MatchesRejectedPrimaryAttempt(
+                status,
+                rejectedPrimary,
+                authoritativeOriginalParking,
+                paymentMethod))
+        {
+            return PaymentAttemptResolution.Failure(BuildProviderReconciliationError(
+                rejectedPrimary,
+                originalParking,
+                paymentMethod,
+                originalParking.NetPayableMinorUnits!.Value,
+                originalParking.Currency!,
+                correlationId));
+        }
+
+        if (string.Equals(status.PaymentStatus, CentralRequestedStatus, StringComparison.OrdinalIgnoreCase))
+        {
+            var finalized = await _centralPmsClient.FinalizePaymentAttemptAsync(
+                rejectedPrimary.PaymentAttemptId,
+                CentralFailedStatus,
+                RequestedBy,
+                BuildFallbackFinalizationIdempotencyKey(rejectedPrimary.PaymentAttemptId),
+                correlationId,
+                cancellationToken);
+            if (!finalized.Succeeded || finalized.Value is null)
+            {
+                return PaymentAttemptResolution.Failure(MapCentralPmsError(finalized.Error, correlationId));
+            }
+
+            if (finalized.Value.PaymentAttemptId != rejectedPrimary.PaymentAttemptId ||
+                !string.Equals(finalized.Value.AttemptStatus, CentralFailedStatus, StringComparison.OrdinalIgnoreCase))
+            {
+                return PaymentAttemptResolution.Failure(BuildProviderReconciliationError(
+                    rejectedPrimary,
+                    originalParking,
+                    paymentMethod,
+                    originalParking.NetPayableMinorUnits!.Value,
+                    originalParking.Currency!,
+                    correlationId));
+            }
+        }
+
+        var refreshed = await RefreshEquivalentFallbackParkingAsync(
+            request,
+            authoritativeOriginalParking,
+            paymentMethod,
+            rejectedPrimary.ProviderCode,
+            secondaryProvider,
+            rejectedPrimary.PaymentAttemptId,
+            correlationId,
+            cancellationToken);
+        if (refreshed.Error is not null)
+        {
+            return PaymentAttemptResolution.Failure(refreshed.Error);
+        }
+
+        return await CreateFallbackPaymentAttemptAsync(
+            refreshed.Parking
+                ?? throw new InvalidOperationException("Fallback payable-basis refresh returned no parking and no error."),
+            secondaryRail,
+            paymentMethod,
+            invoiceCustomerInformation,
+            BuildFallbackAttemptIdempotencyKey(
+                rejectedPrimary.PaymentAttemptId,
+                secondaryProvider,
+                paymentMethod),
+            rejectedPrimary.PaymentAttemptId,
+            correlationId,
+            cancellationToken);
+    }
+
+    private async Task<PaymentAttemptResolution> CreateFallbackPaymentAttemptAsync(
+        CentralPmsResolvedParking parking,
+        string secondaryRail,
+        string paymentMethod,
+        CentralPmsInvoiceCustomerInformation? invoiceCustomerInformation,
+        string idempotencyKey,
+        Guid primaryPaymentAttemptId,
+        Guid correlationId,
+        CancellationToken cancellationToken)
+    {
+        var result = await _centralPmsClient.CreateOrReusePaymentAttemptAsync(
+            parking.ParkingSessionId!.Value,
+            parking.TariffSnapshotId!.Value,
+            secondaryRail,
+            paymentMethod,
+            invoiceCustomerInformation,
+            idempotencyKey,
+            correlationId,
+            cancellationToken);
+        if (!result.Succeeded || result.Value is null)
+        {
+            return PaymentAttemptResolution.Failure(MapCentralPmsError(result.Error, correlationId));
+        }
+
+        if (result.Value.PaymentAttemptId == primaryPaymentAttemptId ||
+            !string.Equals(result.Value.AttemptStatus, CentralRequestedStatus, StringComparison.OrdinalIgnoreCase) ||
+            !string.Equals(result.Value.PaymentProvider, secondaryRail, StringComparison.OrdinalIgnoreCase))
+        {
+            return PaymentAttemptResolution.Failure(new WebPayPaymentIntentError(
+                409,
+                "CENTRAL_PMS_FALLBACK_ATTEMPT_MISMATCH",
+                "Central PMS did not return the expected secondary payment attempt binding.",
+                false,
+                correlationId,
+                parking.ParkingSessionId,
+                result.Value.PaymentAttemptId,
+                result.Value.AttemptStatus,
+                PaymentMethod: paymentMethod,
+                AmountMinorUnits: parking.NetPayableMinorUnits,
+                Currency: parking.Currency,
+                SiteName: WebPayDisplayNameSanitizer.ResolveSiteName(parking.SiteName),
+                TicketReference: BlankToNull(parking.TicketReference),
+                PlateNumber: BlankToNull(parking.PlateNumber),
+                SelectedProviderCode: ResolveProviderCodeForRail(secondaryRail)));
+        }
+
+        return PaymentAttemptResolution.Success(result.Value, parking);
+    }
+
+    private async Task<FallbackParkingResolution> RefreshEquivalentFallbackParkingAsync(
+        WebPayPaymentIntentRequest request,
+        CentralPmsResolvedParking originalParking,
+        string paymentMethod,
+        string primaryProvider,
+        string? secondaryProvider,
+        Guid primaryPaymentAttemptId,
+        Guid correlationId,
+        CancellationToken cancellationToken)
+    {
+        var refreshed = await _centralPmsClient.ResolveVendorParkingAsync(
+            originalParking.SiteGroupId,
+            originalParking.SiteId,
+            originalParking.VendorSystemId,
+            originalParking.PlateNumber,
+            originalParking.TicketReference,
+            correlationId,
+            cancellationToken);
+        if (!refreshed.Succeeded || refreshed.Value is null)
+        {
+            return FallbackParkingResolution.Failure(MapCentralPmsError(refreshed.Error, correlationId));
+        }
+
+        var fallbackParking = refreshed.Value;
+        if (!HasAuthoritativePayableBasis(fallbackParking))
+        {
+            return FallbackParkingResolution.Failure(BuildChangedFallbackPayableBasisError(
+                originalParking,
+                fallbackParking,
+                paymentMethod,
+                primaryProvider,
+                secondaryProvider,
+                primaryPaymentAttemptId,
+                correlationId));
+        }
+
+        if (request.StatutoryDiscountDecisionCommandId.HasValue)
+        {
+            var statutoryReadiness = await ValidateStatutoryPaymentReadinessAsync(
+                request,
+                fallbackParking,
+                correlationId,
+                cancellationToken,
+                allowEquivalentSnapshotRefresh: true);
+            if (statutoryReadiness.Error is not null)
+            {
+                return FallbackParkingResolution.Failure(statutoryReadiness.Error);
+            }
+
+            var decision = statutoryReadiness.Decision
+                ?? throw new InvalidOperationException("Statutory payment readiness returned no decision and no error.");
+            if (!IsResolvedStatutoryBasisBoundToDecision(originalParking, decision) ||
+                !IsResolvedStatutoryBasisBoundToDecision(fallbackParking, decision))
+            {
+                return FallbackParkingResolution.Failure(BuildStatutoryPaymentBlockedError(
+                    "STATUTORY_DISCOUNT_PAYABLE_BASIS_MISMATCH",
+                    "The refreshed payable basis does not match the authoritative statutory-discount decision.",
+                    correlationId,
+                    fallbackParking,
+                    retryable: false));
+            }
+
+            if (fallbackParking.NetPayableMinorUnits != decision.NetPayableAmountMinorUnits ||
+                !string.Equals(fallbackParking.Currency, decision.Currency, StringComparison.OrdinalIgnoreCase))
+            {
+                return FallbackParkingResolution.Failure(BuildStatutoryPaymentBlockedError(
+                    "STATUTORY_DISCOUNT_PAYABLE_BASIS_MISMATCH",
+                    "The refreshed payable basis no longer matches the approved statutory-discount decision.",
+                    correlationId,
+                    fallbackParking,
+                    retryable: true));
+            }
+
+            // Central PMS owns snapshot lifecycle. After the failed primary consumes its original
+            // snapshot, retain the newly resolved eligible snapshot rather than restoring the
+            // decision's now-consumed snapshot identifier.
+        }
+
+        if (!HasEquivalentFallbackCommercialTerms(originalParking, fallbackParking, request))
+        {
+            return FallbackParkingResolution.Failure(BuildChangedFallbackPayableBasisError(
+                originalParking,
+                fallbackParking,
+                paymentMethod,
+                primaryProvider,
+                secondaryProvider,
+                primaryPaymentAttemptId,
+                correlationId));
+        }
+
+        return FallbackParkingResolution.Success(fallbackParking);
+    }
+
+    private static bool MatchesRejectedPrimaryAttempt(
+        CentralPmsWebPayPaymentAttemptStatus status,
+        ProviderSessionRecord rejectedPrimary,
+        CentralPmsResolvedParking originalParking,
+        string paymentMethod)
+    {
+        var statusIsRequested =
+            string.Equals(status.PaymentStatus, CentralRequestedStatus, StringComparison.OrdinalIgnoreCase);
+        var statusIsFailed =
+            string.Equals(status.PaymentStatus, CentralFailedStatus, StringComparison.OrdinalIgnoreCase);
+        var snapshotIdentityIsValid = statusIsFailed ||
+            status.TariffSnapshotId == originalParking.TariffSnapshotId;
+
+        return (statusIsRequested || statusIsFailed) &&
+            status.PaymentAttemptId == rejectedPrimary.PaymentAttemptId &&
+            status.ParkingSessionId == originalParking.ParkingSessionId &&
+            snapshotIdentityIsValid &&
+            status.AmountMinorUnits == originalParking.NetPayableMinorUnits &&
+            string.Equals(status.Currency, originalParking.Currency, StringComparison.OrdinalIgnoreCase) &&
+            string.Equals(status.PaymentProvider, rejectedPrimary.ProviderCode, StringComparison.OrdinalIgnoreCase) &&
+            string.Equals(status.PaymentMethod, paymentMethod, StringComparison.OrdinalIgnoreCase) &&
+            (!originalParking.SiteGroupId.HasValue || status.SiteGroupId == originalParking.SiteGroupId.Value) &&
+            (!originalParking.SiteId.HasValue || status.SiteId == originalParking.SiteId.Value) &&
+            SameOptionalIdentifier(status.TicketReference, originalParking.TicketReference) &&
+            SameOptionalIdentifier(status.PlateNumber, originalParking.PlateNumber);
+    }
+
+    private static bool HasEquivalentFallbackCommercialTerms(
+        CentralPmsResolvedParking original,
+        CentralPmsResolvedParking refreshed,
+        WebPayPaymentIntentRequest request)
+    {
+        return original.ParkingSessionId == refreshed.ParkingSessionId &&
+            original.GrossAmountMinorUnits.HasValue &&
+            refreshed.GrossAmountMinorUnits.HasValue &&
+            original.GrossAmountMinorUnits == refreshed.GrossAmountMinorUnits &&
+            original.CouponDiscountAmountMinorUnits.HasValue &&
+            refreshed.CouponDiscountAmountMinorUnits.HasValue &&
+            original.CouponDiscountAmountMinorUnits == refreshed.CouponDiscountAmountMinorUnits &&
+            original.NetPayableMinorUnits == refreshed.NetPayableMinorUnits &&
+            string.Equals(original.Currency, refreshed.Currency, StringComparison.OrdinalIgnoreCase) &&
+            original.SiteGroupId == refreshed.SiteGroupId &&
+            original.SiteId == refreshed.SiteId &&
+            string.Equals(original.VendorSystemId, refreshed.VendorSystemId, StringComparison.OrdinalIgnoreCase) &&
+            SameOptionalIdentifier(original.TicketReference, refreshed.TicketReference) &&
+            SameOptionalIdentifier(original.PlateNumber, refreshed.PlateNumber) &&
+            original.EntryTime == refreshed.EntryTime &&
+            string.Equals(original.TariffName, refreshed.TariffName, StringComparison.Ordinal) &&
+            string.Equals(original.TariffVersion, refreshed.TariffVersion, StringComparison.Ordinal) &&
+            string.Equals(original.TariffSource, refreshed.TariffSource, StringComparison.Ordinal) &&
+            string.Equals(original.VehicleTypeCode, refreshed.VehicleTypeCode, StringComparison.OrdinalIgnoreCase) &&
+            original.ManualExitRequired == refreshed.ManualExitRequired &&
+            HasEquivalentStatutoryPayableBasis(original, refreshed) &&
+            (!request.ExpectedAmountMinorUnits.HasValue ||
+             request.ExpectedAmountMinorUnits.Value == refreshed.NetPayableMinorUnits) &&
+            (string.IsNullOrWhiteSpace(request.ExpectedCurrency) ||
+             string.Equals(request.ExpectedCurrency, refreshed.Currency, StringComparison.OrdinalIgnoreCase));
+    }
+
+    private static bool ProductsIdentifySamePersistedBinding(
+        string providerCode,
+        string left,
+        string right) =>
+        (string.Equals(providerCode, ProviderCode.Aub, StringComparison.OrdinalIgnoreCase) &&
+         ProviderProductCode.IsPersistedAubQrPh(left) &&
+         ProviderProductCode.IsPersistedAubQrPh(right)) ||
+        string.Equals(left, right, StringComparison.OrdinalIgnoreCase);
+
+    private static ProviderPaymentCommercialTerms? BuildOriginalCommercialTerms(
+        CentralPmsResolvedParking parking)
+    {
+        if (parking.ParkingSessionId is not { } parkingSessionId || parkingSessionId == Guid.Empty ||
+            parking.TariffSnapshotId is not { } tariffSnapshotId || tariffSnapshotId == Guid.Empty ||
+            parking.GrossAmountMinorUnits is not { } grossAmountMinorUnits || grossAmountMinorUnits < 0 ||
+            parking.CouponDiscountAmountMinorUnits is not { } couponDiscountAmountMinorUnits || couponDiscountAmountMinorUnits < 0 ||
+            parking.NetPayableMinorUnits is not { } netPayableMinorUnits || netPayableMinorUnits < 0 ||
+            string.IsNullOrWhiteSpace(parking.Currency) ||
+            string.IsNullOrWhiteSpace(parking.VendorSystemId))
+        {
+            return null;
+        }
+
+        return new ProviderPaymentCommercialTerms(
+            CommercialTermsEvidenceSchemaVersion,
+            parkingSessionId,
+            tariffSnapshotId,
+            parking.SiteGroupId,
+            parking.SiteId,
+            parking.VendorSystemId,
+            BlankToNull(parking.TicketReference),
+            BlankToNull(parking.PlateNumber),
+            parking.EntryTime,
+            grossAmountMinorUnits,
+            couponDiscountAmountMinorUnits,
+            netPayableMinorUnits,
+            parking.Currency,
+            BlankToNull(parking.TariffName),
+            BlankToNull(parking.TariffVersion),
+            BlankToNull(parking.TariffSource),
+            BlankToNull(parking.VehicleTypeCode),
+            parking.ManualExitRequired,
+            parking.StatutoryDiscountApplied,
+            parking.StatutoryDiscountValidationId,
+            parking.StatutoryDiscountApplicationId,
+            parking.StatutoryDiscountDecisionCommandId,
+            parking.OriginalTariffSnapshotId,
+            parking.EffectiveTariffSnapshotId,
+            parking.AppliedTariffSnapshotId,
+            BlankToNull(parking.PolicyResolutionBasis),
+            parking.StatutoryDiscountPolicyReferenceId,
+            BlankToNull(parking.BenefitType),
+            BlankToNull(parking.StatutoryDiscountEntitlementType),
+            parking.StatutoryDiscountAmountMinorUnits,
+            parking.StatutoryDiscountFinalPayableMinorUnits,
+            parking.StatutoryDiscountDecisionTimestamp);
+    }
+
+    private static bool TryReadOriginalCommercialTerms(
+        ProviderSessionRecord providerSession,
+        Guid? expectedStatutoryDecisionCommandId,
+        Guid correlationId,
+        out CentralPmsResolvedParking parking)
+    {
+        parking = default!;
+        if (string.IsNullOrWhiteSpace(providerSession.RequestPayloadJson))
+        {
+            return false;
+        }
+
+        try
+        {
+            var request = JsonSerializer.Deserialize<InitiateProviderPaymentRequest>(providerSession.RequestPayloadJson);
+            var terms = request?.OriginalCommercialTerms;
+            if (request is null ||
+                terms is null ||
+                terms.SchemaVersion != CommercialTermsEvidenceSchemaVersion ||
+                terms.ParkingSessionId == Guid.Empty ||
+                terms.TariffSnapshotId == Guid.Empty ||
+                terms.GrossAmountMinorUnits < 0 ||
+                terms.CouponDiscountAmountMinorUnits < 0 ||
+                terms.NetPayableMinorUnits < 0 ||
+                string.IsNullOrWhiteSpace(terms.Currency) ||
+                string.IsNullOrWhiteSpace(terms.VendorSystemId) ||
+                !HasCompleteOriginalStatutoryEvidence(terms, expectedStatutoryDecisionCommandId) ||
+                request.PaymentAttemptId != providerSession.PaymentAttemptId ||
+                !string.Equals(request.ProviderCode, providerSession.ProviderCode, StringComparison.OrdinalIgnoreCase) ||
+                !ProductsIdentifySamePersistedBinding(
+                    providerSession.ProviderCode,
+                    request.ProviderProduct,
+                    providerSession.ProviderProduct) ||
+                request.AmountMinor != terms.NetPayableMinorUnits ||
+                providerSession.AmountMinorUnits != terms.NetPayableMinorUnits ||
+                !string.Equals(request.Currency, terms.Currency, StringComparison.OrdinalIgnoreCase) ||
+                !string.Equals(providerSession.CurrencyCode, terms.Currency, StringComparison.OrdinalIgnoreCase) ||
+                (providerSession.ParkingSessionId is Guid persistedParkingSessionId &&
+                 persistedParkingSessionId != terms.ParkingSessionId))
+            {
+                return false;
+            }
+
+            parking = new CentralPmsResolvedParking(
+                terms.ParkingSessionId,
+                terms.TariffSnapshotId,
+                terms.NetPayableMinorUnits,
+                terms.Currency,
+                terms.VendorSystemId,
+                correlationId,
+                TicketReference: terms.TicketReference,
+                PlateNumber: terms.PlateNumber,
+                EntryTime: terms.EntryTime,
+                SiteGroupId: terms.SiteGroupId,
+                SiteId: terms.SiteId,
+                TariffSource: terms.TariffSource,
+                ManualExitRequired: terms.ManualExitRequired,
+                VehicleTypeCode: terms.VehicleTypeCode,
+                TariffVersion: terms.TariffVersion,
+                StatutoryDiscountApplied: terms.StatutoryDiscountApplied,
+                StatutoryDiscountValidationId: terms.StatutoryDiscountValidationId,
+                StatutoryDiscountApplicationId: terms.StatutoryDiscountApplicationId,
+                StatutoryDiscountDecisionCommandId: terms.StatutoryDiscountDecisionCommandId,
+                OriginalTariffSnapshotId: terms.OriginalTariffSnapshotId,
+                EffectiveTariffSnapshotId: terms.EffectiveTariffSnapshotId,
+                AppliedTariffSnapshotId: terms.AppliedTariffSnapshotId,
+                PolicyResolutionBasis: terms.PolicyResolutionBasis,
+                StatutoryDiscountPolicyReferenceId: terms.StatutoryDiscountPolicyReferenceId,
+                BenefitType: terms.BenefitType,
+                StatutoryDiscountEntitlementType: terms.StatutoryDiscountEntitlementType,
+                StatutoryDiscountAmountMinorUnits: terms.StatutoryDiscountAmountMinorUnits,
+                StatutoryDiscountFinalPayableMinorUnits: terms.StatutoryDiscountFinalPayableMinorUnits,
+                StatutoryDiscountDecisionTimestamp: terms.StatutoryDiscountDecisionTimestamp,
+                GrossAmountMinorUnits: terms.GrossAmountMinorUnits,
+                CouponDiscountAmountMinorUnits: terms.CouponDiscountAmountMinorUnits)
+            {
+                TariffName = terms.TariffName
+            };
+            return true;
+        }
+        catch (JsonException)
+        {
+            return false;
+        }
+        catch (NotSupportedException)
+        {
+            return false;
+        }
+    }
+
+    private static bool HasCompleteOriginalStatutoryEvidence(
+        ProviderPaymentCommercialTerms terms,
+        Guid? expectedDecisionCommandId)
+    {
+        if (!terms.StatutoryDiscountApplied)
+        {
+            return !expectedDecisionCommandId.HasValue &&
+                terms.EffectiveTariffSnapshotId == terms.TariffSnapshotId &&
+                !terms.StatutoryDiscountValidationId.HasValue &&
+                !terms.StatutoryDiscountApplicationId.HasValue &&
+                !terms.StatutoryDiscountDecisionCommandId.HasValue &&
+                !terms.OriginalTariffSnapshotId.HasValue &&
+                !terms.AppliedTariffSnapshotId.HasValue &&
+                string.IsNullOrWhiteSpace(terms.PolicyResolutionBasis) &&
+                !terms.StatutoryDiscountPolicyReferenceId.HasValue &&
+                string.IsNullOrWhiteSpace(terms.BenefitType) &&
+                string.IsNullOrWhiteSpace(terms.StatutoryDiscountEntitlementType) &&
+                !terms.StatutoryDiscountAmountMinorUnits.HasValue &&
+                !terms.StatutoryDiscountFinalPayableMinorUnits.HasValue &&
+                !terms.StatutoryDiscountDecisionTimestamp.HasValue;
+        }
+
+        return terms.StatutoryDiscountValidationId is { } validationId && validationId != Guid.Empty &&
+            terms.StatutoryDiscountApplicationId is { } applicationId && applicationId != Guid.Empty &&
+            terms.StatutoryDiscountDecisionCommandId is { } decisionCommandId && decisionCommandId != Guid.Empty &&
+            (!expectedDecisionCommandId.HasValue || expectedDecisionCommandId.Value == decisionCommandId) &&
+            terms.OriginalTariffSnapshotId is { } originalSnapshotId && originalSnapshotId != Guid.Empty &&
+            terms.EffectiveTariffSnapshotId == terms.TariffSnapshotId &&
+            terms.AppliedTariffSnapshotId == terms.TariffSnapshotId &&
+            originalSnapshotId != terms.TariffSnapshotId &&
+            !string.IsNullOrWhiteSpace(terms.PolicyResolutionBasis) &&
+            terms.StatutoryDiscountPolicyReferenceId is { } policyReferenceId && policyReferenceId != Guid.Empty &&
+            !string.IsNullOrWhiteSpace(terms.BenefitType) &&
+            !string.IsNullOrWhiteSpace(terms.StatutoryDiscountEntitlementType) &&
+            terms.StatutoryDiscountAmountMinorUnits is >= 0 &&
+            terms.StatutoryDiscountFinalPayableMinorUnits == terms.NetPayableMinorUnits &&
+            terms.StatutoryDiscountDecisionTimestamp.HasValue;
+    }
+
+    private static bool HasEquivalentStatutoryPayableBasis(
+        CentralPmsResolvedParking original,
+        CentralPmsResolvedParking refreshed)
+    {
+        if (original.StatutoryDiscountApplied != refreshed.StatutoryDiscountApplied)
+        {
+            return false;
+        }
+
+        if (!original.StatutoryDiscountApplied)
+        {
+            return HasConsistentOrdinaryEffectiveSnapshot(original) &&
+                HasConsistentOrdinaryEffectiveSnapshot(refreshed);
+        }
+
+        return HasConsistentAppliedStatutorySnapshot(original) &&
+            HasConsistentAppliedStatutorySnapshot(refreshed) &&
+            original.StatutoryDiscountValidationId == refreshed.StatutoryDiscountValidationId &&
+            original.StatutoryDiscountApplicationId == refreshed.StatutoryDiscountApplicationId &&
+            original.StatutoryDiscountDecisionCommandId == refreshed.StatutoryDiscountDecisionCommandId &&
+            string.Equals(
+                original.PolicyResolutionBasis,
+                refreshed.PolicyResolutionBasis,
+                StringComparison.OrdinalIgnoreCase) &&
+            original.StatutoryDiscountPolicyReferenceId == refreshed.StatutoryDiscountPolicyReferenceId &&
+            string.Equals(original.BenefitType, refreshed.BenefitType, StringComparison.OrdinalIgnoreCase) &&
+            string.Equals(
+                original.StatutoryDiscountEntitlementType,
+                refreshed.StatutoryDiscountEntitlementType,
+                StringComparison.OrdinalIgnoreCase) &&
+            original.StatutoryDiscountAmountMinorUnits == refreshed.StatutoryDiscountAmountMinorUnits &&
+            original.StatutoryDiscountFinalPayableMinorUnits == refreshed.StatutoryDiscountFinalPayableMinorUnits &&
+            original.StatutoryDiscountDecisionTimestamp == refreshed.StatutoryDiscountDecisionTimestamp &&
+            original.OriginalTariffSnapshotId == refreshed.OriginalTariffSnapshotId;
+    }
+
+    private static bool HasConsistentOrdinaryEffectiveSnapshot(CentralPmsResolvedParking parking) =>
+        !parking.StatutoryDiscountApplied &&
+        parking.TariffSnapshotId is { } tariffSnapshotId &&
+        tariffSnapshotId != Guid.Empty &&
+        parking.EffectiveTariffSnapshotId == tariffSnapshotId &&
+        !parking.StatutoryDiscountValidationId.HasValue &&
+        !parking.StatutoryDiscountApplicationId.HasValue &&
+        !parking.StatutoryDiscountDecisionCommandId.HasValue &&
+        !parking.OriginalTariffSnapshotId.HasValue &&
+        !parking.AppliedTariffSnapshotId.HasValue &&
+        string.IsNullOrWhiteSpace(parking.PolicyResolutionBasis) &&
+        !parking.StatutoryDiscountPolicyReferenceId.HasValue &&
+        string.IsNullOrWhiteSpace(parking.BenefitType) &&
+        string.IsNullOrWhiteSpace(parking.StatutoryDiscountEntitlementType) &&
+        !parking.StatutoryDiscountAmountMinorUnits.HasValue &&
+        !parking.StatutoryDiscountFinalPayableMinorUnits.HasValue &&
+        !parking.StatutoryDiscountDecisionTimestamp.HasValue;
+
+    private static bool HasConsistentAppliedStatutorySnapshot(CentralPmsResolvedParking parking) =>
+        parking.StatutoryDiscountApplied &&
+        parking.TariffSnapshotId is { } tariffSnapshotId &&
+        tariffSnapshotId != Guid.Empty &&
+        parking.OriginalTariffSnapshotId is { } originalTariffSnapshotId &&
+        originalTariffSnapshotId != Guid.Empty &&
+        originalTariffSnapshotId != tariffSnapshotId &&
+        parking.EffectiveTariffSnapshotId == tariffSnapshotId &&
+        parking.AppliedTariffSnapshotId == tariffSnapshotId &&
+        parking.StatutoryDiscountValidationId is { } validationId &&
+        validationId != Guid.Empty &&
+        parking.StatutoryDiscountApplicationId is { } applicationId &&
+        applicationId != Guid.Empty &&
+        parking.StatutoryDiscountDecisionCommandId is { } decisionCommandId &&
+        decisionCommandId != Guid.Empty &&
+        parking.StatutoryDiscountFinalPayableMinorUnits == parking.NetPayableMinorUnits;
+
+    private static WebPayPaymentIntentError? ValidateResolvedStatutoryBasisForAttempt(
+        CentralPmsResolvedParking parking,
+        CentralPmsStatutoryDiscountDecision? decision,
+        Guid correlationId)
+    {
+        if (decision is null || IsResolvedStatutoryBasisBoundToDecision(parking, decision))
+        {
+            return null;
+        }
+
+        return BuildStatutoryPaymentBlockedError(
+            "STATUTORY_DISCOUNT_PAYABLE_BASIS_MISMATCH",
+            "The resolved payable basis does not match the authoritative statutory-discount decision.",
+            correlationId,
+            parking,
+            retryable: false);
+    }
+
+    private static bool IsResolvedStatutoryBasisBoundToDecision(
+        CentralPmsResolvedParking parking,
+        CentralPmsStatutoryDiscountDecision decision)
+    {
+        if (parking.TariffSnapshotId == decision.AppliedTariffSnapshotId &&
+            !HasAnyStatutoryBasisMetadata(parking))
+        {
+            // Compatibility path for a Central response produced before the public statutory
+            // basis fields were added. The exact snapshot, amount, currency, and command facts
+            // remain governed by the authoritative decision readback validated above.
+            return true;
+        }
+
+        return HasConsistentAppliedStatutorySnapshot(parking) &&
+            decision.StatutoryDiscountPayableBasisApplicationCommandId is { } applicationCommandId &&
+            applicationCommandId != Guid.Empty &&
+            parking.StatutoryDiscountValidationId == decision.StatutoryDiscountValidationId &&
+            parking.StatutoryDiscountDecisionCommandId == decision.StatutoryDiscountDecisionCommandId &&
+            parking.StatutoryDiscountApplicationId is { } applicationId &&
+            applicationId != Guid.Empty &&
+            string.Equals(
+                parking.PolicyResolutionBasis,
+                decision.PolicyResolutionBasis,
+                StringComparison.OrdinalIgnoreCase) &&
+            parking.StatutoryDiscountPolicyReferenceId == decision.AppliedPolicyReferenceId &&
+            !string.IsNullOrWhiteSpace(parking.BenefitType) &&
+            string.Equals(parking.BenefitType, decision.BenefitType, StringComparison.OrdinalIgnoreCase) &&
+            string.Equals(
+                parking.StatutoryDiscountEntitlementType,
+                decision.EntitlementType,
+                StringComparison.OrdinalIgnoreCase) &&
+            parking.StatutoryDiscountAmountMinorUnits == decision.StatutoryDiscountAmountMinorUnits &&
+            parking.StatutoryDiscountFinalPayableMinorUnits == decision.NetPayableAmountMinorUnits &&
+            parking.NetPayableMinorUnits == decision.NetPayableAmountMinorUnits &&
+            string.Equals(parking.Currency, decision.Currency, StringComparison.OrdinalIgnoreCase) &&
+            parking.StatutoryDiscountDecisionTimestamp == decision.DecidedAt;
+    }
+
+    private static bool HasAnyStatutoryBasisMetadata(CentralPmsResolvedParking parking) =>
+        parking.StatutoryDiscountApplied ||
+        parking.StatutoryDiscountValidationId.HasValue ||
+        parking.StatutoryDiscountApplicationId.HasValue ||
+        parking.StatutoryDiscountDecisionCommandId.HasValue ||
+        parking.OriginalTariffSnapshotId.HasValue ||
+        parking.EffectiveTariffSnapshotId.HasValue ||
+        parking.AppliedTariffSnapshotId.HasValue ||
+        !string.IsNullOrWhiteSpace(parking.PolicyResolutionBasis) ||
+        parking.StatutoryDiscountPolicyReferenceId.HasValue ||
+        !string.IsNullOrWhiteSpace(parking.BenefitType) ||
+        !string.IsNullOrWhiteSpace(parking.StatutoryDiscountEntitlementType) ||
+        parking.StatutoryDiscountAmountMinorUnits.HasValue ||
+        parking.StatutoryDiscountFinalPayableMinorUnits.HasValue ||
+        parking.StatutoryDiscountDecisionTimestamp.HasValue;
+
+    private static bool SameOptionalIdentifier(string? left, string? right) =>
+        string.Equals(BlankToNull(left), BlankToNull(right), StringComparison.OrdinalIgnoreCase);
+
+    private static WebPayPaymentIntentError BuildChangedFallbackPayableBasisError(
+        CentralPmsResolvedParking originalParking,
+        CentralPmsResolvedParking fallbackParking,
+        string paymentMethod,
+        string primaryProvider,
+        string? secondaryProvider,
+        Guid primaryPaymentAttemptId,
+        Guid correlationId) => new(
+            409,
+            "PAYABLE_BASIS_CHANGED_DURING_PROVIDER_FALLBACK",
+            "The payable basis changed while selecting the secondary payment provider. Refresh parking details before retrying.",
+            true,
+            correlationId,
+            originalParking.ParkingSessionId,
+            primaryPaymentAttemptId,
+            PaymentMethod: paymentMethod,
+            AmountMinorUnits: fallbackParking.NetPayableMinorUnits,
+            Currency: fallbackParking.Currency,
+            SiteName: WebPayDisplayNameSanitizer.ResolveSiteName(fallbackParking.SiteName),
+            TicketReference: BlankToNull(fallbackParking.TicketReference),
+            PlateNumber: BlankToNull(fallbackParking.PlateNumber),
+            SelectedProviderCode: primaryProvider,
+            FallbackProviderCode: secondaryProvider);
+
+    private static WebPayPaymentIntentError BuildCentralFallbackStateMismatchError(
+        CentralPmsResolvedParking parking,
+        string paymentMethod,
+        string selectedProvider,
+        Guid paymentAttemptId,
+        Guid correlationId,
+        string errorCode,
+        string message) => new(
+            409,
+            errorCode,
+            message,
+            false,
+            correlationId,
+            parking.ParkingSessionId,
+            paymentAttemptId,
+            PaymentMethod: paymentMethod,
+            AmountMinorUnits: parking.NetPayableMinorUnits,
+            Currency: parking.Currency,
+            SiteName: WebPayDisplayNameSanitizer.ResolveSiteName(parking.SiteName),
+            TicketReference: BlankToNull(parking.TicketReference),
+            PlateNumber: BlankToNull(parking.PlateNumber),
+            SelectedProviderCode: selectedProvider);
+
+    private static string? ResolveProviderCodeForRail(string rail) => Normalize(rail) switch
+    {
+        "PAYMONGO_CHECKOUT_SESSION" => ProviderCode.PayMongo,
+        "AUB_QRPH" => ProviderCode.Aub,
+        _ => null
+    };
+
     private static WebPayPaymentIntentError BuildRuntimeProviderUnavailableError(
         CentralPmsResolvedParking parking,
         string paymentMethod,
@@ -770,6 +1519,89 @@ public sealed class WebPayPaymentIntentHandler
             PlateNumber: BlankToNull(parking.PlateNumber),
             SelectedProviderCode: primaryProvider,
             FallbackProviderCode: secondaryProvider);
+
+    private async Task<WebPayPaymentIntentResult> BuildPersistedProviderSessionReplayAsync(
+        ProviderSessionRecord providerSession,
+        CentralPmsResolvedParking resolvedParking,
+        string paymentMethod,
+        ResolvePaymentProviderRouteResponse route,
+        Guid correlationId,
+        CancellationToken cancellationToken)
+    {
+        string expectedProviderProduct;
+        try
+        {
+            expectedProviderProduct = _providerProductResolver.ResolveProviderProduct(
+                providerSession.ProviderCode,
+                paymentMethod);
+        }
+        catch (InvalidOperationException exception)
+        {
+            return WebPayPaymentIntentResult.Failure(BuildProviderConfigurationError(
+                exception,
+                resolvedParking,
+                paymentMethod,
+                providerSession.ProviderCode,
+                providerSession.FallbackProviderCode,
+                providerSession.ProviderProduct,
+                correlationId));
+        }
+
+        var statusResult = await _centralPmsClient.GetPaymentAttemptStatusAsync(
+            providerSession.PaymentAttemptId,
+            correlationId,
+            cancellationToken);
+        if (!statusResult.Succeeded || statusResult.Value is null)
+        {
+            return WebPayPaymentIntentResult.Failure(MapCentralPmsError(statusResult.Error, correlationId));
+        }
+
+        if (!ProductsIdentifySamePersistedBinding(
+                providerSession.ProviderCode,
+                providerSession.ProviderProduct,
+                expectedProviderProduct) ||
+            !MatchesReusableProviderSessionAttempt(
+                statusResult.Value,
+                providerSession,
+                resolvedParking,
+                paymentMethod))
+        {
+            return WebPayPaymentIntentResult.Failure(BuildProviderReconciliationError(
+                providerSession,
+                resolvedParking,
+                paymentMethod,
+                resolvedParking.NetPayableMinorUnits!.Value,
+                resolvedParking.Currency!,
+                correlationId));
+        }
+
+        return BuildReusableProviderSessionResult(
+            providerSession,
+            resolvedParking,
+            paymentMethod,
+            route,
+            correlationId);
+    }
+
+    private static bool MatchesReusableProviderSessionAttempt(
+        CentralPmsWebPayPaymentAttemptStatus status,
+        ProviderSessionRecord providerSession,
+        CentralPmsResolvedParking parking,
+        string paymentMethod) =>
+        string.Equals(status.PaymentStatus, CentralRequestedStatus, StringComparison.OrdinalIgnoreCase) &&
+        status.PaymentAttemptId == providerSession.PaymentAttemptId &&
+        status.ParkingSessionId == parking.ParkingSessionId &&
+        status.TariffSnapshotId == parking.TariffSnapshotId &&
+        status.AmountMinorUnits == parking.NetPayableMinorUnits &&
+        providerSession.AmountMinorUnits == parking.NetPayableMinorUnits &&
+        string.Equals(status.Currency, parking.Currency, StringComparison.OrdinalIgnoreCase) &&
+        string.Equals(providerSession.CurrencyCode, parking.Currency, StringComparison.OrdinalIgnoreCase) &&
+        string.Equals(status.PaymentMethod, paymentMethod, StringComparison.OrdinalIgnoreCase) &&
+        string.Equals(status.PaymentProvider, providerSession.ProviderCode, StringComparison.OrdinalIgnoreCase) &&
+        (!parking.SiteGroupId.HasValue || status.SiteGroupId == parking.SiteGroupId.Value) &&
+        (!parking.SiteId.HasValue || status.SiteId == parking.SiteId.Value) &&
+        SameOptionalIdentifier(status.TicketReference, parking.TicketReference) &&
+        SameOptionalIdentifier(status.PlateNumber, parking.PlateNumber);
 
     private async Task<WebPayPaymentIntentResult?> TryBuildExistingProviderSessionResultAsync(
         CentralPmsPaymentAttempt attempt,
@@ -835,9 +1667,24 @@ public sealed class WebPayPaymentIntentHandler
                 FallbackProviderCode: route.FallbackProviderCode));
         }
 
+        return BuildReusableProviderSessionResult(
+            providerSession,
+            resolvedParking,
+            paymentMethod,
+            route,
+            correlationId);
+    }
+
+    private WebPayPaymentIntentResult BuildReusableProviderSessionResult(
+        ProviderSessionRecord providerSession,
+        CentralPmsResolvedParking resolvedParking,
+        string paymentMethod,
+        ResolvePaymentProviderRouteResponse route,
+        Guid correlationId)
+    {
         _logger.LogInformation(
             "Reusing existing provider session for WebPay payment intent replay. PaymentAttemptId {PaymentAttemptId}, ProviderCode {ProviderCode}, ProviderProduct {ProviderProduct}, ProviderSessionStatus {ProviderSessionStatus}, CorrelationId {CorrelationId}",
-            attempt.PaymentAttemptId,
+            providerSession.PaymentAttemptId,
             providerSession.ProviderCode,
             providerSession.ProviderProduct,
             providerSession.SessionStatus,
@@ -855,10 +1702,10 @@ public sealed class WebPayPaymentIntentHandler
             providerSession,
             persistedRoute.SelectedProviderCode ?? string.Empty,
             providerSession.ProviderProduct,
-            attempt.PaymentAttemptId);
+            providerSession.PaymentAttemptId);
 
         return WebPayPaymentIntentResult.Success(BuildPaymentIntentResponse(
-            attempt.PaymentAttemptId,
+            providerSession.PaymentAttemptId,
             resolvedParking,
             paymentMethod,
             persistedRoute,
@@ -1106,7 +1953,8 @@ public sealed class WebPayPaymentIntentHandler
         WebPayPaymentIntentRequest request,
         CentralPmsResolvedParking parking,
         Guid correlationId,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool allowEquivalentSnapshotRefresh = false)
     {
         if (!request.StatutoryDiscountDecisionCommandId.HasValue)
         {
@@ -1135,8 +1983,8 @@ public sealed class WebPayPaymentIntentHandler
         }
 
         if (request.StatutoryDiscountPayableBasisApplicationCommandId.HasValue &&
-            decision.StatutoryDiscountPayableBasisApplicationCommandId.HasValue &&
-            request.StatutoryDiscountPayableBasisApplicationCommandId.Value != decision.StatutoryDiscountPayableBasisApplicationCommandId.Value)
+            request.StatutoryDiscountPayableBasisApplicationCommandId !=
+            decision.StatutoryDiscountPayableBasisApplicationCommandId)
         {
             return StatutoryReadinessValidation.Failure(BuildStatutoryPaymentBlockedError(
                 "STATUTORY_DISCOUNT_APPLICATION_COMMAND_MISMATCH",
@@ -1196,7 +2044,8 @@ public sealed class WebPayPaymentIntentHandler
                 retryable: true));
         }
 
-        if (request.TariffSnapshotId.HasValue &&
+        if (!allowEquivalentSnapshotRefresh &&
+            request.TariffSnapshotId.HasValue &&
             request.TariffSnapshotId.Value != decision.AppliedTariffSnapshotId.Value)
         {
             return StatutoryReadinessValidation.Failure(BuildStatutoryPaymentBlockedError(
@@ -1375,8 +2224,13 @@ public sealed class WebPayPaymentIntentHandler
         CentralPmsResolvedParking parking,
         CentralPmsStatutoryDiscountDecision? statutoryDecision = null)
     {
-        var tariffSnapshotId = statutoryDecision?.AppliedTariffSnapshotId ??
-            request.TariffSnapshotId.GetValueOrDefault(parking.TariffSnapshotId.GetValueOrDefault());
+        var retainResolvedStatutorySnapshot = statutoryDecision is not null &&
+            parking.TariffSnapshotId.HasValue &&
+            parking.TariffSnapshotId != statutoryDecision.AppliedTariffSnapshotId;
+        var tariffSnapshotId = retainResolvedStatutorySnapshot
+            ? parking.TariffSnapshotId
+            : statutoryDecision?.AppliedTariffSnapshotId ??
+              request.TariffSnapshotId.GetValueOrDefault(parking.TariffSnapshotId.GetValueOrDefault());
         var amountMinorUnits = statutoryDecision?.NetPayableAmountMinorUnits ??
             request.ExpectedAmountMinorUnits.GetValueOrDefault(parking.NetPayableMinorUnits.GetValueOrDefault());
         var currency = string.IsNullOrWhiteSpace(statutoryDecision?.Currency)
@@ -1783,16 +2637,24 @@ public sealed class WebPayPaymentIntentHandler
 
         var isConclusivePreDispatchFailure = IsConclusivePreDispatchFailure(previous);
         var isVerifiedCreateRejection = IsVerifiedCreateRejectedNoOrder(previous);
+        var previousWasConfiguredSecondary =
+            !string.IsNullOrWhiteSpace(route.FallbackProviderCode) &&
+            string.Equals(previous.ProviderCode, route.FallbackProviderCode, StringComparison.OrdinalIgnoreCase) &&
+            (string.IsNullOrWhiteSpace(previous.FallbackProviderCode) ||
+             string.Equals(previous.FallbackProviderCode, previous.ProviderCode, StringComparison.OrdinalIgnoreCase));
         if (!isConclusivePreDispatchFailure &&
             !isVerifiedCreateRejection &&
             !IsVerifiedTerminalNonCollectible(previous))
         {
             if (IsReusableProviderSession(previous))
             {
-                // Let Central PMS identify whether this is the same active attempt so the established
-                // resume path can return the persisted handoff. A post-attempt guard below still blocks
-                // dispatch if Central PMS were to create a different attempt while this path is collectible.
-                return ProviderRouteResolution.Success(route);
+                // A persisted secondary handoff is not rediscoverable through the current primary
+                // create-or-reuse call. Validate and reuse it directly. An ordinary primary handoff
+                // must retain the established Central conflict/readback path so active-attempt
+                // ownership and its structured resume response remain authoritative.
+                return previousWasConfiguredSecondary
+                    ? ProviderRouteResolution.Success(route, reusableProviderSession: previous)
+                    : ProviderRouteResolution.Success(route);
             }
 
             return ProviderRouteResolution.Failure(BuildProviderReconciliationError(
@@ -1808,23 +2670,35 @@ public sealed class WebPayPaymentIntentHandler
             previous.RoutingPolicyId == route.RoutingPolicyId &&
             previous.AmountMinorUnits == amountMinorUnits &&
             string.Equals(previous.CurrencyCode, currency, StringComparison.OrdinalIgnoreCase);
-        if (!samePayableAndPolicy ||
-            !route.IsFallbackEligible ||
-            string.IsNullOrWhiteSpace(route.FallbackProviderCode) ||
-            string.Equals(route.SelectedProviderCode, route.FallbackProviderCode, StringComparison.OrdinalIgnoreCase))
+        if (!samePayableAndPolicy)
         {
             return ProviderRouteResolution.Success(route);
         }
 
+        var previousMatchesCurrentPrimary =
+            string.Equals(previous.ProviderCode, route.SelectedProviderCode, StringComparison.OrdinalIgnoreCase);
+        var hasEligibleConfiguredFallback =
+            route.IsFallbackEligible &&
+            !string.IsNullOrWhiteSpace(route.FallbackProviderCode) &&
+            !string.Equals(route.SelectedProviderCode, route.FallbackProviderCode, StringComparison.OrdinalIgnoreCase);
+        if (!hasEligibleConfiguredFallback)
+        {
+            return (isVerifiedCreateRejection || isConclusivePreDispatchFailure) && previousMatchesCurrentPrimary
+                ? ProviderRouteResolution.Failure(BuildRuntimeProviderUnavailableError(
+                    parking,
+                    paymentMethod,
+                    previous.ProviderCode,
+                    route.FallbackProviderCode,
+                    previous.PaymentAttemptId,
+                    correlationId))
+                : ProviderRouteResolution.Success(route);
+        }
+
         var previousWasConfiguredPrimary =
-            string.Equals(previous.ProviderCode, route.SelectedProviderCode, StringComparison.OrdinalIgnoreCase) &&
+            previousMatchesCurrentPrimary &&
             string.Equals(previous.FallbackProviderCode, route.FallbackProviderCode, StringComparison.OrdinalIgnoreCase);
         if (!previousWasConfiguredPrimary)
         {
-            var previousWasConfiguredSecondary =
-                string.Equals(previous.ProviderCode, route.FallbackProviderCode, StringComparison.OrdinalIgnoreCase) &&
-                (string.IsNullOrWhiteSpace(previous.FallbackProviderCode) ||
-                 string.Equals(previous.FallbackProviderCode, previous.ProviderCode, StringComparison.OrdinalIgnoreCase));
             return previousWasConfiguredSecondary
                 ? ProviderRouteResolution.Failure(BuildProviderOrderExhaustedError(
                     previous,
@@ -1837,11 +2711,12 @@ public sealed class WebPayPaymentIntentHandler
         }
 
         _logger.LogInformation(
-            "Selecting the configured secondary provider for a new WebPay attempt after verified terminal non-collectible evidence. ParkingSessionId {ParkingSessionId}, PreviousPaymentAttemptId {PreviousPaymentAttemptId}, PreviousProviderCode {PreviousProviderCode}, SelectedProviderCode {SelectedProviderCode}, RoutingPolicyId {RoutingPolicyId}",
+            "Selecting the configured secondary provider after verified non-collectible evidence. ParkingSessionId {ParkingSessionId}, PreviousPaymentAttemptId {PreviousPaymentAttemptId}, PreviousProviderCode {PreviousProviderCode}, SelectedProviderCode {SelectedProviderCode}, RequiresGovernedReplacementAttempt {RequiresGovernedReplacementAttempt}, RoutingPolicyId {RoutingPolicyId}",
             parking.ParkingSessionId,
             previous.PaymentAttemptId,
             previous.ProviderCode,
             route.FallbackProviderCode,
+            isVerifiedCreateRejection || isConclusivePreDispatchFailure,
             route.RoutingPolicyId);
 
         return ProviderRouteResolution.Success(route with
@@ -1854,7 +2729,9 @@ public sealed class WebPayPaymentIntentHandler
                     ? "FALLBACK_PROVIDER_SELECTED_CONFIRMED_CREATE_REJECTION"
                 : "FALLBACK_PROVIDER_SELECTED_VERIFIED_NONCOLLECTIBLE",
             IsFallbackEligible = false
-        });
+        }, isVerifiedCreateRejection || isConclusivePreDispatchFailure
+            ? new DurableFallbackRecovery(previous)
+            : null);
     }
 
     private ProviderRouteResolution ApplyConclusivePreDispatchFallback(
@@ -2020,7 +2897,8 @@ public sealed class WebPayPaymentIntentHandler
 
     private static bool IsVerifiedCreateRejectedNoOrder(ProviderSessionRecord session)
     {
-        if (!string.Equals(session.DispatchState, "DISPATCH_CONFIRMED", StringComparison.Ordinal) ||
+        if (!string.Equals(session.ProviderCode, ProviderCode.PayMongo, StringComparison.OrdinalIgnoreCase) ||
+            !string.Equals(session.DispatchState, "DISPATCH_CONFIRMED", StringComparison.Ordinal) ||
             !string.Equals(Normalize(session.SessionStatus), "FAILED", StringComparison.Ordinal))
         {
             return false;
@@ -2029,15 +2907,41 @@ public sealed class WebPayPaymentIntentHandler
         try
         {
             using var document = JsonDocument.Parse(session.ResponsePayloadJson);
-            return document.RootElement.TryGetProperty("failure_classification", out var classification) &&
+            var root = document.RootElement;
+            return root.TryGetProperty("failure_classification", out var classification) &&
                 string.Equals(
                     classification.GetString(),
                     "VERIFIED_CREATE_REJECTED_NO_ORDER",
                     StringComparison.Ordinal) &&
-                document.RootElement.TryGetProperty("provider_diagnostic_code", out var diagnosticCode) &&
-                diagnosticCode.GetString() is "api_key_not_found" or "account_not_activated" &&
-                document.RootElement.TryGetProperty("provider_failure_stage", out var failureStage) &&
-                string.Equals(failureStage.GetString(), "CREATE_HTTP_RESPONSE", StringComparison.Ordinal);
+                root.TryGetProperty("failure_evidence_code", out var failureEvidenceCode) &&
+                string.Equals(
+                    failureEvidenceCode.GetString(),
+                    "PAYMONGO_CREATE_REJECTED_NO_ORDER",
+                    StringComparison.Ordinal) &&
+                root.TryGetProperty("provider_http_status", out var httpStatus) &&
+                httpStatus.ValueKind == JsonValueKind.Number &&
+                httpStatus.TryGetInt32(out var statusCode) &&
+                statusCode == 401 &&
+                root.TryGetProperty("provider_diagnostic_code", out var diagnosticCode) &&
+                string.Equals(
+                    diagnosticCode.GetString(),
+                    "PAYMONGO_ERROR_ENVELOPE_VALID",
+                    StringComparison.Ordinal) &&
+                root.TryGetProperty("provider_reason_code", out var providerReasonCode) &&
+                providerReasonCode.GetString() is
+                    "api_key_not_found" or
+                    "account_not_activated" or
+                    "api_key_required" or
+                    "authentication_invalid" or
+                    "secret_key_required" &&
+                root.TryGetProperty("provider_operation", out var providerOperation) &&
+                string.Equals(providerOperation.GetString(), "CREATE", StringComparison.Ordinal) &&
+                root.TryGetProperty("provider_failure_stage", out var failureStage) &&
+                string.Equals(failureStage.GetString(), "CREATE_HTTP_RESPONSE", StringComparison.Ordinal) &&
+                root.TryGetProperty("error_envelope_complete", out var completeEnvelope) &&
+                completeEnvelope.ValueKind is JsonValueKind.True &&
+                root.TryGetProperty("contradictory_order_evidence", out var contradictoryEvidence) &&
+                contradictoryEvidence.ValueKind is JsonValueKind.False;
         }
         catch (JsonException)
         {
@@ -2105,6 +3009,15 @@ public sealed class WebPayPaymentIntentHandler
     {
         return $"webpay-recover-orphan:{paymentAttemptId:N}:{correlationId:N}";
     }
+
+    private static string BuildFallbackFinalizationIdempotencyKey(Guid primaryPaymentAttemptId) =>
+        $"webpay-provider-fallback-finalize:{primaryPaymentAttemptId:N}";
+
+    private static string BuildFallbackAttemptIdempotencyKey(
+        Guid primaryPaymentAttemptId,
+        string secondaryProvider,
+        string paymentMethod) =>
+        $"webpay-provider-fallback:{primaryPaymentAttemptId:N}:{Normalize(secondaryProvider)}:{Normalize(paymentMethod)}";
 
     private static string BuildCustomerDisplayName() => "ExitPass Parking Fee";
 
@@ -2329,12 +3242,30 @@ public sealed class WebPayPaymentIntentHandler
 
     private sealed record ProviderRouteResolution(
         ResolvePaymentProviderRouteResponse? Route,
-        WebPayPaymentIntentError? Error)
+        WebPayPaymentIntentError? Error,
+        DurableFallbackRecovery? FallbackRecovery,
+        ProviderSessionRecord? ReusableProviderSession)
     {
-        public static ProviderRouteResolution Success(ResolvePaymentProviderRouteResponse route) =>
-            new(route, null);
+        public static ProviderRouteResolution Success(
+            ResolvePaymentProviderRouteResponse route,
+            DurableFallbackRecovery? fallbackRecovery = null,
+            ProviderSessionRecord? reusableProviderSession = null) =>
+            new(route, null, fallbackRecovery, reusableProviderSession);
 
         public static ProviderRouteResolution Failure(WebPayPaymentIntentError error) =>
+            new(null, error, null, null);
+    }
+
+    private sealed record DurableFallbackRecovery(ProviderSessionRecord PrimaryProviderSession);
+
+    private sealed record FallbackParkingResolution(
+        CentralPmsResolvedParking? Parking,
+        WebPayPaymentIntentError? Error)
+    {
+        public static FallbackParkingResolution Success(CentralPmsResolvedParking parking) =>
+            new(parking, null);
+
+        public static FallbackParkingResolution Failure(WebPayPaymentIntentError error) =>
             new(null, error);
     }
 

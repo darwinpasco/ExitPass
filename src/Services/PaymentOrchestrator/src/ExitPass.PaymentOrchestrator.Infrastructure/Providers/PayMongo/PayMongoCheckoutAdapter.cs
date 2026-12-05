@@ -94,7 +94,13 @@ public sealed class PayMongoCheckoutAdapter : IPaymentProviderAdapter, IProvider
                 "The PayMongo create request received a redirect and remains bound for reconciliation.",
                 ProviderPaymentInitiationFailureClassification.DispatchUncertain,
                 ex.ReasonCode,
-                "CREATE_HTTP_RESPONSE");
+                "CREATE_HTTP_RESPONSE",
+                (int)ex.StatusCode,
+                ex.ValidatedProviderReasonCode,
+                "CREATE",
+                ex.HasCompleteErrorEnvelope,
+                ex.HasContradictoryProviderOrderEvidence,
+                ex.ObservedAtUtc);
         }
         catch (PayMongoProviderApiException ex) when ((int)ex.StatusCode >= 500)
         {
@@ -103,7 +109,13 @@ public sealed class PayMongoCheckoutAdapter : IPaymentProviderAdapter, IProvider
                 "The PayMongo create result is uncertain after an unsuccessful provider response.",
                 ProviderPaymentInitiationFailureClassification.DispatchUncertain,
                 ex.ReasonCode,
-                "CREATE_HTTP_RESPONSE");
+                "CREATE_HTTP_RESPONSE",
+                (int)ex.StatusCode,
+                ex.ValidatedProviderReasonCode,
+                "CREATE",
+                ex.HasCompleteErrorEnvelope,
+                ex.HasContradictoryProviderOrderEvidence,
+                ex.ObservedAtUtc);
         }
         catch (PayMongoProviderApiException ex) when (IsVerifiedCreateRejectedWithoutOrder(ex))
         {
@@ -111,8 +123,14 @@ public sealed class PayMongoCheckoutAdapter : IPaymentProviderAdapter, IProvider
                 "PAYMONGO_CREATE_REJECTED_NO_ORDER",
                 "PayMongo confirmed that the create request was rejected without creating an order.",
                 ProviderPaymentInitiationFailureClassification.VerifiedCreateRejectedNoOrder,
+                ex.ReasonCode,
+                "CREATE_HTTP_RESPONSE",
+                (int)ex.StatusCode,
                 ex.ValidatedProviderReasonCode,
-                "CREATE_HTTP_RESPONSE");
+                "CREATE",
+                ex.HasCompleteErrorEnvelope,
+                ex.HasContradictoryProviderOrderEvidence,
+                ex.ObservedAtUtc);
         }
         catch (PayMongoProviderApiException ex)
         {
@@ -121,7 +139,13 @@ public sealed class PayMongoCheckoutAdapter : IPaymentProviderAdapter, IProvider
                 "PayMongo rejected the create request or its configuration could not be verified.",
                 ProviderPaymentInitiationFailureClassification.SecurityOrConfiguration,
                 ex.ReasonCode,
-                "CREATE_HTTP_RESPONSE");
+                "CREATE_HTTP_RESPONSE",
+                (int)ex.StatusCode,
+                ex.ValidatedProviderReasonCode,
+                "CREATE",
+                ex.HasCompleteErrorEnvelope,
+                ex.HasContradictoryProviderOrderEvidence,
+                ex.ObservedAtUtc);
         }
         catch (HttpRequestException)
         {
@@ -171,7 +195,12 @@ public sealed class PayMongoCheckoutAdapter : IPaymentProviderAdapter, IProvider
 
         // PayMongo documents these exact 401 codes as provider-side merchant/key states.
         // Do not broaden this allowlist to caller authentication mistakes or message text.
-        return exception.ValidatedProviderReasonCode is "api_key_not_found" or "account_not_activated";
+        return exception.ValidatedProviderReasonCode is
+            "api_key_not_found" or
+            "account_not_activated" or
+            "api_key_required" or
+            "authentication_invalid" or
+            "secret_key_required";
     }
 
     /// <summary>

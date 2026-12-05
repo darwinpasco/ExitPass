@@ -11,6 +11,37 @@ public sealed class AubQrphPaymentAdapterTests
     private static readonly Guid PaymentAttemptId = Guid.Parse("0f72002a-78c0-4d7e-b7c1-926c44665f3a");
 
     [Fact]
+    public void ProviderProduct_WhenConfigurationContainsLegacyOverride_RemainsCanonicalAndValidationRejectsOverride()
+    {
+        using var fixture = new AubQrphTestFixture();
+        var staleOptions = new AubQrphOptions
+        {
+            Enabled = fixture.Options.Enabled,
+            GatewayUrl = fixture.Options.GatewayUrl,
+            MerchantId = fixture.Options.MerchantId,
+            MerchantProfile = fixture.Options.MerchantProfile,
+            Environment = fixture.Options.Environment,
+            SigningPrivateKeyPath = fixture.Options.SigningPrivateKeyPath,
+            SigningPublicKeySpkiSha256 = fixture.Options.SigningPublicKeySpkiSha256,
+            PlatformVerificationKeyPath = fixture.Options.PlatformVerificationKeyPath,
+            PlatformVerificationKeySpkiSha256 = fixture.Options.PlatformVerificationKeySpkiSha256,
+            NotificationUrl = fixture.Options.NotificationUrl,
+            MerchantCreateIp = fixture.Options.MerchantCreateIp,
+            ProviderProductCode = "AUB_QRPH_DEV",
+            TimeoutSeconds = fixture.Options.TimeoutSeconds,
+            QrExpiryMinutes = fixture.Options.QrExpiryMinutes
+        };
+        var adapter = new AubQrphPaymentAdapter(
+            fixture.CreateClient(new CapturingHandler((_, _) => CapturingHandler.Xml(string.Empty))),
+            Options.Create(staleOptions),
+            fixture.Codec,
+            fixture.SignatureService);
+
+        Assert.Equal("AUB_QRPH", adapter.ProviderProduct);
+        Assert.Contains("ProviderProductCode must be AUB_QRPH.", staleOptions.Validate());
+    }
+
+    [Fact]
     public async Task CreatePaymentSessionAsync_WithQrPh_MapsExplicitQrHandoff()
     {
         using var fixture = new AubQrphTestFixture();
@@ -19,7 +50,7 @@ public sealed class AubQrphPaymentAdapterTests
 
         var result = await adapter.CreatePaymentSessionAsync(CreateCommand(), CancellationToken.None);
 
-        Assert.Equal("AUB_QRPH_DEV", adapter.ProviderProduct);
+        Assert.Equal("AUB_QRPH", adapter.ProviderProduct);
         Assert.Equal("1234567890123456", result.ProviderSessionId);
         Assert.Null(result.ProviderReference);
         Assert.Equal("PENDING_PROVIDER", result.SessionStatus);
@@ -143,6 +174,9 @@ public sealed class AubQrphPaymentAdapterTests
         {
             ["status"] = "0",
             ["result_code"] = "ORDER_AUTHORIZATION_MISSING",
+            ["message"] = "Communication accepted",
+            ["err_code"] = "PARENT_NOT_AUTHORIZED",
+            ["err_msg"] = "Parent merchant do not have order authorisation",
             ["mch_id"] = fixture.Options.MerchantId,
             ["out_trade_no"] = "EP_ORDER_0001"
         });
@@ -154,7 +188,16 @@ public sealed class AubQrphPaymentAdapterTests
         Assert.Equal("AUB_QRPH_INITIATION_FAILED", exception.ErrorCode);
         Assert.Equal(ProviderPaymentInitiationFailureClassification.SecurityOrConfiguration, exception.Classification);
         Assert.Equal("AUB_QRPH_BUSINESS_REJECTED", exception.ProviderDiagnosticCode);
-        Assert.Equal("CREATE", exception.ProviderFailureStage);
+        Assert.Equal("CREATE_RESPONSE_VALIDATION", exception.ProviderFailureStage);
+        Assert.Equal(200, exception.ProviderHttpStatusCode);
+        Assert.Equal(AubQrphClient.CreateService, exception.ProviderOperation);
+        Assert.Equal("0", exception.ProviderStatus);
+        Assert.Equal("Communication accepted", exception.ProviderMessage);
+        Assert.Equal("ORDER_AUTHORIZATION_MISSING", exception.ProviderResultCode);
+        Assert.Equal("PARENT_NOT_AUTHORIZED", exception.ProviderErrorCode);
+        Assert.Equal("Parent merchant do not have order authorisation", exception.ProviderErrorMessage);
+        Assert.Equal("VERIFIED", exception.ProviderSignatureState);
+        Assert.Equal("VERIFIED", exception.ProviderTextVerification);
         Assert.DoesNotContain("ORDER_AUTHORIZATION_MISSING", exception.Message, StringComparison.Ordinal);
     }
 
@@ -225,6 +268,40 @@ public sealed class AubQrphPaymentAdapterTests
         Assert.False(result.ReportableToCentralPms);
         Assert.True(result.Retryable);
         Assert.Equal("AUB_QRPH_INQUIRY_NAME_RESOLUTION_FAILED", result.ErrorCode);
+    }
+
+    [Fact]
+    public async Task QueryProviderSessionStatusAsync_WhenSignedCommunicationIsRejected_CarriesVerifiedSafeDiagnostics()
+    {
+        using var fixture = new AubQrphTestFixture();
+        var response = fixture.SignProviderFields(new Dictionary<string, string?>
+        {
+            ["status"] = "1",
+            ["message"] = "Inquiry is not authorized",
+            ["result_code"] = "ORDER_AUTHORIZATION_MISSING",
+            ["err_code"] = "PARENT_NOT_AUTHORIZED",
+            ["err_msg"] = "Parent merchant do not have order authorisation",
+            ["mch_id"] = fixture.Options.MerchantId
+        });
+        var adapter = CreateAdapter(fixture, (_, _) => CapturingHandler.Xml(response));
+
+        var result = await adapter.QueryProviderSessionStatusAsync(
+            new ProviderStatusQueryCommand(
+                "1234567890123456",
+                null,
+                5000,
+                "PHP",
+                Guid.NewGuid(),
+                "EP_ORDER_0001"),
+            CancellationToken.None);
+
+        Assert.False(result.IsSuccess);
+        Assert.False(result.ReportableToCentralPms);
+        Assert.Equal("AUB_QRPH_COMMUNICATION_FAILED", result.ErrorCode);
+        Assert.Equal("VERIFIED", result.Diagnostics["provider_signature_state"]);
+        Assert.Equal("VERIFIED", result.Diagnostics["provider_text_verification"]);
+        Assert.Equal("Inquiry is not authorized", result.Diagnostics["provider_message"]);
+        Assert.Equal("ORDER_AUTHORIZATION_MISSING", result.Diagnostics["provider_result_code"]);
     }
 
     [Fact]
