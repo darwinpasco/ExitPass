@@ -703,7 +703,7 @@ public sealed class CreateOrReusePaymentAttemptHandlerTests
             .GetByIdempotencyKeyAsync(idempotencyKey, Arg.Any<CancellationToken>())
             .Returns(CreateReplayRecord(
                 idempotencyKey: idempotencyKey,
-                railCode: "AUB_QRPH_DEV",
+                railCode: "AUB_QRPH",
                 providerCode: "AUB"));
 
         fixture.PaymentAttemptDbRoutineGateway
@@ -771,6 +771,39 @@ public sealed class CreateOrReusePaymentAttemptHandlerTests
             .Returns(CreateReplayRecord(
                 idempotencyKey: idempotencyKey,
                 railCode: "AUB_CARD_CASHIER_DEV",
+                providerCode: "AUB"));
+
+        var act = () => fixture.CreateSut().ExecuteAsync(
+            CreateCommand(idempotencyKey, "AUB_QRPH", "QRPH"),
+            CancellationToken.None);
+
+        await act.Should().ThrowAsync<IdempotencyConflictException>();
+        await fixture.PaymentAttemptDbRoutineGateway.DidNotReceiveWithAnyArgs()
+            .CreateOrReusePaymentAttemptAsync(default!, default);
+    }
+
+    /// <summary>
+    /// Verifies that the retired environment-suffixed AUB QRPh rail cannot be treated as the canonical rail on replay.
+    /// </summary>
+    [Fact]
+    public async Task ExecuteAsync_rejects_aub_qrph_replay_when_persisted_rail_uses_legacy_environment_suffix()
+    {
+        const string idempotencyKey = "idem-aub-legacy-rail-conflict";
+        var fixture = CreateFixture();
+
+        fixture.ParkingSessionReadRepository
+            .GetByIdAsync(ParkingSessionId, Arg.Any<CancellationToken>())
+            .Returns(CreateParkingSession(ParkingSessionStatus.PaymentRequired));
+
+        fixture.TariffSnapshotReadRepository
+            .GetByIdAsync(TariffSnapshotId, Arg.Any<CancellationToken>())
+            .Returns(CreateTariffSnapshot(TariffSnapshotStatus.Consumed));
+
+        fixture.PaymentAttemptReplayReadRepository
+            .GetByIdempotencyKeyAsync(idempotencyKey, Arg.Any<CancellationToken>())
+            .Returns(CreateReplayRecord(
+                idempotencyKey: idempotencyKey,
+                railCode: "AUB_QRPH_DEV",
                 providerCode: "AUB"));
 
         var act = () => fixture.CreateSut().ExecuteAsync(

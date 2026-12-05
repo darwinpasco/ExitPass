@@ -100,11 +100,11 @@ public sealed class RecoverProviderPaymentOutcomeHandlerTests
         repository.FindLatestByPaymentAttemptIdAsync(PaymentAttemptId, Arg.Any<CancellationToken>()).Returns(session);
         var adapter = Substitute.For<IProviderStatusQueryAdapter>();
         adapter.ProviderCode.Returns("AUB");
-        adapter.ProviderProduct.Returns("AUB_QRPH_DEV");
+        adapter.ProviderProduct.Returns("AUB_QRPH");
         adapter.QueryProviderSessionStatusAsync(Arg.Any<ProviderStatusQueryCommand>(), Arg.Any<CancellationToken>())
             .Returns(new ProviderStatusQueryResult(
                 "AUB",
-                "AUB_QRPH_DEV",
+                "AUB_QRPH",
                 string.Empty,
                 "AUB-TXN-1",
                 "SUCCESS",
@@ -162,14 +162,14 @@ public sealed class RecoverProviderPaymentOutcomeHandlerTests
         var commands = new List<ProviderStatusQueryCommand>();
         var adapter = Substitute.For<IProviderStatusQueryAdapter>();
         adapter.ProviderCode.Returns("AUB");
-        adapter.ProviderProduct.Returns("AUB_QRPH_DEV");
+        adapter.ProviderProduct.Returns("AUB_QRPH");
         adapter.QueryProviderSessionStatusAsync(Arg.Any<ProviderStatusQueryCommand>(), Arg.Any<CancellationToken>())
             .Returns(call =>
             {
                 commands.Add(call.Arg<ProviderStatusQueryCommand>());
                 return new ProviderStatusQueryResult(
                     "AUB",
-                    "AUB_QRPH_DEV",
+                    "AUB_QRPH",
                     session.ProviderSessionId,
                     "AUB-TXN-1",
                     "SUCCESS",
@@ -263,7 +263,7 @@ public sealed class RecoverProviderPaymentOutcomeHandlerTests
             Guid.Parse("ee7e9805-c355-49b5-a775-bcded171c6af"),
             PaymentAttemptId,
             "AUB",
-            "AUB_QRPH_DEV",
+            "AUB_QRPH",
             string.Empty,
             null,
             "PENDING",
@@ -288,7 +288,7 @@ public sealed class RecoverProviderPaymentOutcomeHandlerTests
             Guid.Parse("fe7e9805-c355-49b5-a775-bcded171c6b0"),
             PaymentAttemptId,
             "AUB",
-            "AUB_QRPH_DEV",
+            "AUB_QRPH",
             "1234567890123456",
             providerReference,
             "PENDING",

@@ -127,7 +127,7 @@ public sealed class WebPayPaymentIntentHandlerTests
     }
 
     [Theory]
-    [InlineData("PAYMONGO", "AUB", "PAYMONGO", "AUB", "AUB_QRPH_DEV")]
+    [InlineData("PAYMONGO", "AUB", "PAYMONGO", "AUB", "AUB_QRPH")]
     [InlineData("AUB", "PAYMONGO", "AUB", "PAYMONGO", "PAYMONGO_CHECKOUT_SESSION")]
     public async Task WebPayPaymentIntent_WhenPrimaryIsConclusiveUnavailableBeforeDispatch_SelectsConfiguredSecondary(
         string primary,
@@ -177,7 +177,7 @@ public sealed class WebPayPaymentIntentHandlerTests
     }
 
     [Theory]
-    [InlineData("PAYMONGO", "AUB", "AUB_QRPH", "AUB_QRPH_DEV")]
+    [InlineData("PAYMONGO", "AUB", "AUB_QRPH", "AUB_QRPH")]
     [InlineData("AUB", "PAYMONGO", "PAYMONGO_CHECKOUT_SESSION", "PAYMONGO_CHECKOUT_SESSION")]
     public async Task WebPayPaymentIntent_WhenEnabledPrimaryFailsConclusivelyBeforeDispatch_CreatesSecondaryOrderOnce(
         string primary,
@@ -895,20 +895,36 @@ public sealed class WebPayPaymentIntentHandlerTests
         Assert.Equal(0, fixture.Handoff.InitiateCallCount);
     }
 
-    [Fact]
-    public async Task WebPayPaymentIntent_AfterVerifiedRejection_BlocksChangedCommercialTerms()
+    [Theory]
+    [InlineData("net")]
+    [InlineData("gross")]
+    [InlineData("coupon")]
+    [InlineData("missing-gross")]
+    [InlineData("missing-coupon")]
+    public async Task WebPayPaymentIntent_AfterVerifiedRejection_BlocksChangedCommercialTerms(string mismatch)
     {
         var fixture = CreateFixture("QRPH", "PAYMONGO", "AUB");
         var originalParking = Assert.IsType<CentralPmsResolvedParking>(fixture.CentralPms.ResolveResult.Value);
+        var refreshedParking = originalParking with
+        {
+            TariffSnapshotId = Guid.Parse("99999999-9999-9999-9999-999999999999")
+        };
+        refreshedParking = mismatch switch
+        {
+            "net" => refreshedParking with { NetPayableMinorUnits = originalParking.NetPayableMinorUnits + 1 },
+            "gross" => refreshedParking with { GrossAmountMinorUnits = originalParking.GrossAmountMinorUnits + 1 },
+            "coupon" => refreshedParking with
+            {
+                CouponDiscountAmountMinorUnits = originalParking.CouponDiscountAmountMinorUnits + 1
+            },
+            "missing-gross" => refreshedParking with { GrossAmountMinorUnits = null },
+            "missing-coupon" => refreshedParking with { CouponDiscountAmountMinorUnits = null },
+            _ => throw new InvalidOperationException($"Unknown mismatch '{mismatch}'.")
+        };
         fixture.CentralPms.EnqueueResolveResult(
             CentralPmsWebPayResult<CentralPmsResolvedParking>.Success(originalParking));
         fixture.CentralPms.EnqueueResolveResult(
-            CentralPmsWebPayResult<CentralPmsResolvedParking>.Success(
-                originalParking with
-                {
-                    TariffSnapshotId = Guid.Parse("99999999-9999-9999-9999-999999999999"),
-                    NetPayableMinorUnits = originalParking.NetPayableMinorUnits + 1
-                }));
+            CentralPmsWebPayResult<CentralPmsResolvedParking>.Success(refreshedParking));
         fixture.ProviderSessions.LatestProviderSessionByParking =
             VerifiedCreateRejectedProviderSession("PAYMONGO", "AUB") with
             {
@@ -1221,7 +1237,7 @@ public sealed class WebPayPaymentIntentHandlerTests
             : "PAYMONGO_CHECKOUT_SESSION";
 
     [Theory]
-    [InlineData("PAYMONGO", "AUB", "AUB", "AUB_QRPH_DEV")]
+    [InlineData("PAYMONGO", "AUB", "AUB", "AUB_QRPH")]
     public async Task WebPayPaymentIntent_WhenPreviousPrimaryIsVerifiedNonCollectible_SelectsSecondaryForNewAttempt(
         string primary,
         string secondary,
@@ -1959,7 +1975,7 @@ public sealed class WebPayPaymentIntentHandlerTests
             Guid.Parse("99999999-9999-9999-9999-999999999998"),
             PaymentAttemptId,
             "AUB",
-            "AUB_QRPH_DEV",
+            "AUB_QRPH",
             "aub_invoice_existing",
             "EPexisting",
             "PENDING",
@@ -1983,7 +1999,7 @@ public sealed class WebPayPaymentIntentHandlerTests
         Assert.Equal("ACTIVE_PAYMENT_ATTEMPT_EXISTS", result.Error!.ErrorCode);
         Assert.Equal("AUB", result.Error.SelectedProviderCode);
         Assert.Equal("PAYMONGO", result.Error.FallbackProviderCode);
-        Assert.Equal("AUB_QRPH_DEV", result.Error.ProviderProduct);
+        Assert.Equal("AUB_QRPH", result.Error.ProviderProduct);
         Assert.Equal("QrDisplay", result.Error.Handoff!.Type);
         Assert.Equal("000201010212...AUB-EXISTING", result.Error.Handoff.QrPayload);
         Assert.Equal("https://payments.test/aub-qr.png", result.Error.Handoff.QrImageUrl);
@@ -3126,7 +3142,9 @@ public sealed class WebPayPaymentIntentHandlerTests
                 12500,
                 "PHP",
                 "HIKCENTRAL",
-                CorrelationId));
+                CorrelationId,
+                GrossAmountMinorUnits: 12500,
+                CouponDiscountAmountMinorUnits: 0));
 
         public CentralPmsWebPayResult<CentralPmsPaymentAttempt>? CreateAttemptResult { get; set; }
 

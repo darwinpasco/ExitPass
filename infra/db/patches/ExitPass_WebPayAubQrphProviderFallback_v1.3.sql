@@ -82,6 +82,70 @@ COMMENT ON COLUMN payments.provider_callbacks.payload_body IS
 COMMENT ON COLUMN payments.provider_callbacks.headers_json IS
     'Exact bounded serialized provider callback headers retained for audit and re-verification.';
 
+DO $$
+DECLARE
+    v_legacy_id uuid;
+    v_canonical_id uuid;
+    v_legacy_provider text;
+    v_legacy_type text;
+    v_legacy_currency text;
+    v_canonical_provider text;
+    v_canonical_type text;
+    v_canonical_currency text;
+BEGIN
+    SELECT payment_rail_id, provider_code, rail_type, supported_currency_code
+    INTO v_legacy_id, v_legacy_provider, v_legacy_type, v_legacy_currency
+    FROM payments.payment_rails
+    WHERE rail_code = 'AUB_QRPH_DEV';
+
+    SELECT payment_rail_id, provider_code, rail_type, supported_currency_code
+    INTO v_canonical_id, v_canonical_provider, v_canonical_type, v_canonical_currency
+    FROM payments.payment_rails
+    WHERE rail_code = 'AUB_QRPH';
+
+    IF v_legacy_id IS NOT NULL AND v_canonical_id IS NOT NULL THEN
+        RAISE EXCEPTION
+            'Conflicting AUB QRPh rails exist: AUB_QRPH_DEV payment_rail_id=% and AUB_QRPH payment_rail_id=%',
+            v_legacy_id,
+            v_canonical_id;
+    END IF;
+
+    IF v_legacy_id IS NOT NULL AND (
+        v_legacy_provider IS DISTINCT FROM 'AUB' OR
+        v_legacy_type IS DISTINCT FROM 'QRPH' OR
+        v_legacy_currency IS DISTINCT FROM 'PHP'
+    ) THEN
+        RAISE EXCEPTION
+            'Legacy AUB_QRPH_DEV rail % has unexpected identity provider=% type=% currency=%',
+            v_legacy_id,
+            v_legacy_provider,
+            v_legacy_type,
+            v_legacy_currency;
+    END IF;
+
+    IF v_canonical_id IS NOT NULL AND (
+        v_canonical_provider IS DISTINCT FROM 'AUB' OR
+        v_canonical_type IS DISTINCT FROM 'QRPH' OR
+        v_canonical_currency IS DISTINCT FROM 'PHP'
+    ) THEN
+        RAISE EXCEPTION
+            'Canonical AUB_QRPH rail % has unexpected identity provider=% type=% currency=%',
+            v_canonical_id,
+            v_canonical_provider,
+            v_canonical_type,
+            v_canonical_currency;
+    END IF;
+END
+$$;
+
+UPDATE payments.payment_rails
+SET rail_code = 'AUB_QRPH',
+    rail_name = 'AUB QRPh',
+    configuration_ref = 'Payments:Providers:AubQrph',
+    updated_at = now(),
+    row_version = row_version + 1
+WHERE rail_code = 'AUB_QRPH_DEV';
+
 INSERT INTO payments.payment_rails (
     payment_rail_id,
     rail_code,
@@ -102,8 +166,8 @@ INSERT INTO payments.payment_rails (
 )
 SELECT
     '4128af61-d576-51b2-b087-c8f1cbb462ff',
-    'AUB_QRPH_DEV',
-    'AUB QRPh TEST',
+    'AUB_QRPH',
+    'AUB QRPh',
     'AUB',
     'QRPH',
     'PHP',
@@ -120,32 +184,24 @@ SELECT
 WHERE NOT EXISTS (
     SELECT 1
     FROM payments.payment_rails
-    WHERE rail_code = 'AUB_QRPH_DEV'
+    WHERE rail_code = 'AUB_QRPH'
 );
 
 UPDATE payments.payment_rails
-SET rail_name = 'AUB QRPh TEST',
-    provider_code = 'AUB',
-    rail_type = 'QRPH',
-    supported_currency_code = 'PHP',
+SET rail_name = 'AUB QRPh',
     rail_status = 'ACTIVE',
     is_primary = false,
     is_fallback = true,
-    provider_profile_ref = 'AUB_DEV',
     configuration_ref = 'Payments:Providers:AubQrph',
     effective_to = NULL,
     updated_at = now(),
     row_version = row_version + 1
-WHERE rail_code = 'AUB_QRPH_DEV'
+WHERE rail_code = 'AUB_QRPH'
   AND (
-      rail_name IS DISTINCT FROM 'AUB QRPh TEST'
-      OR provider_code IS DISTINCT FROM 'AUB'
-      OR rail_type IS DISTINCT FROM 'QRPH'
-      OR supported_currency_code IS DISTINCT FROM 'PHP'
+      rail_name IS DISTINCT FROM 'AUB QRPh'
       OR rail_status IS DISTINCT FROM 'ACTIVE'
       OR is_primary IS DISTINCT FROM false
       OR is_fallback IS DISTINCT FROM true
-      OR provider_profile_ref IS DISTINCT FROM 'AUB_DEV'
       OR configuration_ref IS DISTINCT FROM 'Payments:Providers:AubQrph'
       OR effective_to IS NOT NULL
   );
@@ -155,13 +211,13 @@ BEGIN
     IF NOT EXISTS (
         SELECT 1
         FROM payments.payment_rails
-        WHERE rail_code = 'AUB_QRPH_DEV'
+        WHERE rail_code = 'AUB_QRPH'
           AND provider_code = 'AUB'
           AND rail_type = 'QRPH'
           AND supported_currency_code = 'PHP'
           AND rail_status = 'ACTIVE'
     ) THEN
-        RAISE EXCEPTION 'AUB_QRPH_DEV payment rail was not established';
+        RAISE EXCEPTION 'AUB_QRPH payment rail was not established';
     END IF;
 END
 $$;

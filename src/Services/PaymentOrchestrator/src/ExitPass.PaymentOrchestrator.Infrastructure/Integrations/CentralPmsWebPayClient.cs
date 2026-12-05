@@ -178,7 +178,9 @@ public sealed class CentralPmsWebPayClient : ICentralPmsWebPayClient, ICentralPm
             payload.StatutoryDiscountEntitlementType,
             payload.StatutoryDiscountAmountMinorUnits,
             payload.StatutoryDiscountFinalPayableMinorUnits,
-            payload.StatutoryDiscountDecisionTimestamp));
+            payload.StatutoryDiscountDecisionTimestamp,
+            payload.GrossAmountMinorUnits,
+            payload.CouponDiscountAmountMinorUnits));
     }
 
     /// <inheritdoc />
@@ -1342,7 +1344,9 @@ public sealed class CentralPmsWebPayClient : ICentralPmsWebPayClient, ICentralPm
         string? StatutoryDiscountEntitlementType,
         long? StatutoryDiscountAmountMinorUnits,
         long? StatutoryDiscountFinalPayableMinorUnits,
-        DateTimeOffset? StatutoryDiscountDecisionTimestamp);
+        DateTimeOffset? StatutoryDiscountDecisionTimestamp,
+        long? GrossAmountMinorUnits,
+        long? CouponDiscountAmountMinorUnits);
 
     private sealed record CreatePaymentAttemptRequest(
         Guid ParkingSessionId,

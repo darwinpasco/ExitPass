@@ -182,6 +182,8 @@ public sealed class VendorParkingResolutionController : ControllerBase
             EntryTime = result.ParkingSession.EntryTimestamp,
             CurrentFeeCalculationTime = result.TariffSnapshot.CalculatedAt,
             NetPayableMinorUnits = ToMinorUnits(result.TariffSnapshot.NetPayable),
+            GrossAmountMinorUnits = ToMinorUnits(result.TariffSnapshot.GrossAmount),
+            CouponDiscountAmountMinorUnits = ToMinorUnits(result.TariffSnapshot.CouponDiscountAmount),
             CustomerInformationSubmitted = customerInformationSubmitted,
             Currency = result.TariffSnapshot.CurrencyCode,
             TariffExpiresAt = result.TariffSnapshot.ExpiresAt,

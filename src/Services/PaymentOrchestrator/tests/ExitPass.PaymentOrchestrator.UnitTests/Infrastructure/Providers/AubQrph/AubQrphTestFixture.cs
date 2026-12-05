@@ -32,7 +32,7 @@ internal sealed class AubQrphTestFixture : IDisposable
             PlatformVerificationKeySpkiSha256 = Convert.ToHexString(SHA256.HashData(PlatformKey.ExportSubjectPublicKeyInfo())),
             NotificationUrl = "https://webpay.test/v1/provider/aub/qrph/notifications",
             MerchantCreateIp = "127.0.0.1",
-            ProviderProductCode = "AUB_QRPH_DEV",
+            ProviderProductCode = "AUB_QRPH",
             TimeoutSeconds = 5,
             QrExpiryMinutes = 15
         };

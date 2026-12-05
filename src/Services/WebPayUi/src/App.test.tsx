@@ -132,7 +132,7 @@ const aubHandoffRejected = {
   currency: "PHP",
   selectedProviderCode: "AUB",
   fallbackProviderCode: "PAYMONGO",
-  providerProduct: "AUB_QRPH_DEV"
+  providerProduct: "AUB_QRPH"
 };
 
 function stubWebPayFetch(options?: {

@@ -85,7 +85,7 @@ public sealed class CreateOrReusePaymentAttemptDbRoutineGatewayTests
                 result.PaymentAttemptId);
 
             persisted.Should().NotBeNull();
-            persisted!.PaymentProviderCode.Should().Be("AUB_QRPH_DEV");
+            persisted!.PaymentProviderCode.Should().Be("AUB_QRPH");
             (await PaymentRoutineTestHelper.CountPaymentAttemptsForParkingSessionAsync(
                 GetConnectionString(),
                 context.ParkingSessionId)).Should().Be(1);
@@ -159,6 +159,70 @@ public sealed class CreateOrReusePaymentAttemptDbRoutineGatewayTests
             {
                 countAttempts.Parameters.AddWithValue("parking_session_id", context.ParkingSessionId);
                 Convert.ToInt32(await countAttempts.ExecuteScalarAsync()).Should().Be(0);
+            }
+
+            await transaction.RollbackAsync();
+        }
+        finally
+        {
+            await PaymentTestDataHelper.CleanupAsync(GetConnectionString(), context);
+        }
+    }
+
+    /// <summary>
+    /// Verifies that an environment-suffixed legacy rail is not selected by the canonical AUB_QRPH request.
+    /// </summary>
+    [Fact]
+    public async Task CreateOrReusePaymentAttemptRoutine_when_only_legacy_aub_rail_exists_returns_payment_rail_not_found()
+    {
+        var context = PaymentTestContext.Create(
+            nameof(CreateOrReusePaymentAttemptRoutine_when_only_legacy_aub_rail_exists_returns_payment_rail_not_found));
+
+        await PaymentTestDataHelper.ResetAndSeedAsync(
+            GetConnectionString(),
+            context,
+            "Seed data for legacy AUB QRPh rail rejection tests");
+
+        try
+        {
+            await using var connection = new NpgsqlConnection(GetConnectionString());
+            await connection.OpenAsync();
+            await using var transaction = await connection.BeginTransactionAsync();
+
+            await using (var renameAub = new NpgsqlCommand(
+                "UPDATE payments.payment_rails SET rail_code = 'AUB_QRPH_DEV' WHERE rail_code = 'AUB_QRPH';",
+                connection,
+                transaction))
+            {
+                (await renameAub.ExecuteNonQueryAsync()).Should().Be(1);
+            }
+
+            await using var command = new NpgsqlCommand(
+                """
+                SELECT payment_attempt_id, outcome_code, failure_code
+                FROM core.create_or_reuse_payment_attempt(
+                    @parking_session_id,
+                    @tariff_snapshot_id,
+                    'AUB_QRPH',
+                    @idempotency_key,
+                    'integration-test',
+                    @correlation_id,
+                    @requested_at);
+                """,
+                connection,
+                transaction);
+            command.Parameters.AddWithValue("parking_session_id", context.ParkingSessionId);
+            command.Parameters.AddWithValue("tariff_snapshot_id", context.TariffSnapshotId);
+            command.Parameters.AddWithValue("idempotency_key", $"itest-idem-aub-legacy-{Guid.NewGuid():N}");
+            command.Parameters.AddWithValue("correlation_id", context.CorrelationId);
+            command.Parameters.AddWithValue("requested_at", DateTimeOffset.UtcNow);
+
+            await using (var reader = await command.ExecuteReaderAsync())
+            {
+                (await reader.ReadAsync()).Should().BeTrue();
+                reader.IsDBNull(reader.GetOrdinal("payment_attempt_id")).Should().BeTrue();
+                reader.GetString(reader.GetOrdinal("outcome_code")).Should().Be("PAYMENT_RAIL_NOT_FOUND");
+                reader.GetString(reader.GetOrdinal("failure_code")).Should().Be("PAYMENT_RAIL_NOT_FOUND");
             }
 
             await transaction.RollbackAsync();

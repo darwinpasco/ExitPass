@@ -59,6 +59,8 @@ public sealed class VendorParkingResolutionContractTests
             EntryTime = new DateTimeOffset(2026, 5, 19, 2, 1, 0, TimeSpan.FromHours(8)),
             CurrentFeeCalculationTime = new DateTimeOffset(2026, 5, 19, 8, 0, 0, TimeSpan.FromHours(8)),
             NetPayableMinorUnits = 10000,
+            GrossAmountMinorUnits = 12500,
+            CouponDiscountAmountMinorUnits = 0,
             Currency = "PHP",
             TariffExpiresAt = new DateTimeOffset(2026, 5, 19, 15, 59, 59, TimeSpan.Zero),
             FeeValidUntil = new DateTimeOffset(2026, 5, 19, 15, 59, 59, TimeSpan.Zero),
@@ -97,6 +99,8 @@ public sealed class VendorParkingResolutionContractTests
         root.TryGetProperty("entryTime", out _).Should().BeTrue();
         root.TryGetProperty("currentFeeCalculationTime", out _).Should().BeTrue();
         root.TryGetProperty("netPayableMinorUnits", out _).Should().BeTrue();
+        root.GetProperty("grossAmountMinorUnits").GetInt64().Should().Be(12500);
+        root.GetProperty("couponDiscountAmountMinorUnits").GetInt64().Should().Be(0);
         root.TryGetProperty("currency", out _).Should().BeTrue();
         root.TryGetProperty("tariffExpiresAt", out _).Should().BeTrue();
         root.TryGetProperty("feeValidUntil", out _).Should().BeTrue();

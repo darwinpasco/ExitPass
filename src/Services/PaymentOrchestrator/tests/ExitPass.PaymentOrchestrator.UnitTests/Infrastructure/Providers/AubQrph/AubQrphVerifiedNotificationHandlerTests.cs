@@ -229,7 +229,7 @@ public sealed class AubQrphVerifiedNotificationHandlerTests
         Guid.Parse("10000000-0000-0000-0000-000000000010"),
         PaymentAttemptId,
         "AUB",
-        "AUB_QRPH_DEV",
+        "AUB_QRPH",
         "1234567890123456",
         null,
         "PENDING",

@@ -450,8 +450,7 @@ public sealed class CreateOrReusePaymentAttemptHandler : ICreateOrReusePaymentAt
 
         if (provider.Equals(PaymentProvider.AubQrPh) &&
             string.Equals(replayRecord.ProviderCode, "AUB", StringComparison.OrdinalIgnoreCase) &&
-            (string.Equals(replayRecord.RailCode, "AUB_QRPH", StringComparison.OrdinalIgnoreCase) ||
-             StartsWithIgnoreCase(replayRecord.RailCode, "AUB_QRPH_")))
+            string.Equals(replayRecord.RailCode, "AUB_QRPH", StringComparison.OrdinalIgnoreCase))
         {
             return true;
         }

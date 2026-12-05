@@ -1066,6 +1066,12 @@ public sealed class WebPayPaymentIntentHandler
         WebPayPaymentIntentRequest request)
     {
         return original.ParkingSessionId == refreshed.ParkingSessionId &&
+            original.GrossAmountMinorUnits.HasValue &&
+            refreshed.GrossAmountMinorUnits.HasValue &&
+            original.GrossAmountMinorUnits == refreshed.GrossAmountMinorUnits &&
+            original.CouponDiscountAmountMinorUnits.HasValue &&
+            refreshed.CouponDiscountAmountMinorUnits.HasValue &&
+            original.CouponDiscountAmountMinorUnits == refreshed.CouponDiscountAmountMinorUnits &&
             original.NetPayableMinorUnits == refreshed.NetPayableMinorUnits &&
             string.Equals(original.Currency, refreshed.Currency, StringComparison.OrdinalIgnoreCase) &&
             original.SiteGroupId == refreshed.SiteGroupId &&
@@ -1118,7 +1124,7 @@ public sealed class WebPayPaymentIntentHandler
             original.StatutoryDiscountAmountMinorUnits == refreshed.StatutoryDiscountAmountMinorUnits &&
             original.StatutoryDiscountFinalPayableMinorUnits == refreshed.StatutoryDiscountFinalPayableMinorUnits &&
             original.StatutoryDiscountDecisionTimestamp == refreshed.StatutoryDiscountDecisionTimestamp &&
-            (original.TariffSnapshotId != refreshed.TariffSnapshotId ||
+            (original.TariffSnapshotId == refreshed.TariffSnapshotId ||
              original.OriginalTariffSnapshotId == refreshed.OriginalTariffSnapshotId);
     }
 

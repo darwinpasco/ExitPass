@@ -185,6 +185,8 @@ public sealed class CentralPmsWebPayClientTests
                 plateNumber = "ABC 1234",
                 ticketReference = "TICKET-TEST-023",
                 netPayableMinorUnits = 12500,
+                grossAmountMinorUnits = 16071,
+                couponDiscountAmountMinorUnits = 0,
                 currency = "PHP",
                 tariffExpiresAt = "2026-05-18T13:15:00+08:00",
                 feeValidUntil = "2026-05-18T13:15:00+08:00",
@@ -234,6 +236,8 @@ public sealed class CentralPmsWebPayClientTests
         Assert.Equal("TICKET-TEST-023", result.Value.TicketReference);
         Assert.Equal("ABC 1234", result.Value.PlateNumber);
         Assert.Equal("Weekend Rate", result.Value.TariffName);
+        Assert.Equal(16071, result.Value.GrossAmountMinorUnits);
+        Assert.Equal(0, result.Value.CouponDiscountAmountMinorUnits);
         Assert.Equal("PaymentRequired", result.Value.ParkingStatus);
         Assert.Equal("Not Started", result.Value.PaymentStatus);
         Assert.True(result.Value.CustomerInformationSubmitted);

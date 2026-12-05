@@ -44,6 +44,8 @@ namespace ExitPass.PaymentOrchestrator.Application.Abstractions.Integrations;
 /// <param name="StatutoryDiscountAmountMinorUnits">Approved statutory discount amount in minor units.</param>
 /// <param name="StatutoryDiscountFinalPayableMinorUnits">Final payable amount after statutory discount.</param>
 /// <param name="StatutoryDiscountDecisionTimestamp">Canonical statutory decision timestamp.</param>
+/// <param name="GrossAmountMinorUnits">Gross tariff amount before coupon and statutory adjustments.</param>
+/// <param name="CouponDiscountAmountMinorUnits">Coupon discount included in the resolved payable basis.</param>
 public sealed record CentralPmsResolvedParking(
     Guid? ParkingSessionId,
     Guid? TariffSnapshotId,
@@ -89,4 +91,6 @@ public sealed record CentralPmsResolvedParking(
     string? StatutoryDiscountEntitlementType = null,
     long? StatutoryDiscountAmountMinorUnits = null,
     long? StatutoryDiscountFinalPayableMinorUnits = null,
-    DateTimeOffset? StatutoryDiscountDecisionTimestamp = null);
+    DateTimeOffset? StatutoryDiscountDecisionTimestamp = null,
+    long? GrossAmountMinorUnits = null,
+    long? CouponDiscountAmountMinorUnits = null);

@@ -267,6 +267,7 @@ BEGIN
       AND (
              (
                     upper(btrim(p_payment_provider_code)) = 'AUB_QRPH'
+                AND pr.rail_code = 'AUB_QRPH'
                 AND pr.provider_code = 'AUB'
                 AND pr.rail_type = 'QRPH'
              )

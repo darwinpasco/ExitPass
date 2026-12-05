@@ -61,7 +61,7 @@ public sealed class InitiateProviderPaymentHandlerTests
             fixture.Codec,
             fixture.SignatureService);
         var registry = Substitute.For<IPaymentProviderRegistry>();
-        registry.GetRequired("AUB", "AUB_QRPH_DEV").Returns(adapter);
+        registry.GetRequired("AUB", "AUB_QRPH").Returns(adapter);
         var repository = new InMemoryProviderSessionRepository();
         var initiate = new InitiateProviderPaymentHandler(
             NullLogger<InitiateProviderPaymentHandler>.Instance,
@@ -71,7 +71,7 @@ public sealed class InitiateProviderPaymentHandlerTests
         var request = new InitiateProviderPaymentRequest(
             StablePaymentAttemptId,
             "AUB",
-            "AUB_QRPH_DEV",
+            "AUB_QRPH",
             "QRPH",
             5000,
             "PHP",

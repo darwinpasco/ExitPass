@@ -19,7 +19,7 @@ public sealed class AubQrphPaymentAdapterTests
 
         var result = await adapter.CreatePaymentSessionAsync(CreateCommand(), CancellationToken.None);
 
-        Assert.Equal("AUB_QRPH_DEV", adapter.ProviderProduct);
+        Assert.Equal("AUB_QRPH", adapter.ProviderProduct);
         Assert.Equal("1234567890123456", result.ProviderSessionId);
         Assert.Null(result.ProviderReference);
         Assert.Equal("PENDING_PROVIDER", result.SessionStatus);

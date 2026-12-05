@@ -30,7 +30,7 @@ public static class ProviderProductCode
     public const string AubCardCashier = "AUB_CARD_CASHIER";
 
     /// <summary>
-    /// AUB merchant-presented QRPh product and canonical development payment-rail code.
+    /// AUB merchant-presented QRPh product and canonical payment-rail code for every environment.
     /// </summary>
-    public const string AubQrPh = "AUB_QRPH_DEV";
+    public const string AubQrPh = "AUB_QRPH";
 }

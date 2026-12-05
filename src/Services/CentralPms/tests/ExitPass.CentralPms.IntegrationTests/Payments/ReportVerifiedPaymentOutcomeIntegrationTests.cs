@@ -447,7 +447,7 @@ public sealed class ReportVerifiedPaymentOutcomeIntegrationTests
                 ConnectionString,
                 body.PaymentConfirmationId);
             Assert.NotNull(persistedAttempt);
-            Assert.Equal("AUB_QRPH_DEV", persistedAttempt!.PaymentProviderCode);
+            Assert.Equal("AUB_QRPH", persistedAttempt!.PaymentProviderCode);
             Assert.Equal("CONFIRMED", persistedAttempt.AttemptStatus);
             Assert.Equal(1, confirmationCount);
             Assert.NotNull(persistedConfirmation);
