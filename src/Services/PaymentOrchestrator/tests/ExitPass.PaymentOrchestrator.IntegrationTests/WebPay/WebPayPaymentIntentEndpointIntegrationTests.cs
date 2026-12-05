@@ -1289,7 +1289,8 @@ public sealed class WebPayPaymentIntentEndpointIntegrationTests
                 10000,
                 "PHP",
                 "HIKCENTRAL",
-                Guid.Parse("33333333-3333-3333-3333-333333333333")));
+                Guid.Parse("33333333-3333-3333-3333-333333333333"),
+                EffectiveTariffSnapshotId: TariffSnapshotId));
 
         public CentralPmsWebPayResult<CentralPmsPaymentAttempt>? CreateAttemptResult { get; set; }
 

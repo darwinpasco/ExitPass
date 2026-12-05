@@ -1265,11 +1265,11 @@ public sealed class WebPayPaymentIntentHandler
         if (!terms.StatutoryDiscountApplied)
         {
             return !expectedDecisionCommandId.HasValue &&
+                terms.EffectiveTariffSnapshotId == terms.TariffSnapshotId &&
                 !terms.StatutoryDiscountValidationId.HasValue &&
                 !terms.StatutoryDiscountApplicationId.HasValue &&
                 !terms.StatutoryDiscountDecisionCommandId.HasValue &&
                 !terms.OriginalTariffSnapshotId.HasValue &&
-                !terms.EffectiveTariffSnapshotId.HasValue &&
                 !terms.AppliedTariffSnapshotId.HasValue &&
                 string.IsNullOrWhiteSpace(terms.PolicyResolutionBasis) &&
                 !terms.StatutoryDiscountPolicyReferenceId.HasValue &&
@@ -1308,7 +1308,8 @@ public sealed class WebPayPaymentIntentHandler
 
         if (!original.StatutoryDiscountApplied)
         {
-            return true;
+            return HasConsistentOrdinaryEffectiveSnapshot(original) &&
+                HasConsistentOrdinaryEffectiveSnapshot(refreshed);
         }
 
         return HasConsistentAppliedStatutorySnapshot(original) &&
@@ -1331,6 +1332,24 @@ public sealed class WebPayPaymentIntentHandler
             original.StatutoryDiscountDecisionTimestamp == refreshed.StatutoryDiscountDecisionTimestamp &&
             original.OriginalTariffSnapshotId == refreshed.OriginalTariffSnapshotId;
     }
+
+    private static bool HasConsistentOrdinaryEffectiveSnapshot(CentralPmsResolvedParking parking) =>
+        !parking.StatutoryDiscountApplied &&
+        parking.TariffSnapshotId is { } tariffSnapshotId &&
+        tariffSnapshotId != Guid.Empty &&
+        parking.EffectiveTariffSnapshotId == tariffSnapshotId &&
+        !parking.StatutoryDiscountValidationId.HasValue &&
+        !parking.StatutoryDiscountApplicationId.HasValue &&
+        !parking.StatutoryDiscountDecisionCommandId.HasValue &&
+        !parking.OriginalTariffSnapshotId.HasValue &&
+        !parking.AppliedTariffSnapshotId.HasValue &&
+        string.IsNullOrWhiteSpace(parking.PolicyResolutionBasis) &&
+        !parking.StatutoryDiscountPolicyReferenceId.HasValue &&
+        string.IsNullOrWhiteSpace(parking.BenefitType) &&
+        string.IsNullOrWhiteSpace(parking.StatutoryDiscountEntitlementType) &&
+        !parking.StatutoryDiscountAmountMinorUnits.HasValue &&
+        !parking.StatutoryDiscountFinalPayableMinorUnits.HasValue &&
+        !parking.StatutoryDiscountDecisionTimestamp.HasValue;
 
     private static bool HasConsistentAppliedStatutorySnapshot(CentralPmsResolvedParking parking) =>
         parking.StatutoryDiscountApplied &&

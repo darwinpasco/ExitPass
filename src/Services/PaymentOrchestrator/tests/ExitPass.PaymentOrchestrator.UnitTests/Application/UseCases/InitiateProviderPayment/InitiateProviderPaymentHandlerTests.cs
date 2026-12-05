@@ -116,7 +116,7 @@ public sealed class InitiateProviderPaymentHandlerTests
                 StatutoryDiscountApplicationId: null,
                 StatutoryDiscountDecisionCommandId: null,
                 OriginalTariffSnapshotId: null,
-                EffectiveTariffSnapshotId: null,
+                EffectiveTariffSnapshotId: Guid.Parse("dddddddd-0000-0000-0000-000000000001"),
                 AppliedTariffSnapshotId: null,
                 PolicyResolutionBasis: null,
                 StatutoryDiscountPolicyReferenceId: null,
@@ -139,6 +139,9 @@ public sealed class InitiateProviderPaymentHandlerTests
             Assert.Equal(0, commercialTerms.GetProperty("CouponDiscountAmountMinorUnits").GetInt64());
             Assert.Equal(5000, commercialTerms.GetProperty("NetPayableMinorUnits").GetInt64());
             Assert.Equal("PHP", commercialTerms.GetProperty("Currency").GetString());
+            Assert.Equal(
+                Guid.Parse("dddddddd-0000-0000-0000-000000000001"),
+                commercialTerms.GetProperty("EffectiveTariffSnapshotId").GetGuid());
         }
         Assert.DoesNotContain("OriginalCommercialTerms", transport.RequestBodies[0], StringComparison.Ordinal);
 
