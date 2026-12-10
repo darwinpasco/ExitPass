@@ -81,7 +81,7 @@ const successResponse = {
   paymentReference: "PAYMONGO-R35-CUSTOMER-REFERENCE",
   paymentTime: "2026-05-18T12:56:30+08:00",
   exitAuthorizationStatus: "ISSUED",
-  exitAuthorizationExpiresAt: "2026-05-18T13:20:00+08:00",
+  exitAuthorizationExpiresAt: "2099-05-18T13:20:00+08:00",
   selectedProviderCode: "PAYMONGO",
   fallbackProviderCode: null,
   routingReason: "PRIMARY_PROVIDER",
@@ -631,6 +631,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  vi.useRealTimers();
   vi.restoreAllMocks();
   vi.unstubAllEnvs();
   localStorage.clear();
@@ -3362,21 +3363,21 @@ describe("ExitPass WebPay UI", () => {
       replacementAllowed: false
     };
     const fetchMock = stubWebPayFetch({
-      resolvePayloads: [
+      resolvePayload: {
+        ...successResponse,
+        exitAuthorizationStatus: null,
+        exitAuthorizationExpiresAt: null
+      },
+      intentPayload,
+      paymentStatusPayloads: [
+        pendingStatus,
+        paidStatus,
         {
-          ...successResponse,
-          exitAuthorizationStatus: null,
-          exitAuthorizationExpiresAt: null
-        },
-        {
-          ...successResponse,
-          paymentStatus: "Paid",
+          ...paidStatus,
           exitAuthorizationStatus: "ISSUED",
-          exitAuthorizationExpiresAt: "2026-05-18T13:20:00+08:00"
+          exitAuthorizationExpiresAt: "2099-05-18T13:20:00+08:00"
         }
       ],
-      intentPayload,
-      paymentStatusPayloads: [pendingStatus, paidStatus],
       receiptResponses: [
         {
           ok: false,
@@ -3412,8 +3413,8 @@ describe("ExitPass WebPay UI", () => {
     expect(await screen.findByLabelText("Printable Sales Invoice")).toHaveTextContent("SI-20260523-000001");
     expect(await screen.findByRole("heading", { name: /^exit qr code$/i })).toBeInTheDocument();
     expect(routeCalls(fetchMock, "/receipt-presentation")).toHaveLength(2);
-    expect(routeCalls(fetchMock, "/v1/webpay/parking-session")).toHaveLength(2);
-    expect(routeCalls(fetchMock, "/status")).toHaveLength(statusRequestCount);
+    expect(routeCalls(fetchMock, "/v1/webpay/parking-session")).toHaveLength(1);
+    expect(routeCalls(fetchMock, "/status")).toHaveLength(statusRequestCount + 1);
     expect(routeCalls(fetchMock, "/v1/webpay/payment-intents")).toHaveLength(1);
     const receiptHeaders = (routeCalls(fetchMock, "/receipt-presentation")[1][1] as RequestInit).headers as Record<string, string>;
     expect(receiptHeaders["X-Correlation-Id"]).toBe(paymentIntentCorrelationId);
@@ -4441,7 +4442,7 @@ describe("ExitPass WebPay UI", () => {
           status: "ISSUED",
           message: "Proceed to the exit lane and present your ticket.",
           laneName: "Main Exit",
-          exitBy: "2026-05-23T13:15:00+08:00"
+          exitBy: "2099-05-23T13:15:00+08:00"
         },
         providerRawPayload: {
           secret: "do-not-render"
@@ -4462,15 +4463,34 @@ describe("ExitPass WebPay UI", () => {
     expect(screen.queryByText(/do-not-render/i)).not.toBeInTheDocument();
   });
 
-  it("WebPayReturnPage_WhenConfirmedWithoutExitAuthorization_RendersPreparingState", async () => {
-    const fetchMock = stubWebPayFetch({
+  it("WebPayReturnPage_WhenIssuedExitAuthorizationIsExpired_FailsClosedWithoutExitQr", async () => {
+    stubWebPayFetch({
       paymentStatusPayload: {
         ...successResponse,
         paymentStatus: "Paid",
-        exitInstruction: null,
-        exitAuthorizationStatus: null
-      },
-      resolvePayload: {
+        exitInstruction: {
+          status: "ISSUED",
+          exitBy: "2000-01-01T00:00:00+08:00"
+        },
+        exitAuthorizationStatus: "ISSUED",
+        exitAuthorizationExpiresAt: "2000-01-01T00:00:00+08:00"
+      }
+    });
+    window.history.pushState({}, "", "/webpay/payment-return?paymentAttemptId=44444444-4444-4444-4444-444444444444");
+
+    render(<App />);
+
+    expect(await screen.findByText("Exit authorization expired")).toBeInTheDocument();
+    expect(screen.queryByText("Proceed to exit")).not.toBeInTheDocument();
+    expect(screen.queryByRole("heading", { name: /^exit qr code$/i })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /refresh completion status/i })).toBeInTheDocument();
+  });
+
+  it("WebPayReturnPage_WhenIssuedExitAuthorizationExpiresWhileOpen_RemovesExitQrWithoutNetworkActivity", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-05-18T05:19:00.000Z"));
+    const fetchMock = stubWebPayFetch({
+      paymentStatusPayload: {
         ...successResponse,
         paymentStatus: "Paid",
         exitInstruction: {
@@ -4480,6 +4500,52 @@ describe("ExitPass WebPay UI", () => {
         exitAuthorizationStatus: "ISSUED",
         exitAuthorizationExpiresAt: "2026-05-18T13:20:00+08:00"
       }
+    });
+    window.history.pushState({}, "", "/webpay/payment-return?paymentAttemptId=44444444-4444-4444-4444-444444444444");
+
+    render(<App />);
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(screen.getByText("Proceed to exit")).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: /^exit qr code$/i })).toBeInTheDocument();
+    const statusRequestCount = routeCalls(fetchMock, "/status").length;
+    const paymentIntentRequestCount = routeCalls(fetchMock, "/v1/webpay/payment-intents").length;
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(60_001);
+    });
+
+    expect(screen.getByText("Exit authorization expired")).toBeInTheDocument();
+    expect(screen.queryByText("Proceed to exit")).not.toBeInTheDocument();
+    expect(screen.queryByRole("heading", { name: /^exit qr code$/i })).not.toBeInTheDocument();
+    expect(routeCalls(fetchMock, "/status")).toHaveLength(statusRequestCount);
+    expect(routeCalls(fetchMock, "/v1/webpay/payment-intents")).toHaveLength(paymentIntentRequestCount);
+  });
+
+  it("WebPayReturnPage_WhenConfirmedWithoutExitAuthorization_RendersPreparingState", async () => {
+    const fetchMock = stubWebPayFetch({
+      paymentStatusPayloads: [
+        {
+          ...successResponse,
+          paymentStatus: "Paid",
+          exitInstruction: null,
+          exitAuthorizationStatus: null,
+          exitAuthorizationExpiresAt: null
+        },
+        {
+          ...successResponse,
+          paymentStatus: "Paid",
+          exitInstruction: {
+            status: "ISSUED",
+            exitBy: "2099-05-18T13:20:00+08:00"
+          },
+          exitAuthorizationStatus: "ISSUED",
+          exitAuthorizationExpiresAt: "2099-05-18T13:20:00+08:00"
+        }
+      ]
     });
     window.history.pushState({}, "", "/webpay/payment-return?paymentAttemptId=44444444-4444-4444-4444-444444444444");
 
@@ -4496,25 +4562,27 @@ describe("ExitPass WebPay UI", () => {
 
     expect(await screen.findByText("Proceed to exit")).toBeInTheDocument();
     expect(await screen.findByRole("heading", { name: /^exit qr code$/i })).toBeInTheDocument();
-    expect(routeCalls(fetchMock, "/v1/webpay/parking-session")).toHaveLength(1);
-    expect(routeCalls(fetchMock, "/status")).toHaveLength(initialStatusRequests);
+    expect(routeCalls(fetchMock, "/v1/webpay/parking-session")).toHaveLength(0);
+    expect(routeCalls(fetchMock, "/status")).toHaveLength(initialStatusRequests + 1);
     expect(routeCalls(fetchMock, "/v1/webpay/payment-intents")).toHaveLength(0);
   });
 
   it("WebPayReturnPage_WhenFiscalIssuanceFails_KeepsPaymentConfirmedAndRecoversThroughCompletionRefresh", async () => {
     const fetchMock = stubWebPayFetch({
-      paymentStatusPayload: {
-        ...successResponse,
-        paymentStatus: "Paid",
-        exitAuthorizationStatus: null,
-        exitAuthorizationExpiresAt: null
-      },
-      resolvePayload: {
-        ...successResponse,
-        paymentStatus: "Paid",
-        exitAuthorizationStatus: "ISSUED",
-        exitAuthorizationExpiresAt: "2026-05-18T13:20:00+08:00"
-      },
+      paymentStatusPayloads: [
+        {
+          ...successResponse,
+          paymentStatus: "Paid",
+          exitAuthorizationStatus: null,
+          exitAuthorizationExpiresAt: null
+        },
+        {
+          ...successResponse,
+          paymentStatus: "Paid",
+          exitAuthorizationStatus: "ISSUED",
+          exitAuthorizationExpiresAt: "2099-05-18T13:20:00+08:00"
+        }
+      ],
       receiptResponses: [
         {
           ok: false,

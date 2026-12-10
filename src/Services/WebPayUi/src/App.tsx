@@ -2458,6 +2458,7 @@ function ConfirmedPaymentCompletion({
   const [receiptCorrelationId, setReceiptCorrelationId] = useState("");
   const [isRefreshingCompletion, setIsRefreshingCompletion] = useState(false);
   const [completionRefreshMessage, setCompletionRefreshMessage] = useState("");
+  const [exitAuthorizationExpiryRevision, setExitAuthorizationExpiryRevision] = useState(0);
   const receiptRequestGeneration = useRef(0);
   const completionRefreshGeneration = useRef(0);
 
@@ -2525,10 +2526,9 @@ function ConfirmedPaymentCompletion({
       return;
     }
 
-    const ticketReference = completionSummary.ticketReference?.trim();
-    const plateNumber = completionSummary.plateNumber?.trim();
-    if (!ticketReference && !plateNumber) {
-      setCompletionRefreshMessage("Completion status cannot be refreshed without the recorded ticket or plate reference.");
+    const normalizedPaymentAttemptId = paymentAttemptId.trim();
+    if (!normalizedPaymentAttemptId) {
+      setCompletionRefreshMessage("Completion status cannot be refreshed without the recorded payment reference.");
       return;
     }
 
@@ -2538,22 +2538,18 @@ function ConfirmedPaymentCompletion({
     setCompletionRefreshMessage("");
 
     try {
-      const refreshed = await resolveParkingSession({
-        ticketReference: ticketReference || undefined,
-        plateNumber: ticketReference ? undefined : plateNumber,
-        siteGroupId: completionSummary.siteGroupId ?? undefined,
-        siteId: completionSummary.siteId ?? undefined,
-        vendorSystemId: completionSummary.vendorSystemId ?? undefined,
-        correlationId: correlationId ?? completionSummary.correlationId
-      });
+      const refreshed = await retrievePaymentStatus(
+        normalizedPaymentAttemptId,
+        correlationId ?? completionSummary.correlationId,
+      );
       if (completionRefreshGeneration.current !== generation) {
         return;
       }
 
       if (
-        completionSummary.parkingSessionId &&
-        refreshed.parkingSessionId &&
-        completionSummary.parkingSessionId !== refreshed.parkingSessionId
+        !areSameCanonicalUuid(normalizedPaymentAttemptId, refreshed.paymentAttemptId) ||
+        (completionSummary.parkingSessionId &&
+          !areSameCanonicalUuid(completionSummary.parkingSessionId, refreshed.parkingSessionId))
       ) {
         setCompletionRefreshMessage("Completion status could not be matched safely. Contact parking support using the reference shown below.");
         return;
@@ -2584,7 +2580,36 @@ function ConfirmedPaymentCompletion({
   };
 
   const exitAuthorizationStatus = completionSummary.exitInstruction?.status ?? completionSummary.exitAuthorizationStatus;
-  const exitAuthorizationAvailable = isExitAuthorizationAvailable(exitAuthorizationStatus);
+  const exitAuthorizationExpiresAt =
+    completionSummary.exitInstruction?.exitBy ??
+    completionSummary.exitBy ??
+    completionSummary.exitInstruction?.expiresAt ??
+    completionSummary.exitAuthorizationExpiresAt;
+
+  useEffect(() => {
+    if (!hasIssuedExitAuthorizationStatus(exitAuthorizationStatus) || !exitAuthorizationExpiresAt) {
+      return undefined;
+    }
+
+    const expiry = Date.parse(exitAuthorizationExpiresAt);
+    const remainingMilliseconds = expiry - Date.now();
+    if (!Number.isFinite(expiry) || remainingMilliseconds <= 0) {
+      return undefined;
+    }
+
+    const maximumTimerDelay = 2_147_483_647;
+    const timer = window.setTimeout(
+      () => setExitAuthorizationExpiryRevision((revision) => revision + 1),
+      Math.min(Math.ceil(remainingMilliseconds) + 1, maximumTimerDelay),
+    );
+
+    return () => window.clearTimeout(timer);
+  }, [exitAuthorizationExpiresAt, exitAuthorizationExpiryRevision, exitAuthorizationStatus]);
+
+  const exitAuthorizationAvailable = isExitAuthorizationAvailable(
+    exitAuthorizationStatus,
+    exitAuthorizationExpiresAt,
+  );
 
   return (
     <>
@@ -3275,7 +3300,8 @@ function ExitInstructionPanel({
   const instruction = summary.exitInstruction;
   const authorizationStatus = instruction?.status ?? summary.exitAuthorizationStatus;
   const exitBy = instruction?.exitBy ?? summary.exitBy ?? instruction?.expiresAt ?? summary.exitAuthorizationExpiresAt;
-  const hasExitAuthorization = isExitAuthorizationAvailable(authorizationStatus);
+  const hasExitAuthorization = isExitAuthorizationAvailable(authorizationStatus, exitBy);
+  const exitAuthorizationExpired = isExitAuthorizationExpired(authorizationStatus, exitBy);
   const manualExitRequired = authorizationStatus === "MANUAL_EXIT_REQUIRED";
 
   return (
@@ -3287,6 +3313,23 @@ function ExitInstructionPanel({
           {exitBy && <p className="exit-deadline">Exit by {formatTime(exitBy)}</p>}
           <p>Additional parking charges will apply if you do not exit by the expiry time.</p>
           <p>Do not close this page until you have exited the parking lot.</p>
+        </>
+      ) : exitAuthorizationExpired ? (
+        <>
+          <strong>Exit authorization expired</strong>
+          <p>Do not proceed to exit. Refresh completion status or contact parking support for assistance.</p>
+          {refreshMessage && <p className="inline-error" role="alert">{refreshMessage}</p>}
+          {onRefresh && (
+            <button
+              type="button"
+              className="secondary-button"
+              disabled={isRefreshing}
+              onClick={onRefresh}
+            >
+              {isRefreshing ? "Refreshing completion status..." : "Refresh completion status"}
+            </button>
+          )}
+          <CustomerSupportReference value={correlationId ?? summary.correlationId} compact />
         </>
       ) : manualExitRequired ? (
         <>
@@ -3970,13 +4013,54 @@ function getPaymentHandoffStatusLabel(status?: string | null): string {
   }
 }
 
-function isExitAuthorizationAvailable(status?: string | null): boolean {
+function hasIssuedExitAuthorizationStatus(status?: string | null): boolean {
   if (!status) {
     return false;
   }
 
   const normalized = status.trim().toUpperCase();
   return normalized === "ISSUED" || normalized === "ACTIVE" || normalized === "AUTHORIZED";
+}
+
+function isExitAuthorizationAvailable(
+  status: string | null | undefined,
+  expiresAt: string | null | undefined,
+): boolean {
+  if (!hasIssuedExitAuthorizationStatus(status) || !expiresAt) {
+    return false;
+  }
+
+  const expiry = Date.parse(expiresAt);
+  return Number.isFinite(expiry) && expiry > Date.now();
+}
+
+function isExitAuthorizationExpired(
+  status: string | null | undefined,
+  expiresAt: string | null | undefined,
+): boolean {
+  if (!hasIssuedExitAuthorizationStatus(status) || !expiresAt) {
+    return false;
+  }
+
+  const expiry = Date.parse(expiresAt);
+  return Number.isFinite(expiry) && expiry <= Date.now();
+}
+
+function areSameCanonicalUuid(
+  expected: string | null | undefined,
+  actual: string | null | undefined,
+): boolean {
+  const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+  const normalizedExpected = expected?.trim();
+  const normalizedActual = actual?.trim();
+
+  return Boolean(
+    normalizedExpected &&
+    normalizedActual &&
+    uuidPattern.test(normalizedExpected) &&
+    uuidPattern.test(normalizedActual) &&
+    normalizedExpected.toLowerCase() === normalizedActual.toLowerCase(),
+  );
 }
 
 function classifyReceiptPresentationError(error: ReceiptPresentationError): ReceiptPresentationStatus {
