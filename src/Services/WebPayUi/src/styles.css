@@ -952,6 +952,15 @@ summary:focus-visible {
   background: #ffffff;
 }
 
+.completion-navigation-target {
+  scroll-margin-top: calc(24px + env(safe-area-inset-top));
+}
+
+.completion-navigation-target:focus {
+  outline: 3px solid rgba(23, 105, 210, 0.42);
+  outline-offset: 4px;
+}
+
 .payment-confirmation-panel h2,
 .sales-invoice-panel h2,
 .exit-instruction-panel h2,

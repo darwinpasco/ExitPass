@@ -13,6 +13,7 @@ import {
 import { redirectToProviderCheckout } from "./providerCheckout";
 import { uploadEvidenceForNewStatutoryRequest, validateStatutoryEvidenceFile } from "./statutoryEvidence";
 import { formatCustomerSupportReference } from "./customerSafeReference";
+import { useCompletionSectionNavigation } from "./completionSectionNavigation";
 import {
   emptyInvoiceCustomerInformation,
   invoiceCustomerInformationLimits,
@@ -2152,6 +2153,13 @@ function StatutoryDiscountRequestPanel({
   const availabilityCopy = getStatutoryAvailabilityCopy(availabilityState);
   const requiresResidencyConfirmation = availabilityState.availability?.residencyRequirement?.toUpperCase() === "RESIDENT_ONLY";
   const zeroPayableCompletion = Boolean(decision && isZeroPayableStatutoryDecision(decision));
+  const zeroPayableApplicationId = decision?.statutoryDiscountPayableBasisApplicationCommandId?.trim();
+  const zeroPayableCompletionIdentity = zeroPayableCompletion && decision && zeroPayableApplicationId
+    ? `zero-payable:${decision.parkingSessionId.trim()}:${zeroPayableApplicationId}`
+    : null;
+  const zeroPayableCompletionTargetRef = useCompletionSectionNavigation<HTMLDivElement>(
+    zeroPayableCompletionIdentity
+  );
 
   return (
     <section className="statutory-discount-panel" aria-labelledby="statutory-discount-heading">
@@ -2311,9 +2319,14 @@ function StatutoryDiscountRequestPanel({
           )}
 
           {zeroPayableCompletion && (
-            <div className="statutory-completion" aria-label="Statutory completion">
+            <div
+              ref={zeroPayableCompletionTargetRef}
+              className="statutory-completion completion-navigation-target"
+              aria-label="Statutory completion"
+              tabIndex={-1}
+            >
               <strong>{isTerminalStatutoryDecision(decision) && decision.exitAuthorization ? "Transaction complete" : "Full parking discount applied"}</strong>
-              <p>Amount due: PHP 0.00. No payment is required.</p>
+              <p>Amount due: PHP 0.00. No payment required.</p>
               {decision.zeroPayableFiscalCompletion?.fiscalPrerequisiteSatisfied && decision.zeroPayableFiscalCompletion.fiscalDocumentNumber ? (
                 <p>Sales Invoice issued. SI No: <strong>{decision.zeroPayableFiscalCompletion.fiscalDocumentNumber}</strong></p>
               ) : (
@@ -2473,6 +2486,18 @@ function ConfirmedPaymentCompletion({
   const [exitAuthorizationExpiryRevision, setExitAuthorizationExpiryRevision] = useState(0);
   const receiptRequestGeneration = useRef(0);
   const completionRefreshGeneration = useRef(0);
+  const normalizedPaymentAttemptId = paymentAttemptId.trim();
+  const summaryPaymentAttemptId = "paymentAttemptId" in summary &&
+    typeof summary.paymentAttemptId === "string"
+    ? summary.paymentAttemptId
+    : null;
+  const hasMatchingAuthoritativePaymentIdentity = areSameCanonicalUuid(
+    normalizedPaymentAttemptId,
+    summaryPaymentAttemptId
+  );
+  const completionNavigationTargetRef = useCompletionSectionNavigation<HTMLHeadingElement>(
+    hasMatchingAuthoritativePaymentIdentity ? `payment:${normalizedPaymentAttemptId}` : null
+  );
   const completionIdentity = useMemo(() => ({
     paymentAttemptId,
     parkingSessionId: summary.parkingSessionId
@@ -2524,10 +2549,6 @@ function ConfirmedPaymentCompletion({
   }
 
   useEffect(() => {
-    const summaryPaymentAttemptId = "paymentAttemptId" in summary &&
-      typeof summary.paymentAttemptId === "string"
-      ? summary.paymentAttemptId
-      : null;
     const matchesPaymentAttempt = !summaryPaymentAttemptId || areSameCanonicalUuid(
       completionIdentity.paymentAttemptId,
       summaryPaymentAttemptId,
@@ -2668,6 +2689,7 @@ function ConfirmedPaymentCompletion({
         isRefreshingCompletion={isRefreshingCompletion}
         completionRefreshMessage={completionRefreshMessage}
         completionCorrelationId={correlationId ?? completionSummary.correlationId}
+        completionNavigationTargetRef={completionNavigationTargetRef}
       />
       <SalesInvoicePresentationPanel
         receipt={receipt}
@@ -2705,6 +2727,13 @@ function WebPayReturnPage({ mode }: { mode: ReturnPageMode }) {
 
     try {
       const response = await retrievePaymentStatus(paymentAttemptId, returnCorrelationId ?? undefined);
+      if (!areSameCanonicalUuid(paymentAttemptId, response.paymentAttemptId)) {
+        setSummary(null);
+        setStatus("error");
+        setError("Payment status could not be matched safely. Please return to the original transaction or contact parking support.");
+        return;
+      }
+
       setSummary(response);
       setStatus("loaded");
     } catch (apiError) {
@@ -2991,7 +3020,8 @@ function PaymentStatusPanel({
   onRefreshCompletion,
   isRefreshingCompletion = false,
   completionRefreshMessage = "",
-  completionCorrelationId
+  completionCorrelationId,
+  completionNavigationTargetRef
 }: {
   summary: ParkingSessionResolveResponse;
   statusKind: PaymentStatusKind;
@@ -2999,6 +3029,7 @@ function PaymentStatusPanel({
   isRefreshingCompletion?: boolean;
   completionRefreshMessage?: string;
   completionCorrelationId?: string | null;
+  completionNavigationTargetRef?: RefObject<HTMLHeadingElement | null>;
 }) {
   const [paymentReferenceCopyState, setPaymentReferenceCopyState] = useState<"idle" | "copied" | "failed">("idle");
   const paymentReferenceCopyResetTimer = useRef<number | null>(null);
@@ -3043,7 +3074,14 @@ function PaymentStatusPanel({
     return (
       <>
         <section className="payment-confirmation-panel" aria-labelledby="payment-confirmation-heading">
-          <h2 id="payment-confirmation-heading">Payment Confirmation</h2>
+          <h2
+            ref={completionNavigationTargetRef}
+            id="payment-confirmation-heading"
+            className="completion-navigation-target"
+            tabIndex={completionNavigationTargetRef ? -1 : undefined}
+          >
+            Payment Confirmation
+          </h2>
           <div className="payment-reference">
             <span>Payment reference number:</span>
             <div className="payment-reference-value">

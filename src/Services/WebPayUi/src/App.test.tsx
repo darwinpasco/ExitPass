@@ -50,6 +50,16 @@ vi.mock("./PhoneCameraCapture", () => ({
 const providerCheckoutMocks = vi.hoisted(() => ({ redirect: vi.fn() }));
 vi.mock("./providerCheckout", () => ({ redirectToProviderCheckout: providerCheckoutMocks.redirect }));
 
+const completionNavigationMocks = vi.hoisted(() => ({
+  scrollIntoView: vi.fn(),
+  matchMedia: vi.fn()
+}));
+const originalScrollIntoViewDescriptor = Object.getOwnPropertyDescriptor(
+  HTMLElement.prototype,
+  "scrollIntoView"
+);
+const originalInnerWidth = window.innerWidth;
+
 vi.mock("@zxing/browser", () => ({
   BrowserQRCodeReader: vi.fn().mockImplementation(() => ({
     decodeFromVideoDevice: vi.fn().mockRejectedValue(new DOMException("Denied", "NotAllowedError"))
@@ -625,6 +635,24 @@ beforeEach(() => {
   cameraCaptureMocks.createPhoto.mockReset();
   cameraCaptureMocks.createPhoto.mockImplementation(() => new File(["jpeg-bytes"], "id.jpg", { type: "image/jpeg" }));
   providerCheckoutMocks.redirect.mockReset();
+  completionNavigationMocks.scrollIntoView.mockReset();
+  completionNavigationMocks.matchMedia.mockReset();
+  completionNavigationMocks.matchMedia.mockImplementation((query: string) => ({
+    matches: false,
+    media: query,
+    onchange: null,
+    addListener: vi.fn(),
+    removeListener: vi.fn(),
+    addEventListener: vi.fn(),
+    removeEventListener: vi.fn(),
+    dispatchEvent: vi.fn()
+  }));
+  vi.stubGlobal("matchMedia", completionNavigationMocks.matchMedia);
+  Object.defineProperty(HTMLElement.prototype, "scrollIntoView", {
+    configurable: true,
+    writable: true,
+    value: completionNavigationMocks.scrollIntoView
+  });
   localStorage.clear();
   sessionStorage.clear();
 });
@@ -634,6 +662,13 @@ afterEach(() => {
   vi.useRealTimers();
   vi.restoreAllMocks();
   vi.unstubAllEnvs();
+  vi.unstubAllGlobals();
+  if (originalScrollIntoViewDescriptor) {
+    Object.defineProperty(HTMLElement.prototype, "scrollIntoView", originalScrollIntoViewDescriptor);
+  } else {
+    Reflect.deleteProperty(HTMLElement.prototype, "scrollIntoView");
+  }
+  Object.defineProperty(window, "innerWidth", { configurable: true, value: originalInnerWidth });
   localStorage.clear();
   sessionStorage.clear();
   window.history.pushState({}, "", "/");
@@ -1304,6 +1339,7 @@ describe("ExitPass WebPay UI", () => {
     expect(routeCalls(fetchMock, "/v1/webpay/parking-session")).toHaveLength(1);
     expect(routeCalls(fetchMock, "/v1/webpay/payment-intents")).toHaveLength(0);
     expect(fetchMock.mock.calls.map((call) => String(call[0]))).not.toContainEqual(expect.stringContaining("/v1/public/discounts/statutory/validate"));
+    expect(completionNavigationMocks.scrollIntoView).not.toHaveBeenCalled();
   });
 
   it("WebPay_WhenSessionResolved_AllowsSeniorCitizenRequestThroughPaymentOrchestratorOnly", async () => {
@@ -1612,6 +1648,46 @@ describe("ExitPass WebPay UI", () => {
     expect(screen.queryByRole("button", { name: /continue to payment/i })).not.toBeInTheDocument();
   });
 
+  it("WebPay_OnNarrowMobileViewport_NavigatesToTheAuthoritativeZeroPayableCompletionWithoutPayment", async () => {
+    Object.defineProperty(window, "innerWidth", { configurable: true, value: 390 });
+    completionNavigationMocks.matchMedia.mockImplementation((query: string) => ({
+      matches: query === "(prefers-reduced-motion: reduce)",
+      media: query,
+      onchange: null,
+      addListener: vi.fn(),
+      removeListener: vi.fn(),
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      dispatchEvent: vi.fn()
+    }));
+    const fetchMock = stubWebPayFetch({
+      statutoryRediscoveryPayload: statutoryPendingLifecycleRediscoveryResponse({
+        decisionStatus: "APPROVED",
+        payableBasisStatus: "READY",
+        lifecycleState: "APPLIED",
+        retryable: false
+      }),
+      statutoryReadPayload: zeroPayableStatutoryDecisionResponse()
+    });
+
+    render(<App />);
+    await userEvent.click(screen.getByRole("button", { name: "Plate" }));
+    await userEvent.type(screen.getByLabelText(/plate number/i), "ABC1234");
+    await userEvent.click(screen.getByRole("button", { name: /^continue$/i }));
+
+    const completion = await screen.findByLabelText("Statutory completion");
+    await waitFor(() => expect(document.activeElement).toBe(completion));
+    expect(completion).toHaveAttribute("tabindex", "-1");
+    expect(completion).toHaveTextContent("PHP 0.00");
+    expect(completion).toHaveTextContent("No payment required");
+    expect(completionNavigationMocks.scrollIntoView).toHaveBeenCalledTimes(1);
+    expect(completionNavigationMocks.scrollIntoView).toHaveBeenCalledWith({
+      behavior: "auto",
+      block: "start"
+    });
+    expect(routeCalls(fetchMock, "/v1/webpay/payment-intents")).toHaveLength(0);
+  });
+
   it.each([
     ["EXPIRED", "Exit authorization expired. Contact parking support before exiting."],
     ["CONSUMED", "Exit authorization has already been used."],
@@ -1644,6 +1720,7 @@ describe("ExitPass WebPay UI", () => {
     expect(await screen.findByText(expectedMessage)).toBeInTheDocument();
     expect(screen.queryByText("Exit authorization is being prepared.")).not.toBeInTheDocument();
     expect(screen.queryByText("Proceed to exit")).not.toBeInTheDocument();
+    expect(screen.queryByRole("heading", { name: /^exit qr code$/i })).not.toBeInTheDocument();
   });
 
   it("WebPay_WhenPendingLifecycleRediscoveryHasNoActiveLifecycle_DoesNotFabricatePendingState", async () => {
@@ -2195,6 +2272,9 @@ describe("ExitPass WebPay UI", () => {
     expect(screen.getAllByText("Total amount payable").some((label) => label.parentElement?.textContent?.includes("PHP 0.00"))).toBe(true);
     expect(routeCalls(fetchMock, "/v1/webpay/payment-intents")).toHaveLength(0);
     expect(fetchMock.mock.calls.filter((call) => String(call[0]).includes("/apply-payable-basis"))).toHaveLength(1);
+    const completion = screen.getByLabelText("Statutory completion");
+    await waitFor(() => expect(document.activeElement).toBe(completion));
+    expect(completionNavigationMocks.scrollIntoView).toHaveBeenCalledTimes(1);
   });
 
   it("WebPay_WhenApplicationConflictOrTerminalReturned_StopsSafelyAndKeepsPaymentDisabled", async () => {
@@ -3398,9 +3478,17 @@ describe("ExitPass WebPay UI", () => {
     await continueToPayment();
 
     expect(await screen.findByRole("heading", { name: /scan to pay with qrph/i })).toBeInTheDocument();
+    expect(completionNavigationMocks.scrollIntoView).not.toHaveBeenCalled();
     await userEvent.click(screen.getByRole("button", { name: /check status/i }));
 
-    expect(await screen.findByRole("heading", { name: /^payment confirmation$/i })).toBeInTheDocument();
+    const paymentConfirmationHeading = await screen.findByRole("heading", { name: /^payment confirmation$/i });
+    await waitFor(() => expect(document.activeElement).toBe(paymentConfirmationHeading));
+    expect(paymentConfirmationHeading).toHaveAttribute("tabindex", "-1");
+    expect(completionNavigationMocks.scrollIntoView).toHaveBeenCalledTimes(1);
+    expect(completionNavigationMocks.scrollIntoView).toHaveBeenCalledWith({
+      behavior: "smooth",
+      block: "start"
+    });
     expect(await screen.findByText("Your payment is recorded. The Sales Invoice is still being prepared.")).toBeInTheDocument();
     expect(screen.getByRole("heading", { name: /^exit instruction$/i })).toBeInTheDocument();
     expect(screen.getByText("Exit authorization is being prepared")).toBeInTheDocument();
@@ -3408,7 +3496,8 @@ describe("ExitPass WebPay UI", () => {
     expect(routeCalls(fetchMock, "/v1/webpay/payment-intents")).toHaveLength(1);
 
     const statusRequestCount = routeCalls(fetchMock, "/status").length;
-    await userEvent.click(screen.getByRole("button", { name: /refresh completion status/i }));
+    const completionRefreshButton = screen.getByRole("button", { name: /refresh completion status/i });
+    await userEvent.click(completionRefreshButton);
 
     expect(await screen.findByLabelText("Printable Sales Invoice")).toHaveTextContent("SI-20260523-000001");
     expect(await screen.findByRole("heading", { name: /^exit qr code$/i })).toBeInTheDocument();
@@ -3418,6 +3507,7 @@ describe("ExitPass WebPay UI", () => {
     expect(routeCalls(fetchMock, "/v1/webpay/payment-intents")).toHaveLength(1);
     const receiptHeaders = (routeCalls(fetchMock, "/receipt-presentation")[1][1] as RequestInit).headers as Record<string, string>;
     expect(receiptHeaders["X-Correlation-Id"]).toBe(paymentIntentCorrelationId);
+    expect(completionNavigationMocks.scrollIntoView).toHaveBeenCalledTimes(1);
   });
 
   it("WebPay_WhenNormalCheckStatusReturnsIssuedAuthorization_UpdatesConfirmedCompletionImmediately", async () => {
@@ -3483,6 +3573,7 @@ describe("ExitPass WebPay UI", () => {
     await userEvent.click(screen.getByRole("button", { name: /^check status$/i }));
 
     expect(await screen.findByRole("heading", { name: /^payment confirmation$/i })).toBeInTheDocument();
+    await waitFor(() => expect(completionNavigationMocks.scrollIntoView).toHaveBeenCalledTimes(1));
     expect(screen.getByText("Exit authorization is being prepared")).toBeInTheDocument();
     expect(screen.queryByRole("heading", { name: /^exit qr code$/i })).not.toBeInTheDocument();
     const statusRequestCount = routeCalls(fetchMock, "/status").length;
@@ -3495,6 +3586,7 @@ describe("ExitPass WebPay UI", () => {
     expect(screen.queryByText("AUB-SHOULD-NOT-REPLACE-CONFIRMED-REFERENCE")).not.toBeInTheDocument();
     expect(routeCalls(fetchMock, "/status")).toHaveLength(statusRequestCount + 1);
     expect(routeCalls(fetchMock, "/v1/webpay/payment-intents")).toHaveLength(1);
+    expect(completionNavigationMocks.scrollIntoView).toHaveBeenCalledTimes(1);
   });
 
   it("WebPay_WhenNormalCheckStatusClearsAuthorization_RemovesExitGuidanceImmediately", async () => {
@@ -3563,6 +3655,7 @@ describe("ExitPass WebPay UI", () => {
 
     expect(await screen.findByText("Proceed to exit")).toBeInTheDocument();
     expect(await screen.findByRole("heading", { name: /^exit qr code$/i })).toBeInTheDocument();
+    await waitFor(() => expect(completionNavigationMocks.scrollIntoView).toHaveBeenCalledTimes(1));
     const statusRequestCount = routeCalls(fetchMock, "/status").length;
 
     await userEvent.click(screen.getByRole("button", { name: /^check status$/i }));
@@ -3574,6 +3667,7 @@ describe("ExitPass WebPay UI", () => {
     expect(screen.queryByText("AUB-SHOULD-NOT-REPLACE-CLEARED-REFERENCE")).not.toBeInTheDocument();
     expect(routeCalls(fetchMock, "/status")).toHaveLength(statusRequestCount + 1);
     expect(routeCalls(fetchMock, "/v1/webpay/payment-intents")).toHaveLength(1);
+    expect(completionNavigationMocks.scrollIntoView).toHaveBeenCalledTimes(1);
   });
 
   it("WebPay_WhenNormalCheckStatusReturnsAnotherPaymentIdentity_IgnoresTheCompletionState", async () => {
@@ -3627,6 +3721,7 @@ describe("ExitPass WebPay UI", () => {
     expect(screen.queryByText("Proceed to exit")).not.toBeInTheDocument();
     expect(screen.queryByRole("heading", { name: /^exit qr code$/i })).not.toBeInTheDocument();
     expect(routeCalls(fetchMock, "/v1/webpay/payment-intents")).toHaveLength(1);
+    expect(completionNavigationMocks.scrollIntoView).not.toHaveBeenCalled();
   });
 
   it("WebPay_WhenQrAttemptIsReloaded_ResumesFromReadOnlyStatusWithoutCreatingAnotherOrder", async () => {
@@ -4282,6 +4377,29 @@ describe("ExitPass WebPay UI", () => {
     expect(await screen.findByRole("heading", { name: /payment is still being verified/i })).toBeInTheDocument();
     expect(screen.queryByRole("heading", { name: /payment confirmed/i })).not.toBeInTheDocument();
     expect(screen.queryByText("Parking Session Summary")).not.toBeInTheDocument();
+  });
+
+  it("WebPayReturnPage_WhenPaidStatusBelongsToAnotherAttempt_FailsClosedWithoutCompletionNavigation", async () => {
+    const fetchMock = stubWebPayFetch({
+      paymentStatusPayload: {
+        ...successResponse,
+        paymentAttemptId: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+        paymentStatus: "Paid"
+      }
+    });
+    window.history.pushState(
+      {},
+      "",
+      "/webpay/payment-return?paymentAttemptId=44444444-4444-4444-4444-444444444444"
+    );
+
+    render(<App />);
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(/could not be matched safely/i);
+    expect(screen.queryByRole("heading", { name: /^payment confirmation$/i })).not.toBeInTheDocument();
+    expect(completionNavigationMocks.scrollIntoView).not.toHaveBeenCalled();
+    expect(routeCalls(fetchMock, "/v1/webpay/payment-intents")).toHaveLength(0);
+    expect(routeCalls(fetchMock, "/v1/webpay/payment-attempts/44444444-4444-4444-4444-444444444444/status")).toHaveLength(1);
   });
 
   it("WebPayReturnPage_WhenPaymentReferenceIsCopied_CopiesOnlyReferenceAndDoesNotCallApi", async () => {
