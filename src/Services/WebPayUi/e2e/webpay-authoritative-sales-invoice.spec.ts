@@ -93,6 +93,22 @@ test.afterEach(async ({}, testInfo) => {
 });
 
 test.describe("WebPay authoritative Sales Invoice browser smoke", () => {
+  test("confirmed payment focuses its completion heading in a narrow mobile viewport", async ({ page }) => {
+    const apiRequests = collectApiRequests(page);
+    await page.setViewportSize({ width: 390, height: 844 });
+
+    await openReturnPage(page, ids.available);
+
+    const heading = page.getByRole("heading", { name: /^payment confirmation$/i });
+    await expect(heading).toBeFocused();
+    const position = await heading.boundingBox();
+    expect(position).not.toBeNull();
+    expect(position!.y).toBeGreaterThanOrEqual(0);
+    expect(position!.y).toBeLessThan(844);
+    await expectNoDuplicatePaymentOrFiscalSubmission();
+    await expectApiBoundary(apiRequests);
+  });
+
   test("confirmed payment displays the authoritative POS Server presentation and no local receipt fallback", async ({ page, browser }, testInfo) => {
     const apiRequests = collectApiRequests(page);
 
