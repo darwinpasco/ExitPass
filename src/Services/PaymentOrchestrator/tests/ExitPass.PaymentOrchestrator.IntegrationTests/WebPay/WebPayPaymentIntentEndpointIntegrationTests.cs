@@ -228,6 +228,105 @@ public sealed class WebPayPaymentIntentEndpointIntegrationTests
     }
 
     /// <summary>
+    /// Verifies a confirmed payment remains a Central-owned completion read while fiscal and exit processing catches up.
+    /// </summary>
+    [Fact]
+    public async Task WebPayPaymentStatus_WhenConfirmedWithoutExitAuthorization_DoesNotQueryProviderAndLaterReturnsExitAuthorization()
+    {
+        var paymentAttemptId = Guid.Parse("66666666-6666-6666-6666-666666666666");
+        var parkingSessionId = Guid.Parse("44444444-4444-4444-4444-444444444444");
+        var exitAuthorizationId = Guid.Parse("aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee");
+        var state = new WebPayEndpointState("QRPH", "PAYMONGO", "AUB");
+        state.EnqueuePaymentAttemptStatusResult(CentralPmsWebPayResult<CentralPmsWebPayPaymentAttemptStatus>.Success(
+            new CentralPmsWebPayPaymentAttemptStatus(
+                paymentAttemptId,
+                parkingSessionId,
+                Guid.Parse("55555555-5555-5555-5555-555555555555"),
+                Guid.Parse("11111111-1111-1111-1111-111111111111"),
+                Guid.Parse("22222222-2222-2222-2222-222222222222"),
+                "Dev Group",
+                "Dev Site",
+                "DEV-TICKET-001",
+                "DEV1019",
+                5000,
+                "PHP",
+                "QRPH",
+                "PAYMONGO",
+                "pay_test_confirmed",
+                DateTimeOffset.Parse("2026-12-10T02:00:00Z"),
+                DateTimeOffset.Parse("2026-12-10T03:31:29Z"),
+                "CONFIRMED",
+                "PAYMENT_REQUIRED",
+                null,
+                null,
+                null,
+                Guid.Parse("33333333-3333-3333-3333-333333333333"))));
+        state.EnqueuePaymentAttemptStatusResult(CentralPmsWebPayResult<CentralPmsWebPayPaymentAttemptStatus>.Success(
+            new CentralPmsWebPayPaymentAttemptStatus(
+                paymentAttemptId,
+                parkingSessionId,
+                Guid.Parse("55555555-5555-5555-5555-555555555555"),
+                Guid.Parse("11111111-1111-1111-1111-111111111111"),
+                Guid.Parse("22222222-2222-2222-2222-222222222222"),
+                "Dev Group",
+                "Dev Site",
+                "DEV-TICKET-001",
+                "DEV1019",
+                5000,
+                "PHP",
+                "QRPH",
+                "PAYMONGO",
+                "pay_test_confirmed",
+                DateTimeOffset.Parse("2026-12-10T02:00:00Z"),
+                DateTimeOffset.Parse("2026-12-10T03:31:29Z"),
+                "CONFIRMED",
+                "EXIT_AUTHORIZED",
+                exitAuthorizationId,
+                "ISSUED",
+                DateTimeOffset.Parse("2026-12-10T04:28:10Z"),
+                Guid.Parse("99999999-9999-4999-8999-999999999999"))));
+        state.LatestProviderSessionByPaymentAttempt = new ProviderSessionRecord(
+            Guid.Parse("88888888-8888-8888-8888-888888888888"),
+            paymentAttemptId,
+            "PAYMONGO",
+            "PAYMONGO_CHECKOUT_SESSION",
+            "cs_test_confirmed",
+            "pay_test_confirmed",
+            "PAID",
+            "https://payments.test/retained-checkout",
+            null,
+            DateTimeOffset.Parse("2026-12-10T03:45:00Z"),
+            "confirmed-status-idempotency-key",
+            Guid.Parse("33333333-3333-3333-3333-333333333333"),
+            "{}",
+            "{}",
+            DateTimeOffset.Parse("2026-12-10T03:30:00Z"));
+        using var client = CreateClient(state);
+
+        using var pendingCompletionResponse = await client.GetAsync(StatusRoute);
+
+        Assert.Equal(HttpStatusCode.OK, pendingCompletionResponse.StatusCode);
+        var pendingCompletion = await pendingCompletionResponse.Content.ReadFromJsonAsync<WebPayPaymentAttemptStatusResponse>();
+        Assert.NotNull(pendingCompletion);
+        Assert.Equal("CONFIRMED", pendingCompletion!.PaymentStatus);
+        Assert.Null(pendingCompletion.ExitAuthorizationId);
+        Assert.Equal(1, state.GetPaymentAttemptStatusCallCount);
+        Assert.Equal(0, state.ProviderStatusQueryCallCount);
+
+        using var completedResponse = await client.GetAsync(StatusRoute);
+
+        Assert.Equal(HttpStatusCode.OK, completedResponse.StatusCode);
+        var completed = await completedResponse.Content.ReadFromJsonAsync<WebPayPaymentAttemptStatusResponse>();
+        Assert.NotNull(completed);
+        Assert.Equal("CONFIRMED", completed!.PaymentStatus);
+        Assert.Equal(exitAuthorizationId, completed.ExitAuthorizationId);
+        Assert.Equal("ISSUED", completed.ExitAuthorizationStatus);
+        Assert.Equal(DateTimeOffset.Parse("2026-12-10T04:28:10Z"), completed.ExitAuthorizationExpiresAt);
+        Assert.Equal(2, state.GetPaymentAttemptStatusCallCount);
+        Assert.Equal(0, state.ProviderStatusQueryCallCount);
+    }
+
+    /// <summary>
     /// Verifies WebPay methods routed to PayMongo send PayMongo's Central PMS provider rail while preserving the selected method.
     /// </summary>
     [Theory]
@@ -1313,6 +1412,8 @@ public sealed class WebPayPaymentIntentEndpointIntegrationTests
 
         private readonly Queue<CentralPmsWebPayResult<CentralPmsPaymentAttempt>> _createAttemptResults = new();
 
+        private readonly Queue<CentralPmsWebPayResult<CentralPmsWebPayPaymentAttemptStatus>> _paymentAttemptStatusResults = new();
+
         public bool ResolveVendorParkingWasCalled { get; private set; }
 
         public bool CreatePaymentAttemptWasCalled { get; private set; }
@@ -1328,6 +1429,10 @@ public sealed class WebPayPaymentIntentEndpointIntegrationTests
         public int RediscoverStatutoryDiscountPendingLifecycleCallCount { get; private set; }
 
         public int ApplyStatutoryDiscountPayableBasisCallCount { get; private set; }
+
+        public int GetPaymentAttemptStatusCallCount { get; private set; }
+
+        public int ProviderStatusQueryCallCount { get; private set; }
 
         public Guid? CapturedStatutoryReadbackId { get; private set; }
 
@@ -1366,6 +1471,12 @@ public sealed class WebPayPaymentIntentEndpointIntegrationTests
         public void EnqueueCreateAttemptResult(CentralPmsWebPayResult<CentralPmsPaymentAttempt> result)
         {
             _createAttemptResults.Enqueue(result);
+        }
+
+        public void EnqueuePaymentAttemptStatusResult(
+            CentralPmsWebPayResult<CentralPmsWebPayPaymentAttemptStatus> result)
+        {
+            _paymentAttemptStatusResults.Enqueue(result);
         }
 
         public Task<CentralPmsWebPayResult<CentralPmsResolvedParking>> ResolveVendorParkingAsync(
@@ -1445,6 +1556,12 @@ public sealed class WebPayPaymentIntentEndpointIntegrationTests
             Guid correlationId,
             CancellationToken cancellationToken)
         {
+            GetPaymentAttemptStatusCallCount++;
+            if (_paymentAttemptStatusResults.Count > 0)
+            {
+                return Task.FromResult(_paymentAttemptStatusResults.Dequeue());
+            }
+
             return Task.FromResult(PaymentAttemptStatusResult ?? throw new NotSupportedException());
         }
 
@@ -1459,6 +1576,7 @@ public sealed class WebPayPaymentIntentEndpointIntegrationTests
             ProviderStatusQueryCommand command,
             CancellationToken cancellationToken)
         {
+            ProviderStatusQueryCallCount++;
             return Task.FromResult(new ProviderStatusQueryResult(
                 _selectedProvider ?? "PAYMONGO",
                 string.Equals(_selectedProvider, "AUB", StringComparison.OrdinalIgnoreCase)

@@ -1302,17 +1302,7 @@ public static class WebPayPaymentIntentEndpoints
     private static bool ShouldAttemptProviderRecovery(CentralPmsWebPayPaymentAttemptStatus status)
     {
         var paymentStatus = Normalize(status.PaymentStatus);
-        if (paymentStatus is "REQUESTED" or "PENDING_PROVIDER" or "PENDING_FINALIZATION")
-        {
-            return true;
-        }
-
-        return paymentStatus == "CONFIRMED" &&
-            status.ExitAuthorizationId is null &&
-            !string.Equals(
-                status.ExitAuthorizationStatus,
-                "MANUAL_EXIT_REQUIRED",
-                StringComparison.OrdinalIgnoreCase);
+        return paymentStatus is "REQUESTED" or "PENDING_PROVIDER" or "PENDING_FINALIZATION";
     }
 
     private static (string State, bool ReplacementAllowed) ResolveWebPayRecoveryState(
