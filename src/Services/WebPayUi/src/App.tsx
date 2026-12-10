@@ -2565,7 +2565,11 @@ function ConfirmedPaymentCompletion({
         ...refreshed,
         paymentStatus: current.paymentStatus,
         paymentReference: current.paymentReference,
-        paymentTime: current.paymentTime
+        paymentTime: current.paymentTime,
+        exitInstruction: refreshed.exitInstruction ?? null,
+        exitBy: refreshed.exitBy ?? null,
+        exitAuthorizationStatus: refreshed.exitAuthorizationStatus ?? null,
+        exitAuthorizationExpiresAt: refreshed.exitAuthorizationExpiresAt ?? null
       }));
       await loadReceipt(1);
     } catch {
