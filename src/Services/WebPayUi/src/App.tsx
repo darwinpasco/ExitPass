@@ -1,4 +1,4 @@
-import { FormEvent, KeyboardEvent, RefObject, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { FormEvent, KeyboardEvent, RefObject, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import QRCode from "qrcode";
 import { QrScanner } from "./QrScanner";
 import { PhoneCameraCapture } from "./PhoneCameraCapture";
@@ -855,11 +855,23 @@ export function App() {
     const recoveredState = reportedRecoveryState ||
       (paymentStatusKind === "expired" ? "EXPIRED" : "RECONCILIATION_REQUIRED");
     const resumeUrl = getResumeUrl(status.handoff);
+    const expectedParkingSessionId = resolvedSession?.parkingSessionId;
+
+    if (
+      !areSameCanonicalUuid(recoveredPaymentAttemptId, status.paymentAttemptId) ||
+      (expectedParkingSessionId && !areSameCanonicalUuid(expectedParkingSessionId, status.parkingSessionId))
+    ) {
+      return;
+    }
 
     setResolvedSession((current) => ({
       ...(current ?? {}),
       ...status,
-      customerInformationSubmitted: status.customerInformationSubmitted ?? current?.customerInformationSubmitted
+      customerInformationSubmitted: status.customerInformationSubmitted ?? current?.customerInformationSubmitted,
+      exitInstruction: status.exitInstruction ?? null,
+      exitBy: status.exitBy ?? null,
+      exitAuthorizationStatus: status.exitAuthorizationStatus ?? null,
+      exitAuthorizationExpiresAt: status.exitAuthorizationExpiresAt ?? null
     }));
 
     const presentation: QrPaymentPresentation = {
@@ -2461,6 +2473,10 @@ function ConfirmedPaymentCompletion({
   const [exitAuthorizationExpiryRevision, setExitAuthorizationExpiryRevision] = useState(0);
   const receiptRequestGeneration = useRef(0);
   const completionRefreshGeneration = useRef(0);
+  const completionIdentity = useMemo(() => ({
+    paymentAttemptId,
+    parkingSessionId: summary.parkingSessionId
+  }), [paymentAttemptId]);
 
   async function loadReceipt(maxAttempts: number) {
     const generation = receiptRequestGeneration.current + 1;
@@ -2508,14 +2524,42 @@ function ConfirmedPaymentCompletion({
   }
 
   useEffect(() => {
-    setCompletionSummary(summary);
+    const summaryPaymentAttemptId = "paymentAttemptId" in summary &&
+      typeof summary.paymentAttemptId === "string"
+      ? summary.paymentAttemptId
+      : null;
+    const matchesPaymentAttempt = !summaryPaymentAttemptId || areSameCanonicalUuid(
+      completionIdentity.paymentAttemptId,
+      summaryPaymentAttemptId,
+    );
+    const matchesParkingSession = !completionIdentity.parkingSessionId || areSameCanonicalUuid(
+      completionIdentity.parkingSessionId,
+      summary.parkingSessionId,
+    );
+
+    if (matchesPaymentAttempt && matchesParkingSession) {
+      setCompletionSummary((current) => ({
+        ...current,
+        ...summary,
+        paymentStatus: current.paymentStatus,
+        paymentReference: current.paymentReference,
+        paymentTime: current.paymentTime,
+        exitInstruction: summary.exitInstruction ?? null,
+        exitBy: summary.exitBy ?? null,
+        exitAuthorizationStatus: summary.exitAuthorizationStatus ?? null,
+        exitAuthorizationExpiresAt: summary.exitAuthorizationExpiresAt ?? null
+      }));
+    }
+  }, [completionIdentity, summary]);
+
+  useEffect(() => {
     setCompletionRefreshMessage("");
     void loadReceipt(3);
     return () => {
       receiptRequestGeneration.current += 1;
       completionRefreshGeneration.current += 1;
     };
-  }, [correlationId, paymentAttemptId, summary.parkingSessionId]);
+  }, [completionIdentity, correlationId, paymentAttemptId]);
 
   const refreshReceipt = async () => {
     await loadReceipt(1);

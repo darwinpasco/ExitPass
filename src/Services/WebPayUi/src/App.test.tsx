@@ -3420,6 +3420,215 @@ describe("ExitPass WebPay UI", () => {
     expect(receiptHeaders["X-Correlation-Id"]).toBe(paymentIntentCorrelationId);
   });
 
+  it("WebPay_WhenNormalCheckStatusReturnsIssuedAuthorization_UpdatesConfirmedCompletionImmediately", async () => {
+    const intentPayload = {
+      ...successResponse,
+      correlationId: "11111111-1111-4111-8111-111111111111",
+      selectedProviderCode: "AUB",
+      paymentReference: "AUB-SYNC-ISSUED-REFERENCE",
+      handoff: {
+        type: "QrDisplay",
+        qrPayload: "00020101021226760016AUB.TEST.SYNC.ISSUED",
+        expiresAt: "2099-05-18T13:30:00+08:00"
+      },
+      exitInstruction: null,
+      exitBy: null,
+      exitAuthorizationStatus: null,
+      exitAuthorizationExpiresAt: null
+    };
+    const pendingStatus = {
+      ...intentPayload,
+      paymentStatus: "PENDING_PROVIDER",
+      recoveryState: "NONE",
+      replacementAllowed: false
+    };
+    const confirmedPendingAuthorization = {
+      ...intentPayload,
+      paymentStatus: "CONFIRMED",
+      status: "SUCCEEDED",
+      recoveryState: "NONE",
+      replacementAllowed: false,
+      exitInstruction: null,
+      exitBy: null,
+      exitAuthorizationStatus: null,
+      exitAuthorizationExpiresAt: null
+    };
+    const confirmedIssuedAuthorization = {
+      ...confirmedPendingAuthorization,
+      paymentReference: "AUB-SHOULD-NOT-REPLACE-CONFIRMED-REFERENCE",
+      exitAuthorizationStatus: "ISSUED",
+      exitAuthorizationExpiresAt: "2099-05-18T13:20:00+08:00"
+    };
+    const fetchMock = stubWebPayFetch({
+      resolvePayload: {
+        ...successResponse,
+        exitInstruction: null,
+        exitBy: null,
+        exitAuthorizationStatus: null,
+        exitAuthorizationExpiresAt: null
+      },
+      intentPayload,
+      paymentStatusPayloads: [
+        pendingStatus,
+        confirmedPendingAuthorization,
+        confirmedIssuedAuthorization
+      ]
+    });
+
+    render(<App />);
+    await resolveTicket("TICKET-COMPLETION-SYNC-ISSUED");
+    await continueToPayment();
+
+    expect(await screen.findByRole("heading", { name: /scan to pay with qrph/i })).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: /^check status$/i }));
+
+    expect(await screen.findByRole("heading", { name: /^payment confirmation$/i })).toBeInTheDocument();
+    expect(screen.getByText("Exit authorization is being prepared")).toBeInTheDocument();
+    expect(screen.queryByRole("heading", { name: /^exit qr code$/i })).not.toBeInTheDocument();
+    const statusRequestCount = routeCalls(fetchMock, "/status").length;
+
+    await userEvent.click(screen.getByRole("button", { name: /^check status$/i }));
+
+    expect(await screen.findByText("Proceed to exit")).toBeInTheDocument();
+    expect(await screen.findByRole("heading", { name: /^exit qr code$/i })).toBeInTheDocument();
+    expect(screen.getByText("AUB-SYNC-ISSUED-REFERENCE")).toBeInTheDocument();
+    expect(screen.queryByText("AUB-SHOULD-NOT-REPLACE-CONFIRMED-REFERENCE")).not.toBeInTheDocument();
+    expect(routeCalls(fetchMock, "/status")).toHaveLength(statusRequestCount + 1);
+    expect(routeCalls(fetchMock, "/v1/webpay/payment-intents")).toHaveLength(1);
+  });
+
+  it("WebPay_WhenNormalCheckStatusClearsAuthorization_RemovesExitGuidanceImmediately", async () => {
+    const intentPayload = {
+      ...successResponse,
+      correlationId: "11111111-1111-4111-8111-111111111111",
+      selectedProviderCode: "AUB",
+      paymentReference: "AUB-SYNC-CLEARED-REFERENCE",
+      handoff: {
+        type: "QrDisplay",
+        qrPayload: "00020101021226760016AUB.TEST.SYNC.CLEARED",
+        expiresAt: "2099-05-18T13:30:00+08:00"
+      },
+      exitInstruction: null,
+      exitBy: null,
+      exitAuthorizationStatus: null,
+      exitAuthorizationExpiresAt: null
+    };
+    const pendingStatus = {
+      ...intentPayload,
+      paymentStatus: "PENDING_PROVIDER",
+      recoveryState: "NONE",
+      replacementAllowed: false
+    };
+    const confirmedIssuedAuthorization = {
+      ...intentPayload,
+      paymentStatus: "CONFIRMED",
+      status: "SUCCEEDED",
+      recoveryState: "NONE",
+      replacementAllowed: false,
+      exitInstruction: null,
+      exitBy: null,
+      exitAuthorizationStatus: "ISSUED",
+      exitAuthorizationExpiresAt: "2099-05-18T13:20:00+08:00"
+    };
+    const confirmedClearedAuthorization = {
+      ...confirmedIssuedAuthorization,
+      paymentReference: "AUB-SHOULD-NOT-REPLACE-CLEARED-REFERENCE",
+      exitInstruction: null,
+      exitBy: null,
+      exitAuthorizationStatus: null,
+      exitAuthorizationExpiresAt: null
+    };
+    const fetchMock = stubWebPayFetch({
+      resolvePayload: {
+        ...successResponse,
+        exitInstruction: null,
+        exitBy: null,
+        exitAuthorizationStatus: null,
+        exitAuthorizationExpiresAt: null
+      },
+      intentPayload,
+      paymentStatusPayloads: [
+        pendingStatus,
+        confirmedIssuedAuthorization,
+        confirmedClearedAuthorization
+      ]
+    });
+
+    render(<App />);
+    await resolveTicket("TICKET-COMPLETION-SYNC-CLEARED");
+    await continueToPayment();
+
+    expect(await screen.findByRole("heading", { name: /scan to pay with qrph/i })).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: /^check status$/i }));
+
+    expect(await screen.findByText("Proceed to exit")).toBeInTheDocument();
+    expect(await screen.findByRole("heading", { name: /^exit qr code$/i })).toBeInTheDocument();
+    const statusRequestCount = routeCalls(fetchMock, "/status").length;
+
+    await userEvent.click(screen.getByRole("button", { name: /^check status$/i }));
+
+    expect(await screen.findByText("Exit authorization is being prepared")).toBeInTheDocument();
+    expect(screen.queryByText("Proceed to exit")).not.toBeInTheDocument();
+    expect(screen.queryByRole("heading", { name: /^exit qr code$/i })).not.toBeInTheDocument();
+    expect(screen.getByText("AUB-SYNC-CLEARED-REFERENCE")).toBeInTheDocument();
+    expect(screen.queryByText("AUB-SHOULD-NOT-REPLACE-CLEARED-REFERENCE")).not.toBeInTheDocument();
+    expect(routeCalls(fetchMock, "/status")).toHaveLength(statusRequestCount + 1);
+    expect(routeCalls(fetchMock, "/v1/webpay/payment-intents")).toHaveLength(1);
+  });
+
+  it("WebPay_WhenNormalCheckStatusReturnsAnotherPaymentIdentity_IgnoresTheCompletionState", async () => {
+    const intentPayload = {
+      ...successResponse,
+      correlationId: "11111111-1111-4111-8111-111111111111",
+      selectedProviderCode: "AUB",
+      handoff: {
+        type: "QrDisplay",
+        qrPayload: "00020101021226760016AUB.TEST.SYNC.IDENTITY",
+        expiresAt: "2099-05-18T13:30:00+08:00"
+      },
+      exitAuthorizationStatus: null,
+      exitAuthorizationExpiresAt: null
+    };
+    const fetchMock = stubWebPayFetch({
+      resolvePayload: {
+        ...successResponse,
+        exitAuthorizationStatus: null,
+        exitAuthorizationExpiresAt: null
+      },
+      intentPayload,
+      paymentStatusPayloads: [
+        {
+          ...intentPayload,
+          paymentStatus: "PENDING_PROVIDER",
+          recoveryState: "NONE",
+          replacementAllowed: false
+        },
+        {
+          ...intentPayload,
+          paymentAttemptId: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+          parkingSessionId: "99999999-9999-4999-8999-999999999999",
+          paymentStatus: "CONFIRMED",
+          status: "SUCCEEDED",
+          exitAuthorizationStatus: "ISSUED",
+          exitAuthorizationExpiresAt: "2099-05-18T13:20:00+08:00"
+        }
+      ]
+    });
+
+    render(<App />);
+    await resolveTicket("TICKET-COMPLETION-SYNC-IDENTITY");
+    await continueToPayment();
+
+    expect(await screen.findByRole("heading", { name: /scan to pay with qrph/i })).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: /^check status$/i }));
+    await waitFor(() => expect(routeCalls(fetchMock, "/status")).toHaveLength(2));
+
+    expect(screen.queryByRole("heading", { name: /^payment confirmation$/i })).not.toBeInTheDocument();
+    expect(screen.queryByText("Proceed to exit")).not.toBeInTheDocument();
+    expect(screen.queryByRole("heading", { name: /^exit qr code$/i })).not.toBeInTheDocument();
+    expect(routeCalls(fetchMock, "/v1/webpay/payment-intents")).toHaveLength(1);
+  });
+
   it("WebPay_WhenQrAttemptIsReloaded_ResumesFromReadOnlyStatusWithoutCreatingAnotherOrder", async () => {
     const paymentStatusPayload = {
       ...successResponse,
