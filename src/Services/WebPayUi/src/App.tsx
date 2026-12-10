@@ -120,6 +120,14 @@ type EntryMode = "ticket" | "plate";
 type WebPayStage = "INPUT" | "SESSION_RESOLVED" | "REDIRECTING" | "HANDOFF_READY" | "ACTIVE_ATTEMPT" | "ERROR";
 type ReturnPageMode = "success" | "cancelled";
 type PaymentStatusKind = "pending" | "confirmed" | "failed" | "expired" | "cancelled";
+type ReceiptPresentationStatus =
+  | "idle"
+  | "checking"
+  | "available"
+  | "pending"
+  | "issuance-failed"
+  | "presentation-unavailable"
+  | "error";
 type StatutoryDiscountFormState = {
   entitlementType: StatutoryDiscountEntitlementType;
   idControlReference: string;
@@ -2443,90 +2451,151 @@ function ConfirmedPaymentCompletion({
   paymentAttemptId: string;
   correlationId?: string | null;
 }) {
-  const [receiptStatus, setReceiptStatus] = useState<"idle" | "checking" | "available" | "pending" | "error">("idle");
+  const [completionSummary, setCompletionSummary] = useState(summary);
+  const [receiptStatus, setReceiptStatus] = useState<ReceiptPresentationStatus>("idle");
   const [receipt, setReceipt] = useState<WebPayReceiptPresentationResponse | null>(null);
   const [receiptMessage, setReceiptMessage] = useState("");
   const [receiptCorrelationId, setReceiptCorrelationId] = useState("");
+  const [isRefreshingCompletion, setIsRefreshingCompletion] = useState(false);
+  const [completionRefreshMessage, setCompletionRefreshMessage] = useState("");
+  const receiptRequestGeneration = useRef(0);
+  const completionRefreshGeneration = useRef(0);
 
-  useEffect(() => {
-    let isStale = false;
-
-    async function loadReceipt() {
-      setReceiptStatus("checking");
-      setReceipt(null);
-      setReceiptMessage("");
-      setReceiptCorrelationId("");
-
-      for (let attempt = 1; attempt <= 3; attempt += 1) {
-        try {
-          const response = await retrieveReceiptPresentation(paymentAttemptId, correlationId ?? undefined);
-          if (isStale) {
-            return;
-          }
-
-          setReceipt(response);
-          setReceiptStatus("available");
-          setReceiptCorrelationId(response.correlationId);
-          return;
-        } catch (apiError) {
-          if (isStale) {
-            return;
-          }
-
-          if (apiError instanceof ReceiptPresentationError) {
-            setReceiptStatus(apiError.retryable ? "pending" : "error");
-            setReceiptMessage(apiError.message);
-            setReceiptCorrelationId(apiError.correlationId ?? correlationId ?? "");
-
-            if (!apiError.retryable || attempt === 3) {
-              return;
-            }
-          } else {
-            setReceiptStatus("error");
-            setReceiptMessage("Sales Invoice retrieval is temporarily unavailable. Please try again shortly.");
-            setReceiptCorrelationId(correlationId ?? "");
-            return;
-          }
-
-          await new Promise((resolve) => window.setTimeout(resolve, 750));
-        }
-      }
-    }
-
-    void loadReceipt();
-    return () => {
-      isStale = true;
-    };
-  }, [correlationId, paymentAttemptId]);
-
-  const refreshReceipt = async () => {
+  async function loadReceipt(maxAttempts: number) {
+    const generation = receiptRequestGeneration.current + 1;
+    receiptRequestGeneration.current = generation;
     setReceiptStatus("checking");
     setReceipt(null);
     setReceiptMessage("");
     setReceiptCorrelationId("");
 
+    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+      try {
+        const response = await retrieveReceiptPresentation(paymentAttemptId, correlationId ?? undefined);
+        if (receiptRequestGeneration.current !== generation) {
+          return;
+        }
+
+        setReceipt(response);
+        setReceiptStatus("available");
+        setReceiptCorrelationId(response.correlationId);
+        return;
+      } catch (apiError) {
+        if (receiptRequestGeneration.current !== generation) {
+          return;
+        }
+
+        if (apiError instanceof ReceiptPresentationError) {
+          const presentationStatus = classifyReceiptPresentationError(apiError);
+          setReceiptStatus(presentationStatus);
+          setReceiptMessage(apiError.message);
+          setReceiptCorrelationId(apiError.correlationId ?? correlationId ?? "");
+
+          if (presentationStatus !== "pending" || !apiError.retryable || attempt === maxAttempts) {
+            return;
+          }
+        } else {
+          setReceiptStatus("presentation-unavailable");
+          setReceiptMessage("Sales Invoice retrieval is temporarily unavailable. Please try again shortly.");
+          setReceiptCorrelationId(correlationId ?? "");
+          return;
+        }
+
+        await new Promise((resolve) => window.setTimeout(resolve, 750));
+      }
+    }
+  }
+
+  useEffect(() => {
+    setCompletionSummary(summary);
+    setCompletionRefreshMessage("");
+    void loadReceipt(3);
+    return () => {
+      receiptRequestGeneration.current += 1;
+      completionRefreshGeneration.current += 1;
+    };
+  }, [correlationId, paymentAttemptId, summary.parkingSessionId]);
+
+  const refreshReceipt = async () => {
+    await loadReceipt(1);
+  };
+
+  const refreshCompletion = async () => {
+    if (isRefreshingCompletion) {
+      return;
+    }
+
+    const ticketReference = completionSummary.ticketReference?.trim();
+    const plateNumber = completionSummary.plateNumber?.trim();
+    if (!ticketReference && !plateNumber) {
+      setCompletionRefreshMessage("Completion status cannot be refreshed without the recorded ticket or plate reference.");
+      return;
+    }
+
+    const generation = completionRefreshGeneration.current + 1;
+    completionRefreshGeneration.current = generation;
+    setIsRefreshingCompletion(true);
+    setCompletionRefreshMessage("");
+
     try {
-      const response = await retrieveReceiptPresentation(paymentAttemptId, correlationId ?? undefined);
-      setReceipt(response);
-      setReceiptStatus("available");
-      setReceiptCorrelationId(response.correlationId);
-    } catch (apiError) {
-      if (apiError instanceof ReceiptPresentationError) {
-        setReceiptStatus(apiError.retryable ? "pending" : "error");
-        setReceiptMessage(apiError.message);
-        setReceiptCorrelationId(apiError.correlationId ?? correlationId ?? "");
+      const refreshed = await resolveParkingSession({
+        ticketReference: ticketReference || undefined,
+        plateNumber: ticketReference ? undefined : plateNumber,
+        siteGroupId: completionSummary.siteGroupId ?? undefined,
+        siteId: completionSummary.siteId ?? undefined,
+        vendorSystemId: completionSummary.vendorSystemId ?? undefined,
+        correlationId: correlationId ?? completionSummary.correlationId
+      });
+      if (completionRefreshGeneration.current !== generation) {
         return;
       }
 
-      setReceiptStatus("error");
-      setReceiptMessage("Sales Invoice retrieval is temporarily unavailable. Please try again shortly.");
-      setReceiptCorrelationId(correlationId ?? "");
+      if (
+        completionSummary.parkingSessionId &&
+        refreshed.parkingSessionId &&
+        completionSummary.parkingSessionId !== refreshed.parkingSessionId
+      ) {
+        setCompletionRefreshMessage("Completion status could not be matched safely. Contact parking support using the reference shown below.");
+        return;
+      }
+
+      if (!isPaidStatus(refreshed.paymentStatus)) {
+        setCompletionRefreshMessage("Payment remains confirmed, but downstream completion status is temporarily unavailable.");
+        return;
+      }
+
+      setCompletionSummary((current) => ({
+        ...current,
+        ...refreshed,
+        paymentStatus: current.paymentStatus,
+        paymentReference: current.paymentReference,
+        paymentTime: current.paymentTime
+      }));
+      await loadReceipt(1);
+    } catch {
+      if (completionRefreshGeneration.current === generation) {
+        setCompletionRefreshMessage("Completion status is temporarily unavailable. Payment remains confirmed.");
+      }
+    } finally {
+      if (completionRefreshGeneration.current === generation) {
+        setIsRefreshingCompletion(false);
+      }
     }
   };
 
+  const exitAuthorizationStatus = completionSummary.exitInstruction?.status ?? completionSummary.exitAuthorizationStatus;
+  const exitAuthorizationAvailable = isExitAuthorizationAvailable(exitAuthorizationStatus);
+
   return (
     <>
-      <PaymentStatusPanel summary={summary} statusKind="confirmed" />
+      <PaymentStatusPanel
+        summary={completionSummary}
+        statusKind="confirmed"
+        onRefreshCompletion={() => void refreshCompletion()}
+        isRefreshingCompletion={isRefreshingCompletion}
+        completionRefreshMessage={completionRefreshMessage}
+        completionCorrelationId={correlationId ?? completionSummary.correlationId}
+      />
       <SalesInvoicePresentationPanel
         receipt={receipt}
         status={receiptStatus}
@@ -2535,7 +2604,9 @@ function ConfirmedPaymentCompletion({
         onRefresh={() => void refreshReceipt()}
         canRefresh
       />
-      <ExitQrCodePanel ticketReference={summary.ticketReference ?? undefined} />
+      {exitAuthorizationAvailable && (
+        <ExitQrCodePanel ticketReference={completionSummary.ticketReference ?? undefined} />
+      )}
     </>
   );
 }
@@ -2843,10 +2914,18 @@ function InvoiceCustomerInformationPanel({
 
 function PaymentStatusPanel({
   summary,
-  statusKind
+  statusKind,
+  onRefreshCompletion,
+  isRefreshingCompletion = false,
+  completionRefreshMessage = "",
+  completionCorrelationId
 }: {
   summary: ParkingSessionResolveResponse;
   statusKind: PaymentStatusKind;
+  onRefreshCompletion?: () => void;
+  isRefreshingCompletion?: boolean;
+  completionRefreshMessage?: string;
+  completionCorrelationId?: string | null;
 }) {
   const [paymentReferenceCopyState, setPaymentReferenceCopyState] = useState<"idle" | "copied" | "failed">("idle");
   const paymentReferenceCopyResetTimer = useRef<number | null>(null);
@@ -2913,7 +2992,13 @@ function PaymentStatusPanel({
             </div>
           </div>
         </section>
-        <ExitInstructionPanel summary={summary} />
+        <ExitInstructionPanel
+          summary={summary}
+          onRefresh={onRefreshCompletion}
+          isRefreshing={isRefreshingCompletion}
+          refreshMessage={completionRefreshMessage}
+          correlationId={completionCorrelationId}
+        />
       </>
     );
   }
@@ -2938,7 +3023,7 @@ function ZeroPayableReceiptAndExit({
   parkingSummary: ParkingSessionResolveResponse;
 }) {
   const [receipt, setReceipt] = useState<WebPayReceiptPresentationResponse | null>(null);
-  const [status, setStatus] = useState<"checking" | "available" | "pending" | "error">("pending");
+  const [status, setStatus] = useState<ReceiptPresentationStatus>("pending");
   const [message, setMessage] = useState("");
   const [refreshGeneration, setRefreshGeneration] = useState(0);
   const fiscal = decision.zeroPayableFiscalCompletion;
@@ -2966,7 +3051,9 @@ function ZeroPayableReceiptAndExit({
       } catch (error) {
         if (cancelled) return;
         const retryable = error instanceof ReceiptPresentationError && error.retryable;
-        setStatus(retryable ? "pending" : "error");
+        setStatus(error instanceof ReceiptPresentationError
+          ? classifyReceiptPresentationError(error)
+          : "presentation-unavailable");
         setMessage(error instanceof Error ? error.message : "Sales Invoice is temporarily unavailable.");
         if (retryable) retryTimer = window.setTimeout(() => void read(), 3_000);
       }
@@ -2986,7 +3073,7 @@ function ZeroPayableReceiptAndExit({
         message={message}
         correlationId={decision.correlationId}
         onRefresh={() => setRefreshGeneration((current) => current + 1)}
-        canRefresh={status === "error"}
+        canRefresh={status === "issuance-failed" || status === "presentation-unavailable"}
       />}
       {isZeroPayableExitAuthorized(decision) &&
         fiscal?.fiscalPrerequisiteSatisfied &&
@@ -3004,7 +3091,7 @@ function SalesInvoicePresentationPanel({
   canRefresh
 }: {
   receipt: Pick<WebPayReceiptPresentationResponse, "fiscalDocumentNumber" | "authoritativePresentation"> | null;
-  status: "idle" | "checking" | "available" | "pending" | "error";
+  status: ReceiptPresentationStatus;
   message: string;
   correlationId: string;
   onRefresh: () => void;
@@ -3025,15 +3112,23 @@ function SalesInvoicePresentationPanel({
 
       {status === "pending" && (
         <div className="invoice-status is-pending" role="status">
-          <strong>Fiscal document recorded status is pending</strong>
+          <strong>Sales Invoice processing is pending</strong>
           <span>{message || "The Sales Invoice is still being prepared."}</span>
           <CustomerSupportReference value={correlationId} compact />
         </div>
       )}
 
-      {status === "error" && (
+      {status === "issuance-failed" && (
         <div className="invoice-status is-error" role="alert">
-          <strong>Sales Invoice unavailable</strong>
+          <strong>Sales Invoice issuance failed</strong>
+          <span>{message || "Sales Invoice issuance failed. Please contact support."}</span>
+          <CustomerSupportReference value={correlationId} compact />
+        </div>
+      )}
+
+      {(status === "presentation-unavailable" || status === "error") && (
+        <div className="invoice-status is-error" role="alert">
+          <strong>Sales Invoice presentation unavailable</strong>
           <span>{message || "Sales Invoice retrieval is temporarily unavailable. Please try again shortly."}</span>
           <CustomerSupportReference value={correlationId} compact />
         </div>
@@ -3164,7 +3259,19 @@ function safeFileName(value: string): string {
   return value.replace(/[<>:"/\\|?*\u0000-\u001f]/g, "-").replace(/\s+/g, "-");
 }
 
-function ExitInstructionPanel({ summary }: { summary: ParkingSessionResolveResponse }) {
+function ExitInstructionPanel({
+  summary,
+  onRefresh,
+  isRefreshing = false,
+  refreshMessage = "",
+  correlationId
+}: {
+  summary: ParkingSessionResolveResponse;
+  onRefresh?: () => void;
+  isRefreshing?: boolean;
+  refreshMessage?: string;
+  correlationId?: string | null;
+}) {
   const instruction = summary.exitInstruction;
   const authorizationStatus = instruction?.status ?? summary.exitAuthorizationStatus;
   const exitBy = instruction?.exitBy ?? summary.exitBy ?? instruction?.expiresAt ?? summary.exitAuthorizationExpiresAt;
@@ -3190,6 +3297,14 @@ function ExitInstructionPanel({ summary }: { summary: ParkingSessionResolveRespo
         <>
           <strong>Exit authorization is being prepared</strong>
           <p>Please try again shortly.</p>
+          <p>Do not proceed to exit until authorization becomes available.</p>
+          {refreshMessage && <p className="inline-error" role="alert">{refreshMessage}</p>}
+          {onRefresh && (
+            <button type="button" className="secondary-button" disabled={isRefreshing} onClick={onRefresh}>
+              {isRefreshing ? "Refreshing completion status..." : "Refresh completion status"}
+            </button>
+          )}
+          <CustomerSupportReference value={correlationId ?? summary.correlationId} compact />
         </>
       )}
     </section>
@@ -3862,6 +3977,20 @@ function isExitAuthorizationAvailable(status?: string | null): boolean {
 
   const normalized = status.trim().toUpperCase();
   return normalized === "ISSUED" || normalized === "ACTIVE" || normalized === "AUTHORIZED";
+}
+
+function classifyReceiptPresentationError(error: ReceiptPresentationError): ReceiptPresentationStatus {
+  switch ((error.errorCode ?? "").trim().toUpperCase()) {
+    case "WEBPAY_FISCAL_ISSUANCE_NOT_FOUND":
+    case "WEBPAY_RECEIPT_PRESENTATION_NOT_READY":
+    case "POS_SERVER_RECEIPT_PRESENTATION_NOT_READY":
+    case "POS_FISCAL_DOCUMENT_ID_MISSING":
+      return "pending";
+    case "WEBPAY_FISCAL_ISSUANCE_FAILED":
+      return "issuance-failed";
+    default:
+      return "presentation-unavailable";
+  }
 }
 
 function getReturnPageMode(pathname: string): ReturnPageMode | null {
