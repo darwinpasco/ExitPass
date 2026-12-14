@@ -55,7 +55,13 @@ The deployment must not invent a hostname, reuse or broaden the POS private-key 
 ## Source validation recorded for this candidate
 
 - Central PMS focused report/RBAC regressions: 102 passed, 0 failed.
-- Central PMS complete unit suite: 2,661 passed and 22 failed; the failures remain an explicit qualification and are not represented as resolved by this feature.
+- Central PMS complete unit suite at the candidate: 2,661 passed and 22 failed. The unchanged accepted base `2e2f83cfa695a7e421388f4e60ef250d2cef5325` produced the same 22 named failures with 2,631 passed; the candidate therefore adds 30 passing tests and no new complete-suite failure.
+  - one PayMongo diagnostic source assertion finds the existing `HttpMethod.Get` status-query path;
+  - three statutory-review assertions find retained plate fields or the approval-metadata classification where older expectations require a different boundary;
+  - eleven controlled UAT void-smoke assertions receive the existing fail-closed rejection/HTTP 400 before their expected POS outcome;
+  - one Operator Console source assertion does not find the expected HR identity-mapping table reference; and
+  - six fiscal mapping assertions receive the retained `01:24:00` duration where the fixtures expect `1 hour 24 minutes`.
+  These baseline failures remain an explicit qualification and are not represented as resolved by this feature.
 - Management Platform complete unit suite: 453 passed, 0 failed.
 - Management Platform TypeScript typecheck: passed.
 - Management Platform production build: passed, with the existing chunk-size warning.
