@@ -47,6 +47,7 @@ public sealed class ManagementPlatformIdentityRbacInventoryServiceTests
             .TypicalAccessRights.Should().NotContain("statutory-discounts.payable-basis.apply");
         inventory.RoleBundles.Single(role => role.RoleKey == "operations-supervisor")
             .TypicalAccessRights.Should().Contain([
+                "pitx-submission-report.view",
                 "statutory-discounts.draft.create",
                 "shift.manage",
                 "statutory-discounts.review.queue.read",
@@ -56,7 +57,7 @@ public sealed class ManagementPlatformIdentityRbacInventoryServiceTests
             ]);
 
         var administrator = inventory.RoleBundles.Single(role => role.RoleKey == "system-administrator");
-        administrator.TypicalAccessRights.Should().Contain(["user.manage", "site.manage", "device.manage", "shift.manage", "platform-config.manage"]);
+        administrator.TypicalAccessRights.Should().Contain(["user.manage", "site.manage", "device.manage", "shift.manage", "platform-config.manage", "pitx-submission-report.view"]);
         administrator.TypicalAccessRights.Should().NotContain(permission =>
             permission.StartsWith("statutory-discounts.", StringComparison.Ordinal) ||
             permission.StartsWith("reconciliation.", StringComparison.Ordinal) ||
@@ -70,6 +71,10 @@ public sealed class ManagementPlatformIdentityRbacInventoryServiceTests
             permission.PermissionKey == "fiscal-issuance.void.command" &&
             permission.Status == "target-only" &&
             permission.MappedPolicies.Count == 0);
+        inventory.Permissions.Should().Contain(permission =>
+            permission.PermissionKey == "pitx-submission-report.view" &&
+            permission.Status == "implemented" &&
+            permission.MappedPolicies.Contains("ManagementPlatformPitxSubmissionReportRead"));
     }
 
     [Fact]

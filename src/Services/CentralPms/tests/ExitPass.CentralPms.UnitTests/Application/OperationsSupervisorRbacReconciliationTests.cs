@@ -37,7 +37,7 @@ public sealed class OperationsSupervisorRbacReconciliationTests
         source.Should().Contain("OPERATIONS_SUPERVISOR_CANONICAL_PARITY");
         source.Should().Contain("operations_supervisor_expected_permissions");
         source.Should().Contain("INSERT INTO identity.role_permissions");
-        source.Should().Contain("OPERATIONS_SUPERVISOR_PERMISSION_COUNT_NOT_30");
+        source.Should().Contain("OPERATIONS_SUPERVISOR_PERMISSION_COUNT_NOT_31");
         source.Should().Contain("INCOMPATIBLE_ACTIVE_OPERATIONS_SUPERVISOR_USER_TYPE");
         source.Should().Contain("OPERATIONS_SUPERVISOR_SCOPE_MUST_REMAIN_SITE_ONLY");
         source.Should().Contain("authorization_epoch = user_record.authorization_epoch + 1");
@@ -60,7 +60,7 @@ public sealed class OperationsSupervisorRbacReconciliationTests
             "Validate_CentralPmsOperationsSupervisorRbacReconciliation_v1.3.sql");
 
         source.Should().Contain("EFFECTIVE_PERMISSION_PARITY_FAILED");
-        source.Should().Contain("OPERATIONS_SUPERVISOR_PERMISSION_COUNT_NOT_30");
+        source.Should().Contain("OPERATIONS_SUPERVISOR_PERMISSION_COUNT_NOT_31");
         source.Should().Contain("OPERATIONS_SUPERVISOR_PERMISSION_SET_INVALID");
         source.Should().Contain("OPERATIONS_SUPERVISOR_HAS_CASHIER_OR_INITIATOR_AUTHORITY");
         source.Should().Contain("OPERATIONS_SUPERVISOR_HAS_ADMINISTRATIVE_PRIVILEGE");

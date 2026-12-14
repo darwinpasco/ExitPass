@@ -17,6 +17,7 @@ DECLARE
         'fiscal-reporting.z.generate',
         'fiscal-reporting.z.read',
         'operator-workflow-audit.view',
+        'pitx-submission-report.view',
         'projection-health.view',
         'shift.manage',
         'shift.view',
@@ -49,8 +50,8 @@ BEGIN
       AND role.human_assignable
       AND role.direct_add_user_eligible;
 
-    IF cardinality(c_expected_permissions) <> 30 THEN
-        RAISE EXCEPTION 'EXPECTED_PERMISSION_CONTRACT_NOT_30';
+    IF cardinality(c_expected_permissions) <> 31 THEN
+        RAISE EXCEPTION 'EXPECTED_PERMISSION_CONTRACT_NOT_31';
     END IF;
 
     IF (SELECT count(*)
@@ -61,8 +62,8 @@ BEGIN
           AND binding.revoked_at IS NULL
           AND binding.effective_from <= now()
           AND (binding.effective_to IS NULL OR binding.effective_to > now())
-          AND permission.permission_status::text = 'ACTIVE') <> 30 THEN
-        RAISE EXCEPTION 'OPERATIONS_SUPERVISOR_PERMISSION_COUNT_NOT_30';
+          AND permission.permission_status::text = 'ACTIVE') <> 31 THEN
+        RAISE EXCEPTION 'OPERATIONS_SUPERVISOR_PERMISSION_COUNT_NOT_31';
     END IF;
 
     IF EXISTS (

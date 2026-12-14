@@ -56,7 +56,8 @@ public sealed class ManagementPlatformIdentityRbacInventoryService : IManagement
                 "jurisdiction.view", "jurisdiction.manage", "site-tariff.view", "site-tariff.manage",
                 "device.view", "device.manage", "device-binding.view", "device-binding.manage",
                 "shift.view", "shift.manage", "pos-server-config.view", "pos-server-config.manage",
-                "connector-config.view", "connector-config.manage", "platform-config.view", "platform-config.manage"
+                "connector-config.view", "connector-config.manage", "platform-config.view", "platform-config.manage",
+                "pitx-submission-report.view"
             ],
             [
                 "No automatic statutory discount approval.",
@@ -83,7 +84,8 @@ public sealed class ManagementPlatformIdentityRbacInventoryService : IManagement
                 "fiscal-issuance.status.read",
                 "fiscal-issuance.void.command",
                 "operator-workflow-audit.view",
-                "shift.view", "shift.manage", "projection-health.view", "vendor-acknowledgments.view"
+                "shift.view", "shift.manage", "projection-health.view", "vendor-acknowledgments.view",
+                "pitx-submission-report.view"
             ],
             [
                 "No user/RBAC administration.",
@@ -329,6 +331,7 @@ public sealed class ManagementPlatformIdentityRbacInventoryService : IManagement
         ("reports.view", "Reports view", "Audit / reconciliation / reporting"),
         ("reports.export", "Reports export", "Audit / reconciliation / reporting"),
         ("dashboard.view", "Dashboard view", "Audit / reconciliation / reporting"),
+        ("pitx-submission-report.view", "PITX submission report view", "Audit / reconciliation / reporting"),
         ("executive-summary.view", "Executive summary view", "Audit / reconciliation / reporting"),
         ("management-platform.identity-rbac.inventory.read", "Identity/RBAC inventory read", "Administration"),
         ("user.view", "User view", "Administration"),

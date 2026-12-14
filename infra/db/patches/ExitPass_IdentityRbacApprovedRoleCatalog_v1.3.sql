@@ -60,7 +60,8 @@ INSERT INTO identity.permissions (
     created_by_service_identity_id, updated_by_service_identity_id)
 VALUES
 (gen_random_uuid(),'parking-attendant.operate','Operate Native Parking App','Perform assigned-site/device parking-attendant work.','parking-app','operate','ACTIVE',true,true,'1f2ffdfb-c4a9-5a00-a656-9f3a132b1978','1f2ffdfb-c4a9-5a00-a656-9f3a132b1978'),
-(gen_random_uuid(),'apt.cashier.operate','Operate APT cashier','Perform assigned-site/terminal APT cashier work.','apt','operate','ACTIVE',true,true,'1f2ffdfb-c4a9-5a00-a656-9f3a132b1978','1f2ffdfb-c4a9-5a00-a656-9f3a132b1978')
+(gen_random_uuid(),'apt.cashier.operate','Operate APT cashier','Perform assigned-site/terminal APT cashier work.','apt','operate','ACTIVE',true,true,'1f2ffdfb-c4a9-5a00-a656-9f3a132b1978','1f2ffdfb-c4a9-5a00-a656-9f3a132b1978'),
+(gen_random_uuid(),'pitx-submission-report.view','View PITX submission report','Read assigned-site PITX submission summaries and evidence through Management Platform.','pitx-submission-report','view','ACTIVE',true,true,'1f2ffdfb-c4a9-5a00-a656-9f3a132b1978','1f2ffdfb-c4a9-5a00-a656-9f3a132b1978')
 ON CONFLICT ON CONSTRAINT uq_permissions__permission_code DO UPDATE
 SET permission_name=EXCLUDED.permission_name,
     permission_description=EXCLUDED.permission_description,
@@ -80,6 +81,7 @@ CREATE TEMP TABLE approved_role_permissions (
 -- Operator Console authorization denies them even when they appear in a role union.
 INSERT INTO approved_role_permissions VALUES
 ('SYSTEM_ADMINISTRATOR','management-platform.identity-rbac.inventory.read'),
+('SYSTEM_ADMINISTRATOR','pitx-submission-report.view'),
 ('SYSTEM_ADMINISTRATOR','user.view'),('SYSTEM_ADMINISTRATOR','user.manage'),
 ('SYSTEM_ADMINISTRATOR','rbac.view'),('SYSTEM_ADMINISTRATOR','rbac.manage'),
 ('SYSTEM_ADMINISTRATOR','role.view'),('SYSTEM_ADMINISTRATOR','role.manage'),
@@ -119,6 +121,7 @@ INSERT INTO approved_role_permissions VALUES
 ('OPERATIONS_SUPERVISOR','fiscal-issuance.status.read'),
 ('OPERATIONS_SUPERVISOR','fiscal-issuance.void.command'),
 ('OPERATIONS_SUPERVISOR','operator-workflow-audit.view'),
+('OPERATIONS_SUPERVISOR','pitx-submission-report.view'),
 ('OPERATIONS_SUPERVISOR','projection-health.view'),
 ('OPERATIONS_SUPERVISOR','vendor-acknowledgments.view'),
 ('OPERATIONS_SUPERVISOR','ticket.lookup'),

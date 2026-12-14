@@ -1,0 +1,87 @@
+{
+  "contractId": "management-platform-pitx-submission-report:v1",
+  "owner": "Central PMS",
+  "browserConsumer": "ExitPass Management Platform",
+  "retainedEvidenceOwner": "PITX integration middleware",
+  "routes": [
+    {
+      "operationId": "ListManagementPitxSubmissionReportSites",
+      "method": "GET",
+      "path": "/v1/management-platform/reports/pitx-submissions/sites",
+      "mutation": false
+    },
+    {
+      "operationId": "ListManagementPitxSubmissions",
+      "method": "GET",
+      "path": "/v1/management-platform/reports/pitx-submissions",
+      "requiredQuery": ["siteReference", "page", "pageSize"],
+      "optionalQuery": ["fromBusinessDate", "throughBusinessDate", "invoiceNumber", "terminalId", "status", "search"],
+      "mutation": false
+    },
+    {
+      "operationId": "GetManagementPitxSubmissionDetail",
+      "method": "GET",
+      "path": "/v1/management-platform/reports/pitx-submissions/{deliveryId}",
+      "requiredQuery": ["siteReference"],
+      "mutation": false
+    }
+  ],
+  "authorization": {
+    "permission": "pitx-submission-report.view",
+    "policy": "ManagementPlatformPitxSubmissionReportRead",
+    "allowedRoles": {
+      "SYSTEM_ADMINISTRATOR": ["GLOBAL"],
+      "OPERATIONS_SUPERVISOR": ["SITE"]
+    },
+    "sessionSource": "authenticated Management Platform server-side human session",
+    "clientActorPermissionOrScopeHeadersTrusted": false,
+    "authorizationBeforeSourceRead": true,
+    "concealedSiteOrDetailResponse": 404
+  },
+  "featureControl": {
+    "configurationSection": "ManagementPlatform:PitxSubmissionReporting",
+    "defaultEnabled": false,
+    "failClosed": true
+  },
+  "middlewareTransport": {
+    "method": "POST",
+    "path": "/v1/operations/submission-report/query",
+    "humanActorOrPopulationSuppliedByCentral": false,
+    "authentication": ["configured service identity", "dedicated PITX report-read key"],
+    "redirectsCookiesAndProxy": false,
+    "browserReachable": false,
+    "storeOrSqliteAccessByCentral": false
+  },
+  "snapshot": {
+    "cutoff": "one middleware WAL snapshot per request",
+    "totalsRowsAndDetailShareCutoff": true,
+    "crossRequestCursorPinning": false,
+    "businessDateSource": "retained fiscal BusinessDate"
+  },
+  "primaryStates": [
+    "Pending", "Ready", "Submitting", "Acknowledged", "AwaitingFinalStatus",
+    "RetryPending", "Accepted", "Rejected", "Unknown", "Held", "Excluded"
+  ],
+  "overlappingMilestones": ["RecordsWithReceipt", "RecordsWithFinalAcceptance"],
+  "responseBoundaries": {
+    "receiptFlagSource": "retained verified acknowledgment evidence",
+    "finalityFlagSource": "retained verified final evidence",
+    "ledgerStateSeparateFromPrimaryState": true,
+    "missingOrCorruptExpectedProof": "Held with evidence warning",
+    "zeroPayableRemainsZero": true,
+    "unknownPayable": "null with reason",
+    "invoiceTimestamps": ["FiscalNumberAssignedAtUtc", "SourceEffectiveAtUtc", "InvoiceTimestampProvenance"],
+    "typedEvidence": [
+      "submitted transaction checksum", "submitted envelope checksum", "checksum basis",
+      "receipt and final transaction/reference/status", "rule version", "validation status",
+      "job status", "void value and presence", "HTTP status", "success indicator"
+    ]
+  },
+  "forbiddenOperations": [
+    "submit", "observe", "retry", "grant", "recover", "reconcile", "activate", "control mutation"
+  ],
+  "forbiddenResponseData": [
+    "raw provider JSON", "customer identity evidence", "credentials", "tokens",
+    "service secret", "SQLite path", "middleware operator or population authority"
+  ]
+}

@@ -96,7 +96,9 @@ public sealed class ManagementPlatformUatIdentityRbacSeedTests
         sql.Should().Contain("role_status='RETIRED'");
         sql.Should().Contain("role_code NOT IN (SELECT role_code FROM approved_roles)");
         sql.Should().Contain("('SYSTEM_ADMINISTRATOR','site.manage')");
+        sql.Should().Contain("('SYSTEM_ADMINISTRATOR','pitx-submission-report.view')");
         sql.Should().Contain("('OPERATIONS_SUPERVISOR','statutory-discounts.decision.approve')");
+        sql.Should().Contain("('OPERATIONS_SUPERVISOR','pitx-submission-report.view')");
         sql.Should().Contain("Management Platform-only");
         sql.Should().Contain("('OPERATIONS_SUPERVISOR','shift.manage')");
         sql.Should().Contain("('SITE_OPERATOR','statutory-discounts.draft.create')");
