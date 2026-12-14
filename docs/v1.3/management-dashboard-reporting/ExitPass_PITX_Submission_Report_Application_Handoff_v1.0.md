@@ -43,14 +43,11 @@ No live database change is part of this application candidate.
 
 ## HTTPS transport deployment gap
 
-The current Dev ingress is TCP stream pass-through and has no TLS termination or Windows-host route for the PITX report reader. The reviewed middleware listener is loopback HTTP, so the containerized Central PMS cannot use it directly.
+The current Dev ingress is TCP stream pass-through and has no TLS termination or Windows-host route for the PITX report reader. The selected transport is therefore direct Kestrel HTTPS inside the existing PITX middleware host, not a new proxy, sidecar, or service.
 
-Deployment therefore requires one separately reviewed design:
+Source qualification covers the existing-host TLS implementation. Deployment still requires a production OS certificate selected from `LocalMachine\\My`, a Docker-reachable private host binding, a certificate SAN matching the configured Central PMS origin, normal Central PMS trust validation, and private-key access scoped to the existing middleware worker identity. The deployed listener and firewall rule must be limited to the reviewed report endpoint and intended private network path.
 
-- a middleware-owned TLS listener and certificate on a Docker-reachable host address, trusted by Central PMS; or
-- managed ingress TLS termination with a constrained host bridge to the loopback listener.
-
-The deployment must not invent a hostname, reuse or broaden the POS private-key ACL, enable redirects/proxy/cookies, expose the dedicated key to the browser, or weaken normal certificate and hostname validation.
+The deployment must not invent a public hostname, reuse or broaden the POS private-key ACL, enable redirects/proxy/cookies, expose the dedicated key to the browser, or weaken normal certificate and hostname validation.
 
 ## Source validation recorded for this candidate
 
