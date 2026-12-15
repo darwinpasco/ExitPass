@@ -100,6 +100,10 @@ public static class CentralPmsRbacPolicyCatalog
             [
                 "sales-invoice-report.view"
             ],
+            ["ManagementPlatformPitxSubmissionReportRead"] =
+            [
+                "pitx-submission-report.view"
+            ],
             ["FiscalReportingElectronicJournalRead"] = ["fiscal-reporting.ej.read"],
             ["FiscalReportingElectronicJournalExport"] = ["fiscal-reporting.ej.export"],
             ["FiscalReportingXRead"] = ["fiscal-reporting.x.read"],

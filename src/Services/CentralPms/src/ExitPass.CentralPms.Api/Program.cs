@@ -197,6 +197,7 @@ app.MapManagementPlatformIdentityRbacInventoryEndpoints();
 app.MapManagementPlatformIdentityAdministrationEndpoints();
 app.MapManagementStatutoryBenefitReviewEndpoints();
 app.MapManagementDashboardReportingEndpoints();
+app.MapManagementPitxSubmissionReportingEndpoints();
 app.MapManagementPlatformStatutoryDiscountPolicyCoverageEndpoints();
 app.MapManagementPlatformStatutoryEvidenceGovernanceEndpoints();
 app.MapManagementPlatformSalesInvoiceProfileAdministrationEndpoints();
@@ -960,6 +961,23 @@ static void ConfigureApplicationServices(
         new ManagementDashboardReportingService(
             serviceProvider.GetRequiredService<IManagementDashboardReportingRepository>(),
             serviceProvider.GetRequiredService<IOptions<ManagementDashboardReportingOptions>>().Value,
+            serviceProvider.GetRequiredService<TimeProvider>()));
+    var pitxSubmissionReportingOptions = builder.Configuration
+        .GetSection(ManagementPitxSubmissionReportingOptions.SectionName)
+        .Get<ManagementPitxSubmissionReportingOptions>() ?? new ManagementPitxSubmissionReportingOptions();
+    var pitxSubmissionReportingErrors = ManagementPitxSubmissionReportingRegistration.Validate(pitxSubmissionReportingOptions);
+    if (pitxSubmissionReportingErrors.Count > 0)
+    {
+        throw new InvalidOperationException(string.Join(",", pitxSubmissionReportingErrors));
+    }
+    builder.Services.AddManagementPitxSubmissionReportingHttpClient(pitxSubmissionReportingOptions);
+    builder.Services.AddScoped<IManagementPitxSubmissionAuthorizationRepository>(_ =>
+        new PostgresManagementPitxSubmissionAuthorizationRepository(mainDatabaseConnectionString));
+    builder.Services.AddScoped<IManagementPitxSubmissionReportingService>(serviceProvider =>
+        new ManagementPitxSubmissionReportingService(
+            serviceProvider.GetRequiredService<IManagementPitxSubmissionAuthorizationRepository>(),
+            serviceProvider.GetRequiredService<IManagementPitxSubmissionSource>(),
+            pitxSubmissionReportingOptions,
             serviceProvider.GetRequiredService<TimeProvider>()));
     builder.Services.AddOptions<ManagementPaymentReconciliationReportingOptions>()
         .Bind(builder.Configuration.GetSection(ManagementPaymentReconciliationReportingOptions.SectionName))

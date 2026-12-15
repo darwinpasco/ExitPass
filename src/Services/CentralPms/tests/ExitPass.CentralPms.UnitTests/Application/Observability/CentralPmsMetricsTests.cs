@@ -6,6 +6,10 @@ using Xunit;
 
 namespace ExitPass.CentralPms.UnitTests.Application.Observability;
 
+[CollectionDefinition(nameof(CentralPmsMetricsListenerCollection), DisableParallelization = true)]
+public sealed class CentralPmsMetricsListenerCollection;
+
+[Collection(nameof(CentralPmsMetricsListenerCollection))]
 public sealed class CentralPmsMetricsTests
 {
     [Fact]

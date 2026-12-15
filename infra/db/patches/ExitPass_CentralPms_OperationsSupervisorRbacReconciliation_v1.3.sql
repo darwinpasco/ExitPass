@@ -1,5 +1,5 @@
 -- ExitPass v1.3 canonical Operations Supervisor RBAC reconciliation.
--- Adds only the approved 30-permission SITE-scoped role contract.
+-- Adds only the approved 31-permission SITE-scoped role contract.
 BEGIN;
 
 SELECT pg_advisory_xact_lock(
@@ -23,6 +23,7 @@ INSERT INTO operations_supervisor_expected_permissions VALUES
     ('fiscal-reporting.z.generate'),
     ('fiscal-reporting.z.read'),
     ('operator-workflow-audit.view'),
+    ('pitx-submission-report.view'),
     ('projection-health.view'),
     ('shift.manage'),
     ('shift.view'),
@@ -329,8 +330,8 @@ BEGIN
           AND binding.revoked_at IS NULL
           AND binding.effective_from <= v_now
           AND (binding.effective_to IS NULL OR binding.effective_to > v_now)
-          AND permission.permission_status::text = 'ACTIVE') <> 30 THEN
-        RAISE EXCEPTION 'OPERATIONS_SUPERVISOR_PERMISSION_COUNT_NOT_30';
+          AND permission.permission_status::text = 'ACTIVE') <> 31 THEN
+        RAISE EXCEPTION 'OPERATIONS_SUPERVISOR_PERMISSION_COUNT_NOT_31';
     END IF;
 
     IF v_authority_changed THEN

@@ -26,6 +26,7 @@ public sealed class CentralPmsRbacPolicyCatalogTests
     [InlineData("ManagementPlatformIdentityRbacInventoryRead", "management-platform.identity-rbac.inventory.read")]
     [InlineData("ManagementPlatformPaymentReconciliationSummaryRead", "reconciliation.view")]
     [InlineData("ManagementPlatformFiscalExceptionSummaryRead", "sales-invoice-report.view")]
+    [InlineData("ManagementPlatformPitxSubmissionReportRead", "pitx-submission-report.view")]
     [InlineData("ManagementPlatformStatutoryBenefitReviewList", "statutory-discounts.review.queue.read")]
     [InlineData("ManagementPlatformStatutoryBenefitReviewDetail", "statutory-discounts.review.detail.read")]
     [InlineData("ManagementPlatformStatutoryBenefitReviewEvidence", "statutory-discounts.evidence.review.view")]
