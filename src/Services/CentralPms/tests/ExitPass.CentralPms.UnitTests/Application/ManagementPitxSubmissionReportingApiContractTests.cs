@@ -41,6 +41,15 @@ public sealed class ManagementPitxSubmissionReportingApiContractTests
     }
 
     [Fact]
+    public void BrowserRowContract_CarriesSubmittedValuesSeparatelyFromSourcePayable()
+    {
+        typeof(ManagementPitxSubmissionRow).GetProperty("SubmittedValues").Should().NotBeNull();
+        var property = typeof(ManagementPitxSubmissionRowDto).GetProperty("SubmittedValues");
+        property.Should().NotBeNull();
+        property!.PropertyType.Should().Be(typeof(IReadOnlyList<ManagementPitxSubmissionAmountDto>));
+    }
+
+    [Fact]
     public async Task DirectApiCall_WithDedicatedPermission_CanReachEndpoint()
     {
         var nextCalled = false;

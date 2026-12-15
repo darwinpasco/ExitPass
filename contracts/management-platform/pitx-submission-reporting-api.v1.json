@@ -70,6 +70,7 @@
     "missingOrCorruptExpectedProof": "Held with evidence warning",
     "zeroPayableRemainsZero": true,
     "unknownPayable": "null with reason",
+    "submittedFinancialValues": "retained canonical amount, currency, minor units, mapping version and source-total identity; an empty array remains an available empty set",
     "invoiceTimestamps": ["FiscalNumberAssignedAtUtc", "SourceEffectiveAtUtc", "InvoiceTimestampProvenance"],
     "typedEvidence": [
       "submitted transaction checksum", "submitted envelope checksum", "checksum basis",

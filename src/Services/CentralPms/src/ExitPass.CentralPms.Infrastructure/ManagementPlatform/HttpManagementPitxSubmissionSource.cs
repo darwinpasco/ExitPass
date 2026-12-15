@@ -70,13 +70,16 @@ public sealed class HttpManagementPitxSubmissionSource(
         outbound.Headers.TryAddWithoutValidation(ServiceIdentityHeader, options.ServiceIdentityId.ToString("D"));
         outbound.Headers.TryAddWithoutValidation(ApiKeyHeader, apiKey);
         outbound.Headers.TryAddWithoutValidation("X-Correlation-Id", correlationId.ToString("D"));
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        deadline.CancelAfter(TimeSpan.FromSeconds(options.TimeoutSeconds));
+        var operationToken = deadline.Token;
 
         try
         {
             using var response = await httpClient.SendAsync(
                 outbound,
                 HttpCompletionOption.ResponseHeadersRead,
-                cancellationToken).ConfigureAwait(false);
+                operationToken).ConfigureAwait(false);
             if (!response.IsSuccessStatusCode)
             {
                 return new ManagementPitxSubmissionSourceResult(
@@ -97,8 +100,9 @@ public sealed class HttpManagementPitxSubmissionSource(
                 throw new ManagementPitxSubmissionSourceUnavailableException("PITX_SUBMISSION_REPORT_RESPONSE_TOO_LARGE");
             }
 
-            await response.Content.LoadIntoBufferAsync(MaximumResponseBytes).ConfigureAwait(false);
-            var wire = await response.Content.ReadFromJsonAsync<SubmissionReportWireResult>(JsonOptions, cancellationToken)
+            var body = await ReadBoundedResponseBodyAsync(response.Content, operationToken).ConfigureAwait(false);
+            await using var bodyStream = new MemoryStream(body, writable: false);
+            var wire = await JsonSerializer.DeserializeAsync<SubmissionReportWireResult>(bodyStream, JsonOptions, operationToken)
                 .ConfigureAwait(false);
             if (wire is null || wire.Version != 1 || !SafeCode(wire.Code))
             {
@@ -110,6 +114,10 @@ public sealed class HttpManagementPitxSubmissionSource(
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
             throw;
+        }
+        catch (OperationCanceledException ex) when (deadline.IsCancellationRequested)
+        {
+            throw new ManagementPitxSubmissionSourceUnavailableException("PITX_SUBMISSION_REPORT_HOST_UNAVAILABLE", ex);
         }
         catch (ManagementPitxSubmissionSourceUnavailableException)
         {
@@ -250,6 +258,7 @@ public sealed class HttpManagementPitxSubmissionSource(
             row.HasFinalAcceptance,
             row.FinalEvidenceReference,
             row.EvidenceUnavailableReason,
+            MapAmounts(row.SubmittedValues),
             row.SubmissionAttempts,
             row.ObservationAttempts,
             row.LastSubmittedAtUtc,
@@ -270,6 +279,43 @@ public sealed class HttpManagementPitxSubmissionSource(
                 amount.AmountMinorUnits,
                 amount.MappingVersion,
                 amount.SourceTotalId);
+
+    private static async Task<byte[]> ReadBoundedResponseBodyAsync(
+        HttpContent content,
+        CancellationToken cancellationToken)
+    {
+        await using var source = await content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
+        using var buffered = new MemoryStream();
+        var chunk = new byte[81920];
+        while (true)
+        {
+            var read = await source.ReadAsync(chunk.AsMemory(), cancellationToken).ConfigureAwait(false);
+            if (read == 0)
+            {
+                break;
+            }
+
+            if (buffered.Length > MaximumResponseBytes - read)
+            {
+                throw new ManagementPitxSubmissionSourceUnavailableException("PITX_SUBMISSION_REPORT_RESPONSE_TOO_LARGE");
+            }
+
+            await buffered.WriteAsync(chunk.AsMemory(0, read), cancellationToken).ConfigureAwait(false);
+        }
+
+        return buffered.ToArray();
+    }
+
+    private static IReadOnlyList<ManagementPitxSubmissionAmount> MapAmounts(
+        IReadOnlyList<SubmissionReportWireAmount>? amounts)
+    {
+        if (amounts is null || amounts.Any(amount => amount is null))
+        {
+            throw new ManagementPitxSubmissionSourceUnavailableException("PITX_SUBMISSION_REPORT_RESPONSE_INVALID");
+        }
+
+        return amounts.Select(amount => MapAmount(amount)!).ToArray();
+    }
 
     private static ManagementPitxSubmissionEvidenceDetails? MapEvidence(SubmissionReportWireEvidenceDetails? details) =>
         details is null
@@ -459,6 +505,7 @@ public sealed class HttpManagementPitxSubmissionSource(
         bool HasFinalAcceptance,
         string? FinalEvidenceReference,
         string? EvidenceUnavailableReason,
+        IReadOnlyList<SubmissionReportWireAmount> SubmittedValues,
         long SubmissionAttempts,
         long ObservationAttempts,
         DateTimeOffset? LastSubmittedAtUtc,
@@ -604,7 +651,7 @@ public static class ManagementPitxSubmissionReportingRegistration
         services.AddSingleton(options);
         services.AddHttpClient<HttpManagementPitxSubmissionSource>(client =>
             {
-                client.Timeout = TimeSpan.FromSeconds(options.TimeoutSeconds);
+                client.Timeout = Timeout.InfiniteTimeSpan;
             })
             .ConfigurePrimaryHttpMessageHandler(() => new SocketsHttpHandler
             {

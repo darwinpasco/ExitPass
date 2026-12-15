@@ -406,6 +406,7 @@ public sealed class ManagementPitxSubmissionReportingServiceTests
             true,
             "final-18",
             null,
+            [],
             1,
             1,
             Now.AddMinutes(-10),

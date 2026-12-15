@@ -1,5 +1,6 @@
 using System.Net;
 using System.Net.Http.Json;
+using System.Text;
 using System.Text.Json;
 using ExitPass.CentralPms.Application.ManagementPlatform;
 using ExitPass.CentralPms.Infrastructure.ManagementPlatform;
@@ -115,6 +116,99 @@ public sealed class HttpManagementPitxSubmissionSourceTests
     }
 
     [Fact]
+    public async Task Read_PreservesSubmittedFinancialValuesSeparatelyFromSourcePayable()
+    {
+        using var secret = new TemporarySecret("report-key-test-value");
+        var source = Source(
+            new DelegateHandler(_ => Task.FromResult(AvailableResponse(includeSubmittedRow: true))),
+            secret);
+
+        var result = await source.ReadAsync(SiteId, Request(), CorrelationId, CancellationToken.None);
+
+        var row = result.Data!.Rows.Should().ContainSingle().Subject;
+        row.SourcePayable.Should().BeEquivalentTo(new
+        {
+            Name = "NET_PAYABLE",
+            Amount = "50.00",
+            Currency = "PHP",
+            AmountMinorUnits = 5000L
+        }, options => options.ExcludingMissingMembers());
+        row.SubmittedValues.Should().BeEquivalentTo([
+            new
+            {
+                Name = "GROSS_AMOUNT",
+                Amount = "50.00",
+                Currency = "PHP",
+                AmountMinorUnits = 5000L,
+                MappingVersion = "pitx-v1"
+            },
+            new
+            {
+                Name = "DISCOUNT_AMOUNT",
+                Amount = "0.00",
+                Currency = "PHP",
+                AmountMinorUnits = 0L,
+                MappingVersion = "pitx-v1"
+            }
+        ], options => options.ExcludingMissingMembers().WithStrictOrdering());
+    }
+
+    [Fact]
+    public async Task Read_PreservesAnEmptySubmittedValueSetAsAvailable()
+    {
+        using var secret = new TemporarySecret("report-key-test-value");
+        var source = Source(
+            new DelegateHandler(_ => Task.FromResult(AvailableResponse(
+                includeSubmittedRow: true,
+                emptySubmittedValues: true))),
+            secret);
+
+        var result = await source.ReadAsync(SiteId, Request(), CorrelationId, CancellationToken.None);
+
+        result.Data!.Rows.Should().ContainSingle().Which.SubmittedValues.Should().BeEmpty();
+    }
+
+    [Fact]
+    public async Task Read_WhenBodyStallsAfterHeaders_AppliesOneDeadlineToTheBody()
+    {
+        using var secret = new TemporarySecret("report-key-test-value");
+        var source = Source(
+            new DelegateHandler(_ => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new DelayedJsonContent(AvailablePayload(), TimeSpan.FromSeconds(2))
+            })),
+            secret,
+            timeoutSeconds: 1);
+
+        var started = DateTimeOffset.UtcNow;
+        var action = () => source.ReadAsync(SiteId, Request(), CorrelationId, CancellationToken.None);
+
+        await action.Should().ThrowAsync<ManagementPitxSubmissionSourceUnavailableException>()
+            .WithMessage("PITX_SUBMISSION_REPORT_HOST_UNAVAILABLE");
+        (DateTimeOffset.UtcNow - started).Should().BeLessThan(TimeSpan.FromMilliseconds(1750));
+    }
+
+    [Fact]
+    public async Task Read_WhenCallerCancelsDuringBody_PropagatesPromptly()
+    {
+        using var secret = new TemporarySecret("report-key-test-value");
+        var source = Source(
+            new DelegateHandler(_ => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new DelayedJsonContent(AvailablePayload(), TimeSpan.FromSeconds(2))
+            })),
+            secret,
+            timeoutSeconds: 10);
+        using var cancellation = new CancellationTokenSource(TimeSpan.FromMilliseconds(100));
+
+        var started = DateTimeOffset.UtcNow;
+        var action = () => source.ReadAsync(SiteId, Request(), CorrelationId, cancellation.Token);
+
+        await action.Should().ThrowAsync<OperationCanceledException>();
+        (DateTimeOffset.UtcNow - started).Should().BeLessThan(TimeSpan.FromSeconds(1));
+    }
+
+    [Fact]
     public async Task Read_RejectsMismatchedSiteBindingBeforeTransport()
     {
         using var secret = new TemporarySecret("report-key-test-value");
@@ -144,16 +238,21 @@ public sealed class HttpManagementPitxSubmissionSourceTests
             "PITX_SUBMISSION_REPORT_CREDENTIAL_REFERENCE_INVALID"]);
     }
 
-    private static HttpManagementPitxSubmissionSource Source(DelegateHandler handler, TemporarySecret secret) =>
-        new(new HttpClient(handler), Options(secret));
+    private static HttpManagementPitxSubmissionSource Source(
+        DelegateHandler handler,
+        TemporarySecret secret,
+        int timeoutSeconds = 10) =>
+        new(new HttpClient(handler), Options(secret, timeoutSeconds));
 
-    private static ManagementPitxSubmissionReportingOptions Options(TemporarySecret secret) => new()
+    private static ManagementPitxSubmissionReportingOptions Options(
+        TemporarySecret secret,
+        int timeoutSeconds = 10) => new()
     {
         Enabled = true,
         EnvironmentName = "DEV",
         ServiceIdentityId = ServiceIdentityId,
         SecretMountRoot = secret.Root,
-        TimeoutSeconds = 10,
+        TimeoutSeconds = timeoutSeconds,
         ObservationStaleAfterSeconds = 300,
         Endpoints =
         [
@@ -192,48 +291,103 @@ public sealed class HttpManagementPitxSubmissionSourceTests
         7,
         300);
 
-    private static HttpResponseMessage AvailableResponse(bool includeEvidence = false) => new(HttpStatusCode.OK)
+    private static HttpResponseMessage AvailableResponse(
+        bool includeEvidence = false,
+        bool includeSubmittedRow = false,
+        bool emptySubmittedValues = false) => new(HttpStatusCode.OK)
     {
-        Content = JsonContent.Create(new
-        {
-            version = 1,
-            availability = "Available",
-            code = "REPORT_AVAILABLE",
-            generatedAtUtc = DateTimeOffset.Parse("2026-12-14T04:00:10Z"),
-            data = new
-            {
-                storeId = "c79a79b7-safe-test-store",
-                configurationRevision = "dev-source-v2",
-                populationReference = "pitx-dev-safe-population",
-                cutoffUtc = DateTimeOffset.Parse("2026-12-14T04:00:00Z"),
-                monitoring = new { availability = "Available", processState = "Running", observedAtUtc = DateTimeOffset.Parse("2026-12-14T03:59:59Z"), stale = false, sourceState = "CatchingUp", outboundState = "Disabled" },
-                coverage = new[]
-                {
-                    new
-                    {
-                        streamId = StreamId,
-                        source = new { sourceInstanceId = SourceInstanceId, sitePosServerId = SitePosServerId, fiscalIdentityId = FiscalIdentityId, currencyCode = "PHP" },
-                        acquiredSequence = 18L,
-                        highWater = 18L,
-                        completedThrough = 18L,
-                        observedAtUtc = DateTimeOffset.Parse("2026-12-14T03:59:59Z"),
-                        state = "Current",
-                        stale = false,
-                        retainedContiguous = true,
-                        currentBoundedCoverage = true,
-                        limitation = "Current retained bounded coverage."
-                    }
-                },
-                summary = new { totalMatchingRecords = 0L, primaryStates = new Dictionary<string, long>(), recordsWithReceipt = 0L, recordsWithFinalAcceptance = 0L },
-                offset = 0,
-                limit = 50,
-                hasMore = false,
-                rows = Array.Empty<object>(),
-                history = EvidenceHistory(includeEvidence),
-                limitation = "Read-only retained evidence."
-            }
-        })
+        Content = JsonContent.Create(AvailablePayload(includeEvidence, includeSubmittedRow, emptySubmittedValues))
     };
+
+    private static object AvailablePayload(
+        bool includeEvidence = false,
+        bool includeSubmittedRow = false,
+        bool emptySubmittedValues = false) => new
+    {
+        version = 1,
+        availability = "Available",
+        code = "REPORT_AVAILABLE",
+        generatedAtUtc = DateTimeOffset.Parse("2026-12-14T04:00:10Z"),
+        data = new
+        {
+            storeId = "c79a79b7-safe-test-store",
+            configurationRevision = "dev-source-v2",
+            populationReference = "pitx-dev-safe-population",
+            cutoffUtc = DateTimeOffset.Parse("2026-12-14T04:00:00Z"),
+            monitoring = new { availability = "Available", processState = "Running", observedAtUtc = DateTimeOffset.Parse("2026-12-14T03:59:59Z"), stale = false, sourceState = "CatchingUp", outboundState = "Disabled" },
+            coverage = new[]
+            {
+                new
+                {
+                    streamId = StreamId,
+                    source = new { sourceInstanceId = SourceInstanceId, sitePosServerId = SitePosServerId, fiscalIdentityId = FiscalIdentityId, currencyCode = "PHP" },
+                    acquiredSequence = 18L,
+                    highWater = 18L,
+                    completedThrough = 18L,
+                    observedAtUtc = DateTimeOffset.Parse("2026-12-14T03:59:59Z"),
+                    state = "Current",
+                    stale = false,
+                    retainedContiguous = true,
+                    currentBoundedCoverage = true,
+                    limitation = "Current retained bounded coverage."
+                }
+            },
+            summary = new { totalMatchingRecords = includeSubmittedRow ? 1L : 0L, primaryStates = new Dictionary<string, long>(), recordsWithReceipt = 0L, recordsWithFinalAcceptance = 0L },
+            offset = 0,
+            limit = 50,
+            hasMore = false,
+            rows = includeSubmittedRow ? SubmittedRows(emptySubmittedValues) : Array.Empty<object>(),
+            history = EvidenceHistory(includeEvidence),
+            limitation = "Read-only retained evidence."
+        }
+    };
+
+    private static object[] SubmittedRows(bool emptySubmittedValues = false) =>
+    [
+        new
+        {
+            eventId = Guid.Parse("55000000-0000-4000-8000-000000000020"),
+            deliveryId = Guid.Parse("55000000-0000-4000-8000-000000000021"),
+            streamId = StreamId,
+            sourceSequence = 18L,
+            operation = "SALES_INVOICE_ISSUED",
+            sourceEventReference = "event-18",
+            documentId = Guid.Parse("55000000-0000-4000-8000-000000000022"),
+            invoiceNumber = "SI-00000000000018",
+            businessDate = "2026-12-10",
+            fiscalNumberAssignedAtUtc = "2026-12-10T10:11:12Z",
+            sourceEffectiveAtUtc = "2026-12-10T10:12:13Z",
+            invoiceTimestampProvenance = "RETAINED_SOURCE_FACT",
+            terminalId = TerminalId,
+            currency = "PHP",
+            sourcePaymentChannel = "WEBPAY",
+            sourcePayable = new { name = "NET_PAYABLE", amount = "50.00", currency = "PHP", minorUnitScale = 2, amountMinorUnits = 5000L, mappingVersion = "pitx-v1", sourceTotalId = Guid.Parse("55000000-0000-4000-8000-000000000023") },
+            sourcePayableUnavailableReason = (string?)null,
+            state = "Accepted",
+            ledgerState = "FinallyAccepted",
+            acquisitionState = "Acquired",
+            sourceEligibility = "Eligible",
+            hasReceipt = true,
+            receiptReference = "receipt-safe-18",
+            hasFinalAcceptance = true,
+            finalEvidenceReference = "final-safe-18",
+            evidenceUnavailableReason = (string?)null,
+            submittedValues = emptySubmittedValues
+                ? Array.Empty<object>()
+                : new object[] {
+                new { name = "GROSS_AMOUNT", amount = "50.00", currency = "PHP", minorUnitScale = 2, amountMinorUnits = 5000L, mappingVersion = "pitx-v1", sourceTotalId = (Guid?)null },
+                new { name = "DISCOUNT_AMOUNT", amount = "0.00", currency = "PHP", minorUnitScale = 2, amountMinorUnits = 0L, mappingVersion = "pitx-v1", sourceTotalId = (Guid?)null }
+            },
+            submissionAttempts = 1L,
+            observationAttempts = 1L,
+            lastSubmittedAtUtc = "2026-12-10T10:13:00Z",
+            acknowledgedAtUtc = "2026-12-10T10:13:01Z",
+            lastObservedAtUtc = "2026-12-10T10:14:00Z",
+            acceptedAtUtc = "2026-12-10T10:14:00Z",
+            blockers = Array.Empty<string>(),
+            exceptions = Array.Empty<string>()
+        }
+    ];
 
     private static object? EvidenceHistory(bool includeEvidence) => includeEvidence
         ? new
@@ -284,6 +438,93 @@ public sealed class HttpManagementPitxSubmissionSourceTests
             CallCount++;
             return callback(request);
         }
+    }
+
+    private sealed class DelayedJsonContent(object payload, TimeSpan delay) : HttpContent
+    {
+        private readonly byte[] _bytes = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(payload));
+
+        protected override Task<Stream> CreateContentReadStreamAsync() =>
+            Task.FromResult<Stream>(new DelayedReadStream(_bytes, delay));
+
+        protected override Task<Stream> CreateContentReadStreamAsync(CancellationToken cancellationToken) =>
+            Task.FromResult<Stream>(new DelayedReadStream(_bytes, delay));
+
+        protected override Task SerializeToStreamAsync(Stream stream, TransportContext? context) =>
+            WriteAsync(stream, CancellationToken.None);
+
+        protected override Task SerializeToStreamAsync(
+            Stream stream,
+            TransportContext? context,
+            CancellationToken cancellationToken) =>
+            WriteAsync(stream, cancellationToken);
+
+        protected override bool TryComputeLength(out long length)
+        {
+            length = -1;
+            return false;
+        }
+
+        private async Task WriteAsync(Stream stream, CancellationToken cancellationToken)
+        {
+            await Task.Delay(delay, cancellationToken);
+            await stream.WriteAsync(_bytes, cancellationToken);
+        }
+    }
+
+    private sealed class DelayedReadStream(byte[] bytes, TimeSpan delay) : Stream
+    {
+        private int _offset;
+        private bool _delayed;
+
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => bytes.Length;
+        public override long Position
+        {
+            get => _offset;
+            set => throw new NotSupportedException();
+        }
+
+        public override async ValueTask<int> ReadAsync(
+            Memory<byte> buffer,
+            CancellationToken cancellationToken = default)
+        {
+            if (!_delayed)
+            {
+                _delayed = true;
+                await Task.Delay(delay, cancellationToken);
+            }
+
+            var count = Math.Min(buffer.Length, bytes.Length - _offset);
+            if (count == 0)
+            {
+                return 0;
+            }
+
+            bytes.AsMemory(_offset, count).CopyTo(buffer);
+            _offset += count;
+            return count;
+        }
+
+        public override async Task<int> ReadAsync(
+            byte[] buffer,
+            int offset,
+            int count,
+            CancellationToken cancellationToken)
+        {
+            var read = await ReadAsync(buffer.AsMemory(offset, count), cancellationToken);
+            return read;
+        }
+
+        public override int Read(byte[] buffer, int offset, int count) =>
+            throw new NotSupportedException();
+
+        public override void Flush() => throw new NotSupportedException();
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
     }
 
     private sealed class TemporarySecret : IDisposable

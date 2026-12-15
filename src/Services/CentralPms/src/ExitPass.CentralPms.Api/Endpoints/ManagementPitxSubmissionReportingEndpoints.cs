@@ -306,6 +306,7 @@ public static class ManagementPitxSubmissionReportingEndpoints
             row.HasFinalAcceptance,
             row.FinalEvidenceReference,
             row.EvidenceUnavailableReason,
+            row.SubmittedValues.Select(amount => ToContract(amount)!).ToArray(),
             row.SubmissionAttempts,
             row.ObservationAttempts,
             row.LastSubmittedAtUtc,

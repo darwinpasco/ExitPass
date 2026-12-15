@@ -110,6 +110,7 @@ public sealed record ManagementPitxSubmissionRowDto(
     bool HasFinalAcceptance,
     string? FinalEvidenceReference,
     string? EvidenceUnavailableReason,
+    IReadOnlyList<ManagementPitxSubmissionAmountDto> SubmittedValues,
     long SubmissionAttempts,
     long ObservationAttempts,
     DateTimeOffset? LastSubmittedAtUtc,
