@@ -2,9 +2,14 @@ using System.Net;
 using System.Net.Http.Json;
 using System.Text;
 using System.Text.Json;
+using ExitPass.CentralPms.Api.Endpoints;
 using ExitPass.CentralPms.Application.ManagementPlatform;
 using ExitPass.CentralPms.Infrastructure.ManagementPlatform;
 using FluentAssertions;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Routing;
+using Microsoft.Extensions.DependencyInjection;
 using Xunit;
 
 namespace ExitPass.CentralPms.UnitTests.Infrastructure;
@@ -169,6 +174,62 @@ public sealed class HttpManagementPitxSubmissionSourceTests
     }
 
     [Fact]
+    public async Task Read_ThroughManagementEndpoint_PreservesSubmittedFinancialValuesInHttpJson()
+    {
+        using var secret = new TemporarySecret("report-key-test-value");
+        var source = Source(
+            new DelegateHandler(_ => Task.FromResult(AvailableResponse(includeSubmittedRow: true))),
+            secret);
+        var options = Options(secret);
+        var service = new ManagementPitxSubmissionReportingService(
+            new AuthorizedSiteRepository(),
+            source,
+            options,
+            TimeProvider.System);
+        var builder = WebApplication.CreateBuilder();
+        builder.Services.AddSingleton<IIdentityAdministrationActorAccessor>(new FixedActorAccessor());
+        builder.Services.AddSingleton<IManagementPitxSubmissionReportingService>(service);
+        await using var app = builder.Build();
+        app.MapManagementPitxSubmissionReportingEndpoints();
+
+        var endpoint = ((IEndpointRouteBuilder)app).DataSources
+            .SelectMany(dataSource => dataSource.Endpoints)
+            .Single(candidate => string.Equals(
+                candidate.Metadata.GetMetadata<IEndpointNameMetadata>()?.EndpointName,
+                "ListManagementPitxSubmissions",
+                StringComparison.Ordinal));
+        var context = new DefaultHttpContext
+        {
+            RequestServices = app.Services
+        };
+        context.Request.Method = HttpMethods.Get;
+        context.Request.Path = "/v1/management-platform/reports/pitx-submissions";
+        context.Request.QueryString = QueryString.Create("siteReference", SiteId.ToString("D"));
+        context.Request.Headers["X-Correlation-Id"] = CorrelationId.ToString("D");
+        context.Response.Body = new MemoryStream();
+
+        await endpoint.RequestDelegate!(context);
+
+        context.Response.StatusCode.Should().Be(StatusCodes.Status200OK);
+        context.Response.Body.Position = 0;
+        using var document = await JsonDocument.ParseAsync(context.Response.Body);
+        var submitted = document.RootElement.GetProperty("rows")[0].GetProperty("submittedValues");
+        submitted.GetArrayLength().Should().Be(2);
+        submitted[0].GetProperty("name").GetString().Should().Be("GROSS_AMOUNT");
+        submitted[0].GetProperty("amount").GetString().Should().Be("50.00");
+        submitted[0].GetProperty("currency").GetString().Should().Be("PHP");
+        submitted[0].GetProperty("mappingVersion").GetString().Should().Be("pitx-v1");
+        submitted[0].GetProperty("sourceTotalId").GetGuid().Should().Be(
+            Guid.Parse("55000000-0000-4000-8000-000000000024"));
+        submitted[1].GetProperty("name").GetString().Should().Be("DISCOUNT_AMOUNT");
+        submitted[1].GetProperty("amount").GetString().Should().Be("0.00");
+        submitted[1].GetProperty("currency").GetString().Should().Be("PHP");
+        submitted[1].GetProperty("amountMinorUnits").GetInt64().Should().Be(0L);
+        submitted[1].GetProperty("mappingVersion").GetString().Should().Be("pitx-v1");
+        submitted[1].GetProperty("sourceTotalId").ValueKind.Should().Be(JsonValueKind.Null);
+    }
+
+    [Fact]
     public async Task Read_WhenBodyStallsAfterHeaders_AppliesOneDeadlineToTheBody()
     {
         using var secret = new TemporarySecret("report-key-test-value");
@@ -192,20 +253,39 @@ public sealed class HttpManagementPitxSubmissionSourceTests
     public async Task Read_WhenCallerCancelsDuringBody_PropagatesPromptly()
     {
         using var secret = new TemporarySecret("report-key-test-value");
+        var content = new DelayedJsonContent(AvailablePayload(), TimeSpan.FromSeconds(2));
         var source = Source(
             new DelegateHandler(_ => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
             {
-                Content = new DelayedJsonContent(AvailablePayload(), TimeSpan.FromSeconds(2))
+                Content = content
             })),
             secret,
             timeoutSeconds: 10);
-        using var cancellation = new CancellationTokenSource(TimeSpan.FromMilliseconds(100));
+        using var cancellation = new CancellationTokenSource();
+        var read = source.ReadAsync(SiteId, Request(), CorrelationId, cancellation.Token);
 
-        var started = DateTimeOffset.UtcNow;
-        var action = () => source.ReadAsync(SiteId, Request(), CorrelationId, cancellation.Token);
+        try
+        {
+            await content.BodyReadStarted.WaitAsync(TimeSpan.FromSeconds(1));
+            var started = DateTimeOffset.UtcNow;
+            cancellation.Cancel();
 
-        await action.Should().ThrowAsync<OperationCanceledException>();
-        (DateTimeOffset.UtcNow - started).Should().BeLessThan(TimeSpan.FromSeconds(1));
+            var action = async () => await read;
+            await action.Should().ThrowAsync<OperationCanceledException>();
+            (DateTimeOffset.UtcNow - started).Should().BeLessThan(TimeSpan.FromSeconds(1));
+        }
+        finally
+        {
+            cancellation.Cancel();
+            try
+            {
+                await read.WaitAsync(TimeSpan.FromSeconds(1));
+            }
+            catch (Exception)
+            {
+                // Bounded cleanup only; the assertion above owns the observed cancellation result.
+            }
+        }
     }
 
     [Fact]
@@ -332,7 +412,7 @@ public sealed class HttpManagementPitxSubmissionSourceTests
                     limitation = "Current retained bounded coverage."
                 }
             },
-            summary = new { totalMatchingRecords = includeSubmittedRow ? 1L : 0L, primaryStates = new Dictionary<string, long>(), recordsWithReceipt = 0L, recordsWithFinalAcceptance = 0L },
+            summary = new { totalMatchingRecords = includeSubmittedRow ? 1L : 0L, primaryStates = PrimaryStates(includeSubmittedRow), recordsWithReceipt = 0L, recordsWithFinalAcceptance = 0L },
             offset = 0,
             limit = 50,
             hasMore = false,
@@ -375,7 +455,7 @@ public sealed class HttpManagementPitxSubmissionSourceTests
             submittedValues = emptySubmittedValues
                 ? Array.Empty<object>()
                 : new object[] {
-                new { name = "GROSS_AMOUNT", amount = "50.00", currency = "PHP", minorUnitScale = 2, amountMinorUnits = 5000L, mappingVersion = "pitx-v1", sourceTotalId = (Guid?)null },
+                new { name = "GROSS_AMOUNT", amount = "50.00", currency = "PHP", minorUnitScale = 2, amountMinorUnits = 5000L, mappingVersion = "pitx-v1", sourceTotalId = (Guid?)Guid.Parse("55000000-0000-4000-8000-000000000024") },
                 new { name = "DISCOUNT_AMOUNT", amount = "0.00", currency = "PHP", minorUnitScale = 2, amountMinorUnits = 0L, mappingVersion = "pitx-v1", sourceTotalId = (Guid?)null }
             },
             submissionAttempts = 1L,
@@ -388,6 +468,12 @@ public sealed class HttpManagementPitxSubmissionSourceTests
             exceptions = Array.Empty<string>()
         }
     ];
+
+    private static IReadOnlyDictionary<string, long> PrimaryStates(bool includeSubmittedRow) =>
+        ManagementPitxSubmissionReportingValues.SupportedStates.ToDictionary(
+            state => state,
+            state => includeSubmittedRow && string.Equals(state, "Accepted", StringComparison.Ordinal) ? 1L : 0L,
+            StringComparer.Ordinal);
 
     private static object? EvidenceHistory(bool includeEvidence) => includeEvidence
         ? new
@@ -443,12 +529,15 @@ public sealed class HttpManagementPitxSubmissionSourceTests
     private sealed class DelayedJsonContent(object payload, TimeSpan delay) : HttpContent
     {
         private readonly byte[] _bytes = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(payload));
+        private readonly TaskCompletionSource _bodyReadStarted = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public Task BodyReadStarted => _bodyReadStarted.Task;
 
         protected override Task<Stream> CreateContentReadStreamAsync() =>
-            Task.FromResult<Stream>(new DelayedReadStream(_bytes, delay));
+            Task.FromResult<Stream>(new DelayedReadStream(_bytes, delay, _bodyReadStarted));
 
         protected override Task<Stream> CreateContentReadStreamAsync(CancellationToken cancellationToken) =>
-            Task.FromResult<Stream>(new DelayedReadStream(_bytes, delay));
+            Task.FromResult<Stream>(new DelayedReadStream(_bytes, delay, _bodyReadStarted));
 
         protected override Task SerializeToStreamAsync(Stream stream, TransportContext? context) =>
             WriteAsync(stream, CancellationToken.None);
@@ -472,7 +561,10 @@ public sealed class HttpManagementPitxSubmissionSourceTests
         }
     }
 
-    private sealed class DelayedReadStream(byte[] bytes, TimeSpan delay) : Stream
+    private sealed class DelayedReadStream(
+        byte[] bytes,
+        TimeSpan delay,
+        TaskCompletionSource bodyReadStarted) : Stream
     {
         private int _offset;
         private bool _delayed;
@@ -494,6 +586,7 @@ public sealed class HttpManagementPitxSubmissionSourceTests
             if (!_delayed)
             {
                 _delayed = true;
+                bodyReadStarted.TrySetResult();
                 await Task.Delay(delay, cancellationToken);
             }
 
@@ -525,6 +618,31 @@ public sealed class HttpManagementPitxSubmissionSourceTests
         public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
         public override void SetLength(long value) => throw new NotSupportedException();
         public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+    }
+
+    private sealed class FixedActorAccessor : IIdentityAdministrationActorAccessor
+    {
+        public IdentityAdministrationActor? Current { get; } =
+            new(Guid.Parse("55000000-0000-4000-8000-000000000030"), Guid.Parse("55000000-0000-4000-8000-000000000031"));
+    }
+
+    private sealed class AuthorizedSiteRepository : IManagementPitxSubmissionAuthorizationRepository
+    {
+        public Task<ManagementPitxSubmissionAuthorizationResult> ResolveSitesAsync(
+            ManagementPitxSubmissionActor actor,
+            string permission,
+            CancellationToken cancellationToken) =>
+            Task.FromResult(new ManagementPitxSubmissionAuthorizationResult(
+                ManagementPitxSubmissionAuthorizationStatus.Resolved,
+                [new ManagementPitxSubmissionSite(
+                    SiteId,
+                    "PITX Level 3",
+                    Guid.Parse("55000000-0000-4000-8000-000000000032"),
+                    "PITX")]));
+
+        public Task RecordAuditAsync(
+            ManagementPitxSubmissionAuditRecord record,
+            CancellationToken cancellationToken) => Task.CompletedTask;
     }
 
     private sealed class TemporarySecret : IDisposable
