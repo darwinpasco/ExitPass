@@ -159,8 +159,8 @@ public sealed class PostgresManagementPitxSubmissionAuthorizationRepository
                 source_service_name,
                 source_channel,
                 actor_user_id,
-                site_id,
                 summary,
+                details_ref,
                 occurred_at,
                 recorded_at,
                 correlation_id,
@@ -171,16 +171,16 @@ public sealed class PostgresManagementPitxSubmissionAuthorizationRepository
                 'SECURITY_RELEVANT',
                 @event_result::audit.audit_event_result_enum,
                 @reason_code,
-                'PitxSubmissionReport',
+                @target_entity_type,
                 @target_id,
-                'HumanSession',
-                @human_session_id,
+                @related_entity_type,
+                @related_id,
                 'reporting',
                 'central-pms',
                 'MANAGEMENT_PLATFORM',
                 @actor_user_id,
-                @site_id,
                 @summary,
+                @details_ref,
                 @occurred_at,
                 now(),
                 @correlation_id,
@@ -189,21 +189,22 @@ public sealed class PostgresManagementPitxSubmissionAuthorizationRepository
 
         try
         {
+            var entities = ResolveAuditEntityReferences(record);
             await using var connection = new NpgsqlConnection(_connectionString);
             await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
             await using var command = new NpgsqlCommand(sql, connection);
             command.Parameters.AddWithValue("event_type", record.EventType);
             command.Parameters.AddWithValue("event_result", record.Result);
             command.Parameters.AddWithValue("reason_code", record.ReasonCode);
-            command.Parameters.Add("target_id", NpgsqlDbType.Uuid).Value = record.DeliveryId.HasValue
-                ? record.DeliveryId.Value
-                : record.SiteId.HasValue
-                    ? record.SiteId.Value
-                    : DBNull.Value;
-            command.Parameters.AddWithValue("human_session_id", record.HumanSessionId);
+            command.Parameters.AddWithValue("target_entity_type", entities.TargetEntityType);
+            command.Parameters.Add("target_id", NpgsqlDbType.Uuid).Value =
+                (object?)entities.TargetEntityId ?? DBNull.Value;
+            command.Parameters.AddWithValue("related_entity_type", entities.RelatedEntityType);
+            command.Parameters.Add("related_id", NpgsqlDbType.Uuid).Value = entities.RelatedEntityId;
             command.Parameters.AddWithValue("actor_user_id", record.ActorUserId);
-            command.Parameters.Add("site_id", NpgsqlDbType.Uuid).Value = (object?)record.SiteId ?? DBNull.Value;
             command.Parameters.AddWithValue("summary", $"PITX submission report read; result {record.Result}; reason {record.ReasonCode}.");
+            command.Parameters.Add("details_ref", NpgsqlDbType.Varchar).Value =
+                (object?)entities.DetailsReference ?? DBNull.Value;
             command.Parameters.AddWithValue("occurred_at", record.OccurredAt);
             command.Parameters.AddWithValue("correlation_id", record.CorrelationId);
             await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
@@ -213,4 +214,34 @@ public sealed class PostgresManagementPitxSubmissionAuthorizationRepository
             throw new ManagementPitxSubmissionSourceUnavailableException("The PITX report audit source is unavailable.", ex);
         }
     }
+
+    private static AuditEntityReferences ResolveAuditEntityReferences(ManagementPitxSubmissionAuditRecord record)
+    {
+        if (record.SiteId.HasValue)
+        {
+            return new AuditEntityReferences(
+                "Site",
+                record.SiteId,
+                "HumanSession",
+                record.HumanSessionId,
+                BuildDeliveryReference(record.DeliveryId));
+        }
+
+        return new AuditEntityReferences(
+            "PitxSubmissionReport",
+            null,
+            "HumanSession",
+            record.HumanSessionId,
+            BuildDeliveryReference(record.DeliveryId));
+    }
+
+    private static string? BuildDeliveryReference(Guid? deliveryId) =>
+        deliveryId.HasValue ? $"pitx-submission-delivery:{deliveryId.Value:D}" : null;
+
+    private sealed record AuditEntityReferences(
+        string TargetEntityType,
+        Guid? TargetEntityId,
+        string RelatedEntityType,
+        Guid RelatedEntityId,
+        string? DetailsReference);
 }
