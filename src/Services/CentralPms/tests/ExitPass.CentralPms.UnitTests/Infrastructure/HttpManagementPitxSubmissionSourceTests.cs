@@ -57,6 +57,7 @@ public sealed class HttpManagementPitxSubmissionSourceTests
         root.GetProperty("streamId").GetGuid().Should().Be(StreamId);
         root.GetProperty("terminalId").GetGuid().Should().Be(TerminalId);
         root.GetProperty("invoiceNumber").GetString().Should().Be("SI-00000000000018");
+        root.GetProperty("configurationRevision").ValueKind.Should().Be(JsonValueKind.Null);
         root.GetProperty("attemptOffset").GetInt32().Should().Be(7);
         root.GetProperty("controlOffset").GetInt32().Should().Be(7);
         var lowerBody = body!.ToLowerInvariant();
@@ -65,6 +66,37 @@ public sealed class HttpManagementPitxSubmissionSourceTests
         lowerBody.Should().NotContain("storepath");
         lowerBody.Should().NotContain("populationreference");
         body.Should().NotContain("report-key-test-value");
+    }
+
+    [Fact]
+    public async Task Read_ActiveV4BindingDoesNotFilterRetainedV2Rows()
+    {
+        const string activeRevision = "dev-source-report-v4";
+        const string retainedRevision = "dev-source-v2";
+        using var secret = new TemporarySecret("report-key-test-value");
+        var options = Options(secret);
+        options.Endpoints[0].ConfigurationRevision = activeRevision;
+        var handler = new DelegateHandler(async request =>
+        {
+            using var body = JsonDocument.Parse(await request.Content!.ReadAsStringAsync());
+            var recordRevisionFilter = body.RootElement.GetProperty("configurationRevision");
+            var includesRetainedRow = recordRevisionFilter.ValueKind == JsonValueKind.Null ||
+                string.Equals(recordRevisionFilter.GetString(), retainedRevision, StringComparison.Ordinal);
+            return AvailableResponse(
+                includeSubmittedRow: includesRetainedRow,
+                configurationRevision: activeRevision);
+        });
+        var source = new HttpManagementPitxSubmissionSource(new HttpClient(handler), options);
+
+        var result = await source.ReadAsync(
+            SiteId,
+            Request() with { ConfigurationRevision = activeRevision },
+            CorrelationId,
+            CancellationToken.None);
+
+        result.Availability.Should().Be(ManagementPitxSubmissionSourceAvailability.Available);
+        result.Data!.ConfigurationRevision.Should().Be(activeRevision);
+        result.Data.Rows.Should().ContainSingle();
     }
 
     [Theory]
@@ -304,6 +336,39 @@ public sealed class HttpManagementPitxSubmissionSourceTests
     }
 
     [Fact]
+    public async Task Read_RejectsMismatchedActiveRevisionBeforeTransport()
+    {
+        using var secret = new TemporarySecret("report-key-test-value");
+        var handler = new DelegateHandler(_ => Task.FromResult(AvailableResponse()));
+        var source = Source(handler, secret);
+
+        var action = () => source.ReadAsync(
+            SiteId,
+            Request() with { ConfigurationRevision = "stale-source-revision" },
+            CorrelationId,
+            CancellationToken.None);
+
+        await action.Should().ThrowAsync<ManagementPitxSubmissionSourceUnavailableException>()
+            .WithMessage("PITX_SUBMISSION_REPORT_BINDING_INVALID");
+        handler.CallCount.Should().Be(0);
+    }
+
+    [Fact]
+    public async Task Read_RejectsResponseFromUnexpectedActiveRevision()
+    {
+        using var secret = new TemporarySecret("report-key-test-value");
+        var source = Source(
+            new DelegateHandler(_ => Task.FromResult(AvailableResponse(
+                configurationRevision: "unexpected-source-revision"))),
+            secret);
+
+        var action = () => source.ReadAsync(SiteId, Request(), CorrelationId, CancellationToken.None);
+
+        await action.Should().ThrowAsync<ManagementPitxSubmissionSourceUnavailableException>()
+            .WithMessage("PITX_SUBMISSION_REPORT_POPULATION_MISMATCH");
+    }
+
+    [Fact]
     public void Validate_RequiresHttpsExactRootAndSecretInsideConfiguredMount()
     {
         using var secret = new TemporarySecret("report-key-test-value");
@@ -374,15 +439,21 @@ public sealed class HttpManagementPitxSubmissionSourceTests
     private static HttpResponseMessage AvailableResponse(
         bool includeEvidence = false,
         bool includeSubmittedRow = false,
-        bool emptySubmittedValues = false) => new(HttpStatusCode.OK)
+        bool emptySubmittedValues = false,
+        string configurationRevision = "dev-source-v2") => new(HttpStatusCode.OK)
     {
-        Content = JsonContent.Create(AvailablePayload(includeEvidence, includeSubmittedRow, emptySubmittedValues))
+        Content = JsonContent.Create(AvailablePayload(
+            includeEvidence,
+            includeSubmittedRow,
+            emptySubmittedValues,
+            configurationRevision))
     };
 
     private static object AvailablePayload(
         bool includeEvidence = false,
         bool includeSubmittedRow = false,
-        bool emptySubmittedValues = false) => new
+        bool emptySubmittedValues = false,
+        string configurationRevision = "dev-source-v2") => new
     {
         version = 1,
         availability = "Available",
@@ -391,7 +462,7 @@ public sealed class HttpManagementPitxSubmissionSourceTests
         data = new
         {
             storeId = "c79a79b7-safe-test-store",
-            configurationRevision = "dev-source-v2",
+            configurationRevision,
             populationReference = "pitx-dev-safe-population",
             cutoffUtc = DateTimeOffset.Parse("2026-12-14T04:00:00Z"),
             monitoring = new { availability = "Available", processState = "Running", observedAtUtc = DateTimeOffset.Parse("2026-12-14T03:59:59Z"), stale = false, sourceState = "CatchingUp", outboundState = "Disabled" },
