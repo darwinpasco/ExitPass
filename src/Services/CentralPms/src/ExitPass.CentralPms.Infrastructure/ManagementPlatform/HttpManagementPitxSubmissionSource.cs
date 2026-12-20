@@ -54,7 +54,8 @@ public sealed class HttpManagementPitxSubmissionSource(
                     request.FromBusinessDate,
                     request.ThroughBusinessDate,
                     request.TerminalId,
-                    request.ConfigurationRevision,
+                    // The active revision is checked locally and on the response population. The UI exposes no retained-record revision filter.
+                    null,
                     request.State,
                     request.Search,
                     request.InvoiceNumber,
@@ -402,7 +403,7 @@ public sealed class HttpManagementPitxSubmissionSource(
         DateOnly? FromBusinessDate,
         DateOnly? ThroughBusinessDate,
         Guid? TerminalId,
-        string ConfigurationRevision,
+        [property: JsonPropertyName("configurationRevision")] string? RecordConfigurationRevision,
         string? State,
         string? Search,
         string? InvoiceNumber,
