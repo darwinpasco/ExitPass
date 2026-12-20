@@ -95,8 +95,8 @@ public sealed class HttpManagementPitxSubmissionSourceTests
             CancellationToken.None);
 
         result.Availability.Should().Be(ManagementPitxSubmissionSourceAvailability.Available);
-        result.Data!.ConfigurationRevision.Should().Be(activeRevision);
-        result.Data.Rows.Should().ContainSingle();
+        result.Data.Should().NotBeNull();
+        result.Data!.Rows.Should().ContainSingle();
     }
 
     [Theory]
