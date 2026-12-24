@@ -71,6 +71,19 @@
     "zeroPayableRemainsZero": true,
     "unknownPayable": "null with reason",
     "submittedFinancialValues": "retained canonical amount, currency, minor units, mapping version and source-total identity; an empty array remains an available empty set",
+    "sourcePaymentChannel": "compatibility convenience containing the established completion channel only when that fact is Available and non-conflicting; null otherwise; never substitutes request origin",
+    "sourceFacts": {
+      "optionalForBackwardCompatibility": true,
+      "binding": "retained store, event, delivery, stream, source sequence, document, source scope and normalization fingerprint",
+      "canonicalFinancial": "typed source amounts, taxes and totals in recorded minor units; the report does not infer a currency scale or provider gross/net arithmetic",
+      "completionChannel": "independent typed fact with value, Available/Missing/Conflict state, provenance and optional reason",
+      "requestOrigin": "independent typed fact with value, Available/Missing/Conflict state, provenance and optional reason",
+      "legacyStatutorySourcePaymentChannel": "explicitly labelled retained legacy statutory source value; not the authoritative completion channel or request origin",
+      "supplement": "trusted retained evidence only, including immutable originally issued invoice values and evidence reference/hash; never fetched or reconstructed by the report"
+    },
+    "financialComparisons": "optional explicit Match/Missing/Conflict/NotComparable rules between CanonicalSource, IssuedInvoice and AsSubmitted views; no undeclared comparison or provider/business arithmetic is inferred",
+    "historicalEvidencePolicy": "persisted original issued invoices, canonical source facts and submitted values remain separate; conflicts are reported and original evidence is never silently rewritten or re-normalized",
+    "olderPayloadCompatibility": "omitting SourceFacts and FinancialComparisons remains valid and produces explicit unavailable presentation rather than inferred values",
     "invoiceTimestamps": ["FiscalNumberAssignedAtUtc", "SourceEffectiveAtUtc", "InvoiceTimestampProvenance"],
     "typedEvidence": [
       "submitted transaction checksum", "submitted envelope checksum", "checksum basis",

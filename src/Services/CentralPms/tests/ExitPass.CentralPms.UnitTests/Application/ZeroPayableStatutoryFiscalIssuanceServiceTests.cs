@@ -363,6 +363,10 @@ public sealed class ZeroPayableStatutoryFiscalIssuanceServiceTests
 
         Assert.NotNull(mapped);
         Assert.Equal("ASSISTED_PAYMENT_TERMINAL", mapped.ReferenceContext["completion_channel"]);
+        Assert.Equal(requestSourceChannel, mapped.ReferenceContext["request_origin"]);
+        Assert.Equal(
+            StatutoryDiscountSourceChannels.AssistedPaymentTerminal,
+            mapped.AppliedStatutoryFiscalFacts!.SourcePaymentChannel);
         Assert.Equal(cashierId.ToString("D"), mapped.ReferenceContext["cashier_user_id"]);
         Assert.Equal("Mara Del Carmen", mapped.ReferenceContext["cashier_display_name"]);
         Assert.Equal(AptChannelTerminalId, mapped.ChannelTerminalId);
@@ -394,6 +398,10 @@ public sealed class ZeroPayableStatutoryFiscalIssuanceServiceTests
 
         Assert.NotNull(mapped);
         Assert.Equal("WEBPAY", mapped.ReferenceContext["completion_channel"]);
+        Assert.Equal(StatutoryDiscountSourceChannels.WebPay, mapped.ReferenceContext["request_origin"]);
+        Assert.Equal(
+            StatutoryDiscountSourceChannels.WebPay,
+            mapped.AppliedStatutoryFiscalFacts!.SourcePaymentChannel);
         Assert.False(mapped.ReferenceContext.ContainsKey("cashier_user_id"));
         Assert.Equal("System", mapped.ReferenceContext["cashier_display_name"]);
         Assert.Equal(WebPayChannelTerminalId, mapped.ChannelTerminalId);

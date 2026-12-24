@@ -191,6 +191,52 @@ public sealed class HttpManagementPitxSubmissionSourceTests
     }
 
     [Fact]
+    public async Task Read_PreservesSourceFactsAndExplicitFinancialComparisonsWithoutReinterpretingThem()
+    {
+        using var secret = new TemporarySecret("report-key-test-value");
+        var source = Source(
+            new DelegateHandler(_ => Task.FromResult(AvailableResponse(
+                includeEvidence: true,
+                includeSubmittedRow: true))),
+            secret);
+
+        var result = await source.ReadAsync(SiteId, Request(), CorrelationId, CancellationToken.None);
+
+        var row = result.Data!.Rows.Should().ContainSingle().Subject;
+        row.SourceFacts!.CompletionChannel.Should().BeEquivalentTo(new
+        {
+            Value = "ASSISTED_PAYMENT_TERMINAL",
+            State = "Available",
+            Provenance = "reference_context.completion_channel"
+        }, options => options.ExcludingMissingMembers());
+        row.SourceFacts.RequestOrigin.Value.Should().Be("OPERATOR_CONSOLE");
+        row.SourceFacts.CanonicalFinancial!.Amounts.Should().ContainEquivalentOf(new
+        {
+            Name = "VAT_AMOUNT",
+            AmountMinorUnits = 0L,
+            Currency = "PHP"
+        });
+        row.SourceFacts.Supplement!.IssuedInvoice!.Amounts.Should().ContainEquivalentOf(new
+        {
+            Name = "VAT_AMOUNT",
+            AmountMinorUnits = 536L,
+            Currency = "PHP"
+        });
+        row.FinancialComparisons.Should().ContainSingle().Which.Should().BeEquivalentTo(new
+        {
+            Name = "ISSUED_INVOICE_VAT_VS_AS_SUBMITTED_VAT",
+            State = "Conflict",
+            LeftView = "IssuedInvoice",
+            RightView = "AsSubmitted",
+            LeftMinorUnits = 536L,
+            RightMinorUnits = 0L,
+            Currency = "PHP"
+        }, options => options.ExcludingMissingMembers());
+        result.Data.History!.SourceFacts.Should().BeEquivalentTo(row.SourceFacts);
+        result.Data.History.FinancialComparisons.Should().BeEquivalentTo(row.FinancialComparisons);
+    }
+
+    [Fact]
     public async Task Read_PreservesAnEmptySubmittedValueSetAsAvailable()
     {
         using var secret = new TemporarySecret("report-key-test-value");
@@ -259,6 +305,18 @@ public sealed class HttpManagementPitxSubmissionSourceTests
         submitted[1].GetProperty("amountMinorUnits").GetInt64().Should().Be(0L);
         submitted[1].GetProperty("mappingVersion").GetString().Should().Be("pitx-v1");
         submitted[1].GetProperty("sourceTotalId").ValueKind.Should().Be(JsonValueKind.Null);
+        var sourceFacts = document.RootElement.GetProperty("rows")[0].GetProperty("sourceFacts");
+        sourceFacts.GetProperty("completionChannel").GetProperty("value").GetString()
+            .Should().Be("ASSISTED_PAYMENT_TERMINAL");
+        sourceFacts.GetProperty("requestOrigin").GetProperty("value").GetString()
+            .Should().Be("OPERATOR_CONSOLE");
+        sourceFacts.GetProperty("supplement").GetProperty("issuedInvoice").GetProperty("amounts")[0]
+            .GetProperty("amountMinorUnits").GetInt64().Should().Be(536L);
+        var comparisons = document.RootElement.GetProperty("rows")[0].GetProperty("financialComparisons");
+        comparisons.GetArrayLength().Should().Be(1);
+        comparisons[0].GetProperty("state").GetString().Should().Be("Conflict");
+        comparisons[0].GetProperty("leftMinorUnits").GetInt64().Should().Be(536L);
+        comparisons[0].GetProperty("rightMinorUnits").GetInt64().Should().Be(0L);
     }
 
     [Fact]
@@ -536,7 +594,97 @@ public sealed class HttpManagementPitxSubmissionSourceTests
             lastObservedAtUtc = "2026-12-10T10:14:00Z",
             acceptedAtUtc = "2026-12-10T10:14:00Z",
             blockers = Array.Empty<string>(),
-            exceptions = Array.Empty<string>()
+            exceptions = Array.Empty<string>(),
+            sourceFacts = SourceFacts(),
+            financialComparisons = FinancialComparisons()
+        }
+    ];
+
+    private static object SourceFacts() => new
+    {
+        binding = SourceBinding(),
+        canonicalFinancial = new
+        {
+            amounts = new[]
+            {
+                new { name = "LINE_GROSS_AMOUNT", amountMinorUnits = 4464L, currency = "PHP" },
+                new { name = "VAT_AMOUNT", amountMinorUnits = 0L, currency = "PHP" }
+            },
+            taxes = Array.Empty<object>(),
+            totals = Array.Empty<object>(),
+            entitlementType = "PWD",
+            benefitClassification = "pwd_discount",
+            vatTreatment = "VAT_INCLUSIVE_NO_EXEMPTION",
+            unavailableReason = (string?)null
+        },
+        completionChannel = new
+        {
+            value = "ASSISTED_PAYMENT_TERMINAL",
+            state = "Available",
+            provenance = "reference_context.completion_channel",
+            reason = (string?)null
+        },
+        requestOrigin = new
+        {
+            value = "OPERATOR_CONSOLE",
+            state = "Available",
+            provenance = "reference_context.request_origin",
+            reason = (string?)null
+        },
+        legacyStatutorySourcePaymentChannel = "OPERATOR_CONSOLE",
+        supplementState = "Conflict",
+        supplementReason = "ISSUED_INVOICE_FINANCIAL_CONFLICT",
+        supplement = new
+        {
+            binding = SourceBinding(),
+            recordedAtUtc = "2026-12-10T10:15:00Z",
+            evidenceReference = "retained-issued-invoice-safe-18",
+            evidenceSha256 = "ABCDEF18",
+            completionChannel = new { value = "ASSISTED_PAYMENT_TERMINAL", state = "Available", provenance = "retained.reference_context.completion_channel", reason = (string?)null },
+            requestOrigin = new { value = "OPERATOR_CONSOLE", state = "Available", provenance = "retained.reference_context.request_origin", reason = (string?)null },
+            issuedInvoice = new
+            {
+                invoiceNumber = "SI-00000000000018",
+                businessDate = "2026-12-10",
+                issuedAtUtc = "2026-12-10T10:11:12Z",
+                timestampProvenance = "PERSISTED_ORIGINAL_ELECTRONIC_JOURNAL",
+                amounts = new[] { new { name = "VAT_AMOUNT", amountMinorUnits = 536L, currency = "PHP" } },
+                evidenceReference = "retained-issued-invoice-safe-18",
+                evidenceSha256 = "ABCDEF18"
+            }
+        }
+    };
+
+    private static object SourceBinding() => new
+    {
+        storeId = "c79a79b7-safe-test-store",
+        eventId = Guid.Parse("55000000-0000-4000-8000-000000000020"),
+        deliveryId = Guid.Parse("55000000-0000-4000-8000-000000000021"),
+        streamId = StreamId,
+        sourceSequence = 18L,
+        documentId = Guid.Parse("55000000-0000-4000-8000-000000000022"),
+        source = new
+        {
+            sourceInstanceId = SourceInstanceId,
+            sitePosServerId = SitePosServerId,
+            fiscalIdentityId = FiscalIdentityId,
+            currencyCode = "PHP"
+        },
+        normalizationFingerprint = "normalization-safe-18"
+    };
+
+    private static object[] FinancialComparisons() =>
+    [
+        new
+        {
+            name = "ISSUED_INVOICE_VAT_VS_AS_SUBMITTED_VAT",
+            state = "Conflict",
+            leftView = "IssuedInvoice",
+            rightView = "AsSubmitted",
+            leftMinorUnits = 536L,
+            rightMinorUnits = 0L,
+            currency = "PHP",
+            reason = "RECORDED_VALUES_DIFFER"
         }
     ];
 
@@ -582,7 +730,9 @@ public sealed class HttpManagementPitxSubmissionSourceTests
                     httpStatus = 200,
                     success = true
                 }
-            }
+            },
+            sourceFacts = SourceFacts(),
+            financialComparisons = FinancialComparisons()
         }
         : null;
 

@@ -243,6 +243,7 @@ public sealed class ZeroPayableStatutoryFiscalIssuanceService : IZeroPayableStat
             ["monetaryPaymentReceived"] = "false"
         };
         referenceContext["completion_channel"] = command.CashierAttribution.CompletionChannel;
+        referenceContext["request_origin"] = finality.SourceChannel;
         referenceContext["cashier_display_name"] = command.CashierAttribution.CashierDisplayName.Trim();
         if (command.CashierAttribution.CashierUserId is { } cashierUserId)
             referenceContext["cashier_user_id"] = cashierUserId.ToString("D");
@@ -357,7 +358,7 @@ public sealed class ZeroPayableStatutoryFiscalIssuanceService : IZeroPayableStat
                 0,
                 currency,
                 finality.AppliedAt,
-                finality.SourceChannel,
+                command.CashierAttribution.CompletionChannel,
                 NonPercentageBenefitAmountMinorUnits: vatExclusiveBasis,
                 BeneficiaryIdentity: MapBeneficiary(beneficiaryIdentity)),
             SiteId: finality.SiteId,

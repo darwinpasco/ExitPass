@@ -202,7 +202,9 @@ public sealed class HttpManagementPitxSubmissionSource(
                 control.PriorState,
                 control.ProposedState,
                 control.EvidenceReference)).ToArray(),
-            MapEvidence(data.History.EvidenceDetails));
+            MapEvidence(data.History.EvidenceDetails),
+            MapSourceFacts(data.History.SourceFacts),
+            MapFinancialComparisons(data.History.FinancialComparisons));
 
         return new ManagementPitxSubmissionSourceResult(
             availability,
@@ -267,7 +269,9 @@ public sealed class HttpManagementPitxSubmissionSource(
             row.LastObservedAtUtc,
             row.AcceptedAtUtc,
             row.Blockers,
-            row.Exceptions);
+            row.Exceptions,
+            MapSourceFacts(row.SourceFacts),
+            MapFinancialComparisons(row.FinancialComparisons));
 
     private static ManagementPitxSubmissionAmount? MapAmount(SubmissionReportWireAmount? amount) =>
         amount is null
@@ -316,6 +320,123 @@ public sealed class HttpManagementPitxSubmissionSource(
         }
 
         return amounts.Select(amount => MapAmount(amount)!).ToArray();
+    }
+
+    private static ManagementPitxSubmissionSourceFacts? MapSourceFacts(SubmissionReportWireSourceFacts? facts) =>
+        facts is null
+            ? null
+            : new ManagementPitxSubmissionSourceFacts(
+                MapSourceBinding(facts.Binding),
+                MapCanonicalFinancial(facts.CanonicalFinancial),
+                MapChannelFact(facts.CompletionChannel),
+                MapChannelFact(facts.RequestOrigin),
+                facts.LegacyStatutorySourcePaymentChannel,
+                facts.SupplementState,
+                facts.SupplementReason,
+                MapSourceEvidence(facts.Supplement));
+
+    private static ManagementPitxSubmissionChannelFact MapChannelFact(SubmissionReportWireChannelFact? fact) =>
+        fact is null
+            ? throw new ManagementPitxSubmissionSourceUnavailableException("PITX_SUBMISSION_REPORT_RESPONSE_INVALID")
+            : new ManagementPitxSubmissionChannelFact(fact.Value, fact.State, fact.Provenance, fact.Reason);
+
+    private static ManagementPitxSubmissionSourceBinding? MapSourceBinding(SubmissionReportWireSourceBinding? binding) =>
+        binding is null
+            ? null
+            : new ManagementPitxSubmissionSourceBinding(
+                binding.StoreId,
+                binding.EventId,
+                binding.DeliveryId,
+                binding.StreamId,
+                binding.SourceSequence,
+                binding.DocumentId,
+                new ManagementPitxSubmissionSourceScope(
+                    binding.Source.SourceInstanceId,
+                    binding.Source.SitePosServerId,
+                    binding.Source.FiscalIdentityId,
+                    binding.Source.CurrencyCode),
+                binding.NormalizationFingerprint);
+
+    private static ManagementPitxSubmissionCanonicalFinancial? MapCanonicalFinancial(
+        SubmissionReportWireCanonicalFinancial? financial) =>
+        financial is null
+            ? null
+            : new ManagementPitxSubmissionCanonicalFinancial(
+                MapSourceAmounts(financial.Amounts),
+                RequireItems(financial.Taxes).Select(tax => new ManagementPitxSubmissionTaxFact(
+                    tax.TypeId,
+                    tax.ClassificationId,
+                    tax.Classification,
+                    tax.Rate,
+                    tax.BasisMinorUnits,
+                    tax.AmountMinorUnits,
+                    tax.Currency)).ToArray(),
+                RequireItems(financial.Totals).Select(total => new ManagementPitxSubmissionTotalFact(
+                    total.TypeId,
+                    total.TypeKey,
+                    total.AmountMinorUnits,
+                    total.Currency)).ToArray(),
+                financial.EntitlementType,
+                financial.BenefitClassification,
+                financial.VatTreatment,
+                financial.UnavailableReason);
+
+    private static ManagementPitxSubmissionSourceEvidence? MapSourceEvidence(
+        SubmissionReportWireSourceEvidence? evidence)
+    {
+        if (evidence is null)
+        {
+            return null;
+        }
+
+        var binding = MapSourceBinding(evidence.Binding) ??
+            throw new ManagementPitxSubmissionSourceUnavailableException("PITX_SUBMISSION_REPORT_RESPONSE_INVALID");
+        return new ManagementPitxSubmissionSourceEvidence(
+            binding,
+            evidence.RecordedAtUtc,
+            evidence.EvidenceReference,
+            evidence.EvidenceSha256,
+            evidence.CompletionChannel is null ? null : MapChannelFact(evidence.CompletionChannel),
+            evidence.RequestOrigin is null ? null : MapChannelFact(evidence.RequestOrigin),
+            evidence.IssuedInvoice is null ? null : new ManagementPitxSubmissionIssuedInvoice(
+                evidence.IssuedInvoice.InvoiceNumber,
+                evidence.IssuedInvoice.BusinessDate,
+                evidence.IssuedInvoice.IssuedAtUtc,
+                evidence.IssuedInvoice.TimestampProvenance,
+                MapSourceAmounts(evidence.IssuedInvoice.Amounts),
+                evidence.IssuedInvoice.EvidenceReference,
+                evidence.IssuedInvoice.EvidenceSha256));
+    }
+
+    private static IReadOnlyList<ManagementPitxSubmissionSourceAmount> MapSourceAmounts(
+        IReadOnlyList<SubmissionReportWireSourceAmount>? amounts) =>
+        RequireItems(amounts).Select(amount => new ManagementPitxSubmissionSourceAmount(
+            amount.Name,
+            amount.AmountMinorUnits,
+            amount.Currency)).ToArray();
+
+    private static IReadOnlyList<ManagementPitxSubmissionFinancialComparison> MapFinancialComparisons(
+        IReadOnlyList<SubmissionReportWireFinancialComparison>? comparisons) =>
+        comparisons is null
+            ? []
+            : RequireItems(comparisons).Select(comparison => new ManagementPitxSubmissionFinancialComparison(
+                comparison.Name,
+                comparison.State,
+                comparison.LeftView,
+                comparison.RightView,
+                comparison.LeftMinorUnits,
+                comparison.RightMinorUnits,
+                comparison.Currency,
+                comparison.Reason)).ToArray();
+
+    private static IReadOnlyList<T> RequireItems<T>(IReadOnlyList<T>? items) where T : class
+    {
+        if (items is null || items.Any(item => item is null))
+        {
+            throw new ManagementPitxSubmissionSourceUnavailableException("PITX_SUBMISSION_REPORT_RESPONSE_INVALID");
+        }
+
+        return items;
     }
 
     private static ManagementPitxSubmissionEvidenceDetails? MapEvidence(SubmissionReportWireEvidenceDetails? details) =>
@@ -479,6 +600,89 @@ public sealed class HttpManagementPitxSubmissionSource(
         string? MappingVersion,
         Guid? SourceTotalId);
 
+    private sealed record SubmissionReportWireSourceAmount(
+        string Name,
+        long AmountMinorUnits,
+        string Currency);
+
+    private sealed record SubmissionReportWireChannelFact(
+        string? Value,
+        string State,
+        string Provenance,
+        string? Reason);
+
+    private sealed record SubmissionReportWireSourceBinding(
+        string StoreId,
+        Guid EventId,
+        Guid? DeliveryId,
+        Guid StreamId,
+        long SourceSequence,
+        Guid DocumentId,
+        SubmissionReportWireSource Source,
+        string NormalizationFingerprint);
+
+    private sealed record SubmissionReportWireTaxFact(
+        Guid TypeId,
+        Guid ClassificationId,
+        string? Classification,
+        decimal? Rate,
+        long BasisMinorUnits,
+        long AmountMinorUnits,
+        string Currency);
+
+    private sealed record SubmissionReportWireTotalFact(
+        Guid TypeId,
+        string? TypeKey,
+        long AmountMinorUnits,
+        string Currency);
+
+    private sealed record SubmissionReportWireCanonicalFinancial(
+        IReadOnlyList<SubmissionReportWireSourceAmount> Amounts,
+        IReadOnlyList<SubmissionReportWireTaxFact> Taxes,
+        IReadOnlyList<SubmissionReportWireTotalFact> Totals,
+        string? EntitlementType,
+        string? BenefitClassification,
+        string? VatTreatment,
+        string? UnavailableReason);
+
+    private sealed record SubmissionReportWireIssuedInvoice(
+        string InvoiceNumber,
+        DateOnly? BusinessDate,
+        DateTimeOffset? IssuedAtUtc,
+        string TimestampProvenance,
+        IReadOnlyList<SubmissionReportWireSourceAmount> Amounts,
+        string EvidenceReference,
+        string EvidenceSha256);
+
+    private sealed record SubmissionReportWireSourceEvidence(
+        SubmissionReportWireSourceBinding Binding,
+        DateTimeOffset RecordedAtUtc,
+        string EvidenceReference,
+        string EvidenceSha256,
+        SubmissionReportWireChannelFact? CompletionChannel,
+        SubmissionReportWireChannelFact? RequestOrigin,
+        SubmissionReportWireIssuedInvoice? IssuedInvoice);
+
+    private sealed record SubmissionReportWireSourceFacts(
+        SubmissionReportWireSourceBinding? Binding,
+        SubmissionReportWireCanonicalFinancial? CanonicalFinancial,
+        SubmissionReportWireChannelFact CompletionChannel,
+        SubmissionReportWireChannelFact RequestOrigin,
+        string? LegacyStatutorySourcePaymentChannel,
+        string SupplementState,
+        string? SupplementReason,
+        SubmissionReportWireSourceEvidence? Supplement);
+
+    private sealed record SubmissionReportWireFinancialComparison(
+        string Name,
+        string State,
+        string LeftView,
+        string RightView,
+        long? LeftMinorUnits,
+        long? RightMinorUnits,
+        string? Currency,
+        string? Reason);
+
     private sealed record SubmissionReportWireRow(
         Guid EventId,
         Guid? DeliveryId,
@@ -514,7 +718,9 @@ public sealed class HttpManagementPitxSubmissionSource(
         DateTimeOffset? LastObservedAtUtc,
         DateTimeOffset? AcceptedAtUtc,
         IReadOnlyList<string> Blockers,
-        IReadOnlyList<string> Exceptions);
+        IReadOnlyList<string> Exceptions,
+        SubmissionReportWireSourceFacts? SourceFacts = null,
+        IReadOnlyList<SubmissionReportWireFinancialComparison>? FinancialComparisons = null);
 
     private sealed record SubmissionReportWireHistory(
         Guid EventId,
@@ -526,7 +732,9 @@ public sealed class HttpManagementPitxSubmissionSource(
         bool HasMoreControls,
         IReadOnlyList<SubmissionReportWireAttempt> Attempts,
         IReadOnlyList<SubmissionReportWireControl> Controls,
-        SubmissionReportWireEvidenceDetails? EvidenceDetails);
+        SubmissionReportWireEvidenceDetails? EvidenceDetails,
+        SubmissionReportWireSourceFacts? SourceFacts = null,
+        IReadOnlyList<SubmissionReportWireFinancialComparison>? FinancialComparisons = null);
 
     private sealed record SubmissionReportWireAttempt(
         string AttemptId,

@@ -1221,6 +1221,7 @@ public sealed class TerminalCashFiscalIssuanceService : ITerminalCashFiscalIssua
             ["entry_time"] = entryTime.ToString("O", CultureInfo.InvariantCulture),
             ["payment_time"] = paymentTime.ToString("O", CultureInfo.InvariantCulture),
             ["parking_duration"] = FormatParkingDuration(duration),
+            ["completion_channel"] = StatutoryDiscountSourceChannels.AssistedPaymentTerminal,
             ["cashier_display_name"] = RequireCashierDisplayName(cashPayment),
             ["tendered_amount_minor_units"] = cashPayment.AmountTenderedMinorUnits.ToString(CultureInfo.InvariantCulture),
             ["change_amount_minor_units"] = cashPayment.ChangeDueMinorUnits.ToString(CultureInfo.InvariantCulture)
@@ -1231,6 +1232,8 @@ public sealed class TerminalCashFiscalIssuanceService : ITerminalCashFiscalIssua
         {
             return context;
         }
+
+        context["request_origin"] = statutoryContext.SourceChannel;
 
         context["statutoryDiscountValidationId"] = statutoryContext.StatutoryDiscountValidationId.ToString("D");
         context["statutoryDiscountDecisionCommandId"] = statutoryContext.StatutoryDiscountDecisionCommandId.ToString("D");
