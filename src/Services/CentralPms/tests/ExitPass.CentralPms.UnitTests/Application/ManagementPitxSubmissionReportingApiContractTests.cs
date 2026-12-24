@@ -50,6 +50,24 @@ public sealed class ManagementPitxSubmissionReportingApiContractTests
     }
 
     [Fact]
+    public void BrowserRowAndHistoryContracts_CarryTypedSourceFactsAndComparisonsSeparately()
+    {
+        typeof(ManagementPitxSubmissionRow).GetProperty("SourceFacts").Should().NotBeNull();
+        typeof(ManagementPitxSubmissionRow).GetProperty("FinancialComparisons").Should().NotBeNull();
+        typeof(ManagementPitxSubmissionHistory).GetProperty("SourceFacts").Should().NotBeNull();
+        typeof(ManagementPitxSubmissionHistory).GetProperty("FinancialComparisons").Should().NotBeNull();
+
+        typeof(ManagementPitxSubmissionRowDto).GetProperty("SourceFacts")!.PropertyType
+            .Should().Be(typeof(ManagementPitxSubmissionSourceFactsDto));
+        typeof(ManagementPitxSubmissionRowDto).GetProperty("FinancialComparisons")!.PropertyType
+            .Should().Be(typeof(IReadOnlyList<ManagementPitxSubmissionFinancialComparisonDto>));
+        typeof(ManagementPitxSubmissionHistoryDto).GetProperty("SourceFacts")!.PropertyType
+            .Should().Be(typeof(ManagementPitxSubmissionSourceFactsDto));
+        typeof(ManagementPitxSubmissionHistoryDto).GetProperty("FinancialComparisons")!.PropertyType
+            .Should().Be(typeof(IReadOnlyList<ManagementPitxSubmissionFinancialComparisonDto>));
+    }
+
+    [Fact]
     public async Task DirectApiCall_WithDedicatedPermission_CanReachEndpoint()
     {
         var nextCalled = false;
