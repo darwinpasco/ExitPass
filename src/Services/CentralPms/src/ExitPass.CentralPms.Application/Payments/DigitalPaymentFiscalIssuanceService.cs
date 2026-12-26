@@ -161,7 +161,6 @@ public sealed class DigitalPaymentFiscalIssuanceService : IDigitalPaymentFiscalI
             ["site_id"] = context.SiteId.ToString("D"),
             ["site_group_id"] = context.SiteGroupId.ToString("D"),
             ["payment_channel"] = "DIGITAL",
-            ["completion_channel"] = StatutoryDiscountSourceChannels.WebPay,
             ["cashier_display_name"] = "System",
             ["fiscal_issuance_reference_id"] = reference.FiscalIssuanceReferenceId.ToString("D")
         };
@@ -174,7 +173,6 @@ public sealed class DigitalPaymentFiscalIssuanceService : IDigitalPaymentFiscalI
         AddDisplayFact(referenceContext, "payment_method", context.PaymentMethod);
         if (statutory is not null)
         {
-            referenceContext["request_origin"] = statutory.SourceChannel;
             AddStatutoryReferences(payableBasisContext, statutory);
             AddStatutoryReferences(lineContext, statutory);
             AddStatutoryReferences(referenceContext, statutory);

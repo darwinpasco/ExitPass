@@ -314,9 +314,7 @@ public static class ManagementPitxSubmissionReportingEndpoints
             row.LastObservedAtUtc,
             row.AcceptedAtUtc,
             row.Blockers,
-            row.Exceptions,
-            ToContract(row.SourceFacts),
-            (row.FinancialComparisons ?? []).Select(ToContract).ToArray());
+            row.Exceptions);
 
     private static ManagementPitxSubmissionAmountDto? ToContract(ManagementPitxSubmissionAmount? amount) =>
         amount is null
@@ -329,97 +327,6 @@ public static class ManagementPitxSubmissionReportingEndpoints
                 amount.AmountMinorUnits,
                 amount.MappingVersion,
                 amount.SourceTotalId);
-
-    private static ManagementPitxSubmissionSourceFactsDto? ToContract(ManagementPitxSubmissionSourceFacts? facts) =>
-        facts is null
-            ? null
-            : new ManagementPitxSubmissionSourceFactsDto(
-                ToContract(facts.Binding),
-                ToContract(facts.CanonicalFinancial),
-                ToContract(facts.CompletionChannel),
-                ToContract(facts.RequestOrigin),
-                facts.LegacyStatutorySourcePaymentChannel,
-                facts.SupplementState,
-                facts.SupplementReason,
-                ToContract(facts.Supplement));
-
-    private static ManagementPitxSubmissionChannelFactDto ToContract(ManagementPitxSubmissionChannelFact fact) =>
-        new(fact.Value, fact.State, fact.Provenance, fact.Reason);
-
-    private static ManagementPitxSubmissionSourceBindingDto? ToContract(ManagementPitxSubmissionSourceBinding? binding) =>
-        binding is null
-            ? null
-            : new ManagementPitxSubmissionSourceBindingDto(
-                binding.StoreId,
-                binding.EventId,
-                binding.DeliveryId,
-                binding.StreamId,
-                binding.SourceSequence,
-                binding.DocumentId,
-                new ManagementPitxSubmissionSourceScopeDto(
-                    binding.Source.SourceInstanceId,
-                    binding.Source.SitePosServerId,
-                    binding.Source.FiscalIdentityId,
-                    binding.Source.CurrencyCode),
-                binding.NormalizationFingerprint);
-
-    private static ManagementPitxSubmissionCanonicalFinancialDto? ToContract(
-        ManagementPitxSubmissionCanonicalFinancial? financial) =>
-        financial is null
-            ? null
-            : new ManagementPitxSubmissionCanonicalFinancialDto(
-                financial.Amounts.Select(ToContract).ToArray(),
-                financial.Taxes.Select(tax => new ManagementPitxSubmissionTaxFactDto(
-                    tax.TypeId,
-                    tax.ClassificationId,
-                    tax.Classification,
-                    tax.Rate,
-                    tax.BasisMinorUnits,
-                    tax.AmountMinorUnits,
-                    tax.Currency)).ToArray(),
-                financial.Totals.Select(total => new ManagementPitxSubmissionTotalFactDto(
-                    total.TypeId,
-                    total.TypeKey,
-                    total.AmountMinorUnits,
-                    total.Currency)).ToArray(),
-                financial.EntitlementType,
-                financial.BenefitClassification,
-                financial.VatTreatment,
-                financial.UnavailableReason);
-
-    private static ManagementPitxSubmissionSourceAmountDto ToContract(ManagementPitxSubmissionSourceAmount amount) =>
-        new(amount.Name, amount.AmountMinorUnits, amount.Currency);
-
-    private static ManagementPitxSubmissionSourceEvidenceDto? ToContract(ManagementPitxSubmissionSourceEvidence? evidence) =>
-        evidence is null
-            ? null
-            : new ManagementPitxSubmissionSourceEvidenceDto(
-                ToContract(evidence.Binding)!,
-                evidence.RecordedAtUtc,
-                evidence.EvidenceReference,
-                evidence.EvidenceSha256,
-                evidence.CompletionChannel is null ? null : ToContract(evidence.CompletionChannel),
-                evidence.RequestOrigin is null ? null : ToContract(evidence.RequestOrigin),
-                evidence.IssuedInvoice is null ? null : new ManagementPitxSubmissionIssuedInvoiceDto(
-                    evidence.IssuedInvoice.InvoiceNumber,
-                    evidence.IssuedInvoice.BusinessDate,
-                    evidence.IssuedInvoice.IssuedAtUtc,
-                    evidence.IssuedInvoice.TimestampProvenance,
-                    evidence.IssuedInvoice.Amounts.Select(ToContract).ToArray(),
-                    evidence.IssuedInvoice.EvidenceReference,
-                    evidence.IssuedInvoice.EvidenceSha256));
-
-    private static ManagementPitxSubmissionFinancialComparisonDto ToContract(
-        ManagementPitxSubmissionFinancialComparison comparison) =>
-        new(
-            comparison.Name,
-            comparison.State,
-            comparison.LeftView,
-            comparison.RightView,
-            comparison.LeftMinorUnits,
-            comparison.RightMinorUnits,
-            comparison.Currency,
-            comparison.Reason);
 
     private static ManagementPitxSubmissionHistoryDto ToContract(ManagementPitxSubmissionHistory history) =>
         new(
@@ -452,9 +359,7 @@ public static class ManagementPitxSubmissionReportingEndpoints
                 control.PriorState,
                 control.ProposedState,
                 control.EvidenceReference)).ToArray(),
-            history.EvidenceDetails is null ? null : ToContract(history.EvidenceDetails),
-            ToContract(history.SourceFacts),
-            (history.FinancialComparisons ?? []).Select(ToContract).ToArray());
+            history.EvidenceDetails is null ? null : ToContract(history.EvidenceDetails));
 
     private static ManagementPitxSubmissionEvidenceDetailsDto ToContract(ManagementPitxSubmissionEvidenceDetails details) =>
         new(

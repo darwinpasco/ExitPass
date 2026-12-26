@@ -83,95 +83,6 @@ public sealed record ManagementPitxSubmissionAmountDto(
     string? MappingVersion,
     Guid? SourceTotalId);
 
-public sealed record ManagementPitxSubmissionSourceAmountDto(
-    string Name,
-    long AmountMinorUnits,
-    string Currency);
-
-public sealed record ManagementPitxSubmissionChannelFactDto(
-    string? Value,
-    string State,
-    string Provenance,
-    string? Reason);
-
-public sealed record ManagementPitxSubmissionSourceScopeDto(
-    Guid SourceInstanceId,
-    Guid SitePosServerId,
-    Guid FiscalIdentityId,
-    string CurrencyCode);
-
-public sealed record ManagementPitxSubmissionSourceBindingDto(
-    string StoreId,
-    Guid EventId,
-    Guid? DeliveryId,
-    Guid StreamId,
-    long SourceSequence,
-    Guid DocumentId,
-    ManagementPitxSubmissionSourceScopeDto Source,
-    string NormalizationFingerprint);
-
-public sealed record ManagementPitxSubmissionTaxFactDto(
-    Guid TypeId,
-    Guid ClassificationId,
-    string? Classification,
-    decimal? Rate,
-    long BasisMinorUnits,
-    long AmountMinorUnits,
-    string Currency);
-
-public sealed record ManagementPitxSubmissionTotalFactDto(
-    Guid TypeId,
-    string? TypeKey,
-    long AmountMinorUnits,
-    string Currency);
-
-public sealed record ManagementPitxSubmissionCanonicalFinancialDto(
-    IReadOnlyList<ManagementPitxSubmissionSourceAmountDto> Amounts,
-    IReadOnlyList<ManagementPitxSubmissionTaxFactDto> Taxes,
-    IReadOnlyList<ManagementPitxSubmissionTotalFactDto> Totals,
-    string? EntitlementType,
-    string? BenefitClassification,
-    string? VatTreatment,
-    string? UnavailableReason);
-
-public sealed record ManagementPitxSubmissionIssuedInvoiceDto(
-    string InvoiceNumber,
-    DateOnly? BusinessDate,
-    DateTimeOffset? IssuedAtUtc,
-    string TimestampProvenance,
-    IReadOnlyList<ManagementPitxSubmissionSourceAmountDto> Amounts,
-    string EvidenceReference,
-    string EvidenceSha256);
-
-public sealed record ManagementPitxSubmissionSourceEvidenceDto(
-    ManagementPitxSubmissionSourceBindingDto Binding,
-    DateTimeOffset RecordedAtUtc,
-    string EvidenceReference,
-    string EvidenceSha256,
-    ManagementPitxSubmissionChannelFactDto? CompletionChannel,
-    ManagementPitxSubmissionChannelFactDto? RequestOrigin,
-    ManagementPitxSubmissionIssuedInvoiceDto? IssuedInvoice);
-
-public sealed record ManagementPitxSubmissionSourceFactsDto(
-    ManagementPitxSubmissionSourceBindingDto? Binding,
-    ManagementPitxSubmissionCanonicalFinancialDto? CanonicalFinancial,
-    ManagementPitxSubmissionChannelFactDto CompletionChannel,
-    ManagementPitxSubmissionChannelFactDto RequestOrigin,
-    string? LegacyStatutorySourcePaymentChannel,
-    string SupplementState,
-    string? SupplementReason,
-    ManagementPitxSubmissionSourceEvidenceDto? Supplement);
-
-public sealed record ManagementPitxSubmissionFinancialComparisonDto(
-    string Name,
-    string State,
-    string LeftView,
-    string RightView,
-    long? LeftMinorUnits,
-    long? RightMinorUnits,
-    string? Currency,
-    string? Reason);
-
 public sealed record ManagementPitxSubmissionRowDto(
     Guid EventId,
     Guid? DeliveryId,
@@ -207,9 +118,7 @@ public sealed record ManagementPitxSubmissionRowDto(
     DateTimeOffset? LastObservedAtUtc,
     DateTimeOffset? AcceptedAtUtc,
     IReadOnlyList<string> Blockers,
-    IReadOnlyList<string> Exceptions,
-    ManagementPitxSubmissionSourceFactsDto? SourceFacts = null,
-    IReadOnlyList<ManagementPitxSubmissionFinancialComparisonDto>? FinancialComparisons = null);
+    IReadOnlyList<string> Exceptions);
 
 public sealed record ManagementPitxSubmissionHistoryDto(
     Guid EventId,
@@ -220,9 +129,7 @@ public sealed record ManagementPitxSubmissionHistoryDto(
     bool HasMoreControls,
     IReadOnlyList<ManagementPitxSubmissionAttemptDto> Attempts,
     IReadOnlyList<ManagementPitxSubmissionControlDto> Controls,
-    ManagementPitxSubmissionEvidenceDetailsDto? EvidenceDetails,
-    ManagementPitxSubmissionSourceFactsDto? SourceFacts = null,
-    IReadOnlyList<ManagementPitxSubmissionFinancialComparisonDto>? FinancialComparisons = null);
+    ManagementPitxSubmissionEvidenceDetailsDto? EvidenceDetails);
 
 public sealed record ManagementPitxSubmissionAttemptDto(
     string AttemptId,

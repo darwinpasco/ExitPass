@@ -157,99 +157,6 @@ public sealed record ManagementPitxSubmissionAmount(
     string? MappingVersion,
     Guid? SourceTotalId);
 
-/// <summary>
-/// A retained source amount in source minor units. This is deliberately separate from the
-/// submitted PITX decimal-value contract and does not infer a provider gross/net meaning.
-/// </summary>
-public sealed record ManagementPitxSubmissionSourceAmount(
-    string Name,
-    long AmountMinorUnits,
-    string Currency);
-
-public sealed record ManagementPitxSubmissionChannelFact(
-    string? Value,
-    string State,
-    string Provenance,
-    string? Reason);
-
-public sealed record ManagementPitxSubmissionSourceScope(
-    Guid SourceInstanceId,
-    Guid SitePosServerId,
-    Guid FiscalIdentityId,
-    string CurrencyCode);
-
-public sealed record ManagementPitxSubmissionSourceBinding(
-    string StoreId,
-    Guid EventId,
-    Guid? DeliveryId,
-    Guid StreamId,
-    long SourceSequence,
-    Guid DocumentId,
-    ManagementPitxSubmissionSourceScope Source,
-    string NormalizationFingerprint);
-
-public sealed record ManagementPitxSubmissionTaxFact(
-    Guid TypeId,
-    Guid ClassificationId,
-    string? Classification,
-    decimal? Rate,
-    long BasisMinorUnits,
-    long AmountMinorUnits,
-    string Currency);
-
-public sealed record ManagementPitxSubmissionTotalFact(
-    Guid TypeId,
-    string? TypeKey,
-    long AmountMinorUnits,
-    string Currency);
-
-public sealed record ManagementPitxSubmissionCanonicalFinancial(
-    IReadOnlyList<ManagementPitxSubmissionSourceAmount> Amounts,
-    IReadOnlyList<ManagementPitxSubmissionTaxFact> Taxes,
-    IReadOnlyList<ManagementPitxSubmissionTotalFact> Totals,
-    string? EntitlementType,
-    string? BenefitClassification,
-    string? VatTreatment,
-    string? UnavailableReason);
-
-public sealed record ManagementPitxSubmissionIssuedInvoice(
-    string InvoiceNumber,
-    DateOnly? BusinessDate,
-    DateTimeOffset? IssuedAtUtc,
-    string TimestampProvenance,
-    IReadOnlyList<ManagementPitxSubmissionSourceAmount> Amounts,
-    string EvidenceReference,
-    string EvidenceSha256);
-
-public sealed record ManagementPitxSubmissionSourceEvidence(
-    ManagementPitxSubmissionSourceBinding Binding,
-    DateTimeOffset RecordedAtUtc,
-    string EvidenceReference,
-    string EvidenceSha256,
-    ManagementPitxSubmissionChannelFact? CompletionChannel,
-    ManagementPitxSubmissionChannelFact? RequestOrigin,
-    ManagementPitxSubmissionIssuedInvoice? IssuedInvoice);
-
-public sealed record ManagementPitxSubmissionSourceFacts(
-    ManagementPitxSubmissionSourceBinding? Binding,
-    ManagementPitxSubmissionCanonicalFinancial? CanonicalFinancial,
-    ManagementPitxSubmissionChannelFact CompletionChannel,
-    ManagementPitxSubmissionChannelFact RequestOrigin,
-    string? LegacyStatutorySourcePaymentChannel,
-    string SupplementState,
-    string? SupplementReason,
-    ManagementPitxSubmissionSourceEvidence? Supplement);
-
-public sealed record ManagementPitxSubmissionFinancialComparison(
-    string Name,
-    string State,
-    string LeftView,
-    string RightView,
-    long? LeftMinorUnits,
-    long? RightMinorUnits,
-    string? Currency,
-    string? Reason);
-
 public sealed record ManagementPitxSubmissionRow(
     Guid EventId,
     Guid? DeliveryId,
@@ -285,9 +192,7 @@ public sealed record ManagementPitxSubmissionRow(
     DateTimeOffset? LastObservedAtUtc,
     DateTimeOffset? AcceptedAtUtc,
     IReadOnlyList<string> Blockers,
-    IReadOnlyList<string> Exceptions,
-    ManagementPitxSubmissionSourceFacts? SourceFacts = null,
-    IReadOnlyList<ManagementPitxSubmissionFinancialComparison>? FinancialComparisons = null);
+    IReadOnlyList<string> Exceptions);
 
 public sealed record ManagementPitxSubmissionHistory(
     Guid EventId,
@@ -298,9 +203,7 @@ public sealed record ManagementPitxSubmissionHistory(
     bool HasMoreControls,
     IReadOnlyList<ManagementPitxSubmissionAttempt> Attempts,
     IReadOnlyList<ManagementPitxSubmissionControl> Controls,
-    ManagementPitxSubmissionEvidenceDetails? EvidenceDetails,
-    ManagementPitxSubmissionSourceFacts? SourceFacts = null,
-    IReadOnlyList<ManagementPitxSubmissionFinancialComparison>? FinancialComparisons = null);
+    ManagementPitxSubmissionEvidenceDetails? EvidenceDetails);
 
 public sealed record ManagementPitxSubmissionAttempt(
     string AttemptId,

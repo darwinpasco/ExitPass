@@ -30,18 +30,6 @@ public sealed class DigitalPaymentStatutoryFiscalIssuanceTests
     private static readonly Guid WebPayChannelTerminalId = Guid.Parse("76000000-0000-4000-8000-000000000016");
     private const string WebPayTerminalIdentifier = "PITX-L3-WEBPAY-01";
 
-    [Fact]
-    public async Task OrdinaryDigitalPayment_RecordsWebPayCompletionChannelWithoutRequestOrigin()
-    {
-        var fixture = CreateFixture(Context() with { AppliedStatutoryFiscalContext = null });
-
-        await fixture.Sut.IssueOrReadAsync(Command(), CancellationToken.None);
-
-        var request = new PosServerFiscalDocumentRequestMapper().Map(fixture.CapturedMapping!);
-        Assert.Equal("WEBPAY", request.ReferenceContext["completion_channel"]);
-        Assert.False(request.ReferenceContext.ContainsKey("request_origin"));
-    }
-
     [Theory]
     [InlineData(10_000, 8_929, 1_071)]
     [InlineData(35_000, 31_250, 3_750)]
@@ -79,8 +67,6 @@ public sealed class DigitalPaymentStatutoryFiscalIssuanceTests
         Assert.Equal("2026-08-24T00:36:00.0000000+00:00", request.ReferenceContext["entry_time"]);
         Assert.Equal("1 hour 24 minutes", request.ReferenceContext["parking_duration"]);
         Assert.Equal("GCASH", request.ReferenceContext["payment_method"]);
-        Assert.Equal(StatutoryDiscountSourceChannels.WebPay, request.ReferenceContext["completion_channel"]);
-        Assert.False(request.ReferenceContext.ContainsKey("request_origin"));
         Assert.Equal(WebPayChannelTerminalId, request.ChannelTerminalId);
         Assert.Equal(WebPayTerminalIdentifier, request.RuntimeTerminalRef);
 
@@ -184,8 +170,6 @@ public sealed class DigitalPaymentStatutoryFiscalIssuanceTests
         Assert.Equal("LOCAL_ORDINANCE", facts.PolicyReference.ResolutionBasis);
         Assert.Equal(PolicyId, facts.PolicyReference.AppliedPolicyReferenceId);
         Assert.Equal("WEBPAY", facts.SourcePaymentChannel);
-        Assert.Equal(StatutoryDiscountSourceChannels.WebPay, request.ReferenceContext["completion_channel"]);
-        Assert.Equal(StatutoryDiscountSourceChannels.WebPay, request.ReferenceContext["request_origin"]);
         Assert.Equal(1071, facts.VatAmountMinorUnits);
         Assert.Equal("VAT_INCLUSIVE_NO_EXEMPTION", facts.VatTreatment);
         Assert.Equal(10000, facts.FinalPayableAmountMinorUnits);

@@ -83,10 +83,6 @@ public sealed class TerminalCashFiscalIssuanceIntegrationTests
         Assert.Equal(EntryTime.ToString("O", CultureInfo.InvariantCulture), posIntegration.LastFiscalContext.ReferenceContext["entry_time"]);
         Assert.Equal(CashReceivedAt.ToString("O", CultureInfo.InvariantCulture), posIntegration.LastFiscalContext.ReferenceContext["payment_time"]);
         Assert.Equal("02:15:30", posIntegration.LastFiscalContext.ReferenceContext["parking_duration"]);
-        Assert.Equal(
-            StatutoryDiscountSourceChannels.AssistedPaymentTerminal,
-            posIntegration.LastFiscalContext.ReferenceContext["completion_channel"]);
-        Assert.False(posIntegration.LastFiscalContext.ReferenceContext.ContainsKey("request_origin"));
         Assert.Equal("10000", posIntegration.LastFiscalContext.ReferenceContext["tendered_amount_minor_units"]);
         Assert.Equal("0", posIntegration.LastFiscalContext.ReferenceContext["change_amount_minor_units"]);
         Assert.Equal(1, exitAuthorization.CallCount);
@@ -510,15 +506,11 @@ public sealed class TerminalCashFiscalIssuanceIntegrationTests
     {
         var repo = new InMemoryFiscalReferenceRepository();
         var posIntegration = new FakePosServerIntegration(repo, FiscalIssuancePosServerLiveIntegrationStatus.Applied);
-        var statutoryContext = StatutoryContext() with
-        {
-            SourceChannel = StatutoryDiscountSourceChannels.OperatorConsole
-        };
         var service = CreateService(
             CashPayment(amountDueMinorUnits: 10_000),
             repo,
             posIntegration,
-            new FakeStatutoryFiscalLinkageReader(TerminalCashStatutoryFiscalLinkageResult.Complete(statutoryContext)));
+            new FakeStatutoryFiscalLinkageReader(TerminalCashStatutoryFiscalLinkageResult.Complete(StatutoryContext())));
 
         await service.IssueOrReadAsync(Command(), CancellationToken.None);
 
@@ -566,10 +558,6 @@ public sealed class TerminalCashFiscalIssuanceIntegrationTests
         Assert.Equal(2_232, statutoryFacts.StatutoryDiscountAmountMinorUnits);
         Assert.Equal(10_000, statutoryFacts.FinalPayableAmountMinorUnits);
         Assert.Equal("ASSISTED_PAYMENT_TERMINAL", statutoryFacts.SourcePaymentChannel);
-        Assert.Equal(
-            StatutoryDiscountSourceChannels.AssistedPaymentTerminal,
-            fiscalContext.ReferenceContext["completion_channel"]);
-        Assert.Equal(StatutoryDiscountSourceChannels.OperatorConsole, fiscalContext.ReferenceContext["request_origin"]);
         Assert.Equal(TerminalCashTenderId, statutoryFacts.TerminalCashTenderId);
 
         var privilege = Assert.Single(fiscalContext.DiscountPrivilegeDetails);
