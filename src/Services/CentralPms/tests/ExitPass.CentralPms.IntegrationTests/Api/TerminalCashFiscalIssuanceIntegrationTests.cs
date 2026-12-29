@@ -167,6 +167,21 @@ public sealed class TerminalCashFiscalIssuanceIntegrationTests
 
         Assert.Equal("10000", posIntegration.LastFiscalContext!.ReferenceContext["tendered_amount_minor_units"]);
         Assert.Equal("5000", posIntegration.LastFiscalContext.ReferenceContext["change_amount_minor_units"]);
+        var context = posIntegration.LastFiscalContext;
+        var request = new PosServerFiscalDocumentRequestMapper().Map(context);
+        var line = Assert.Single(request.DocumentLines);
+        Assert.Equal(1m, line.Quantity);
+        Assert.Equal(5_000, line.UnitAmountMinorUnits);
+        Assert.Equal(4_464, line.GrossAmountMinorUnits);
+        Assert.Equal(0, line.DiscountAmountMinorUnits);
+        Assert.Equal(536, line.TaxAmountMinorUnits);
+        Assert.Equal(5_000, line.NetAmountMinorUnits);
+        Assert.Equal(5_000, context.PayableBasis.PayableAmountMinorUnits);
+        Assert.Equal(5_000, Assert.Single(context.Tenders).AmountMinorUnits);
+        Assert.Equal(5_000, Assert.Single(request.Totals).AmountMinorUnits);
+        var tax = Assert.Single(request.TaxDetails);
+        Assert.Equal(4_464, tax.TaxableAmountMinorUnits);
+        Assert.Equal(536, tax.TaxAmountMinorUnits);
     }
 
     [Fact]
@@ -287,6 +302,7 @@ public sealed class TerminalCashFiscalIssuanceIntegrationTests
     }
 
     [Theory]
+    [InlineData(5_000, 4_464, 536)]
     [InlineData(10_000, 8_929, 1_071)]
     [InlineData(35_000, 31_250, 3_750)]
     public async Task TerminalCashFiscalIssuance_OrdinaryPayment_MapsDigitalEquivalentVatInclusiveFacts(
@@ -305,7 +321,8 @@ public sealed class TerminalCashFiscalIssuanceIntegrationTests
 
         var request = new PosServerFiscalDocumentRequestMapper().Map(posIntegration.LastFiscalContext!);
         var line = Assert.Single(request.DocumentLines);
-        Assert.Equal(expectedVatableSalesMinorUnits, line.UnitAmountMinorUnits);
+        Assert.Equal(1m, line.Quantity);
+        Assert.Equal(grossAmountMinorUnits, line.UnitAmountMinorUnits);
         Assert.Equal(expectedVatableSalesMinorUnits, line.GrossAmountMinorUnits);
         Assert.Equal(0, line.DiscountAmountMinorUnits);
         Assert.Equal(expectedVatAmountMinorUnits, line.TaxAmountMinorUnits);
@@ -317,6 +334,8 @@ public sealed class TerminalCashFiscalIssuanceIntegrationTests
         Assert.Equal(12m, tax.TaxRate);
         Assert.Equal("VAT_INCLUSIVE_NO_EXEMPTION", tax.TaxContext["basis"]);
         Assert.Equal(grossAmountMinorUnits, tax.TaxableAmountMinorUnits + tax.TaxAmountMinorUnits);
+        Assert.Equal(grossAmountMinorUnits, posIntegration.LastFiscalContext!.PayableBasis.PayableAmountMinorUnits);
+        Assert.Equal(grossAmountMinorUnits, Assert.Single(posIntegration.LastFiscalContext.Tenders).AmountMinorUnits);
         Assert.Equal(grossAmountMinorUnits, Assert.Single(request.Totals).AmountMinorUnits);
     }
 
@@ -519,6 +538,8 @@ public sealed class TerminalCashFiscalIssuanceIntegrationTests
         Assert.Equal(10_000, fiscalContext.Tenders.Single().AmountMinorUnits);
         Assert.Equal(10_000, fiscalContext.Totals.Single().AmountMinorUnits);
         var line = Assert.Single(fiscalContext.DocumentLines);
+        Assert.Equal(1m, line.Quantity);
+        Assert.Equal(12_500, line.UnitAmountMinorUnits);
         Assert.Equal(11_161, line.GrossAmountMinorUnits);
         Assert.Equal(2_232, line.DiscountAmountMinorUnits);
         Assert.Equal(1_071, line.TaxAmountMinorUnits);
