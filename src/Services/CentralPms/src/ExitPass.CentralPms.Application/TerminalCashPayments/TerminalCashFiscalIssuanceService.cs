@@ -882,7 +882,7 @@ public sealed class TerminalCashFiscalIssuanceService : ITerminalCashFiscalIssua
                         ? "Parking fee - cash"
                         : "Parking fee - statutory discount applied",
                     Quantity: 1m,
-                    UnitAmountMinorUnits: lineGrossAmount,
+                    UnitAmountMinorUnits: statutoryContext?.OriginalAmountMinorUnits ?? cashPayment.AmountDueMinorUnits,
                     GrossAmountMinorUnits: lineGrossAmount,
                     DiscountAmountMinorUnits: discountAmount,
                     TaxAmountMinorUnits: taxAmount,
