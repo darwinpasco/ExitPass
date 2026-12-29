@@ -1,4 +1,4 @@
-import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "./App";
@@ -706,6 +706,142 @@ describe("ExitPass WebPay UI", () => {
     await userEvent.click(screen.getByRole("button", { name: /submit for review/i }));
   }
 
+  function expectPaymentMethodsHidden() {
+    expect(screen.queryByRole("heading", { name: /^payment method$/i })).not.toBeInTheDocument();
+    for (const method of ["QRPh", "GCash", "Maya", "Card"]) {
+      expect(screen.queryByRole("radio", { name: new RegExp(`^${method}`, "i") })).not.toBeInTheDocument();
+    }
+  }
+
+  it("PaymentMethodVisibility_HidesImmediatelyOnRequestAndOnlyExplicitRegularConfirmationRestoresIt", async () => {
+    const fetchMock = stubWebPayFetch();
+    render(<App />);
+    await resolveTicket();
+    expect(await screen.findByRole("heading", { name: /^payment method$/i })).toBeInTheDocument();
+
+    await userEvent.click(screen.getByRole("button", { name: /request statutory discount/i }));
+    expectPaymentMethodsHidden();
+    expect(screen.getByRole("button", { name: /take evidence photo/i })).toBeInTheDocument();
+    expect(routeCalls(fetchMock, "/v1/webpay/payment-intents")).toHaveLength(0);
+    expect(routeCalls(fetchMock, "/v1/webpay/statutory-discounts/decisions")).toHaveLength(0);
+
+    await userEvent.click(screen.getByRole("button", { name: /^cancel$/i }));
+    expectPaymentMethodsHidden();
+    await userEvent.click(screen.getByRole("button", { name: /pay regular amount/i }));
+    expect(screen.getByRole("dialog", { name: /proceed without the parking discount/i })).toBeInTheDocument();
+    expectPaymentMethodsHidden();
+    await userEvent.keyboard("{Escape}");
+    expectPaymentMethodsHidden();
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+
+    await userEvent.click(screen.getByRole("button", { name: /pay regular amount/i }));
+    await userEvent.click(screen.getByRole("button", { name: /keep waiting/i }));
+    expectPaymentMethodsHidden();
+    await userEvent.click(screen.getByRole("button", { name: /pay regular amount/i }));
+    await userEvent.click(screen.getByRole("button", { name: /continue with regular payment/i }));
+    expect(screen.getByRole("heading", { name: /^payment method$/i })).toBeInTheDocument();
+    for (const method of ["QRPh", "GCash", "Maya", "Card"]) {
+      expect(screen.getByRole("radio", { name: new RegExp(`^${method}`, "i") })).toBeInTheDocument();
+    }
+    expect(routeCalls(fetchMock, "/v1/webpay/payment-intents")).toHaveLength(0);
+
+    await userEvent.click(screen.getByRole("button", { name: /request statutory discount/i }));
+    expectPaymentMethodsHidden();
+    expect(routeCalls(fetchMock, "/v1/webpay/payment-intents")).toHaveLength(0);
+  });
+
+  it("PaymentMethodVisibility_RemainsHiddenDuringSubmissionAndPendingReview", async () => {
+    const baseFetch = stubWebPayFetch();
+    let releaseSubmit!: () => void;
+    const submitting = new Promise<void>((resolve) => { releaseSubmit = resolve; });
+    vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
+      if (url.endsWith("/v1/webpay/statutory-discounts/decisions") && init?.method === "POST") {
+        await submitting;
+      }
+      return baseFetch(url, init);
+    }));
+    render(<App />);
+    await submitBasicStatutoryRequest();
+    expect(screen.getByRole("button", { name: /submit for review/i })).toBeDisabled();
+    expectPaymentMethodsHidden();
+    await act(async () => { releaseSubmit(); });
+    expect(await screen.findByRole("heading", { name: /awaiting review|evidence processing/i })).toBeInTheDocument();
+    expectPaymentMethodsHidden();
+    expect(routeCalls(baseFetch, "/v1/webpay/payment-intents")).toHaveLength(0);
+  });
+
+  it.each(["visible action", "form submission"] as const)(
+    "RegularPaymentChoice_CancelledStatutoryFormCannotBypassConfirmationThrough %s",
+    async (action) => {
+      const fetchMock = stubWebPayFetch();
+      render(<App />);
+      await resolveTicket();
+      await screen.findByRole("heading", { name: /^payment method$/i });
+      await userEvent.click(screen.getByRole("button", { name: /request statutory discount/i }));
+      await userEvent.click(screen.getByRole("button", { name: /^cancel$/i }));
+      expectPaymentMethodsHidden();
+
+      const continueButton = screen.getByRole("button", { name: /^continue to payment$/i });
+      if (action === "visible action") {
+        await userEvent.click(continueButton);
+      } else {
+        await act(async () => { fireEvent.submit(continueButton.closest("form")!); });
+      }
+      await act(async () => {});
+
+      expect(routeCalls(fetchMock, "/v1/webpay/payment-intents")).toHaveLength(0);
+      expect(providerCheckoutMocks.redirect).not.toHaveBeenCalled();
+      expectPaymentMethodsHidden();
+      if (action === "visible action") {
+        expect(continueButton).toBeDisabled();
+      } else {
+        expect(screen.getByRole("alert")).toHaveTextContent(/pay regular amount.*confirm/i);
+      }
+    }
+  );
+
+  it("RegularPaymentChoice_CancelledRequestRequiresConfirmationThenSeparatePaymentAction", async () => {
+    const fetchMock = stubWebPayFetch();
+    render(<App />);
+    await resolveTicket();
+    await screen.findByRole("heading", { name: /^payment method$/i });
+    await userEvent.click(screen.getByRole("button", { name: /request statutory discount/i }));
+    await userEvent.click(screen.getByRole("button", { name: /^cancel$/i }));
+    expect(screen.getByRole("button", { name: /^continue to payment$/i })).toBeDisabled();
+
+    await userEvent.click(screen.getByRole("button", { name: /pay regular amount/i }));
+    await userEvent.click(screen.getByRole("button", { name: /continue with regular payment/i }));
+    expect(screen.getByRole("heading", { name: /^payment method$/i })).toBeInTheDocument();
+    expect(routeCalls(fetchMock, "/v1/webpay/payment-intents")).toHaveLength(0);
+    expect(providerCheckoutMocks.redirect).not.toHaveBeenCalled();
+
+    await userEvent.click(screen.getByRole("button", { name: /^continue to payment$/i }));
+    await waitFor(() => expect(routeCalls(fetchMock, "/v1/webpay/payment-intents")).toHaveLength(1));
+    expect(providerCheckoutMocks.redirect).toHaveBeenCalledTimes(1);
+  });
+
+  it("PaymentMethodVisibility_DoesNotFlashWhileRediscoveredRequestDetailsAreLoading", async () => {
+    const baseFetch = stubWebPayFetch({ statutoryRediscoveryPayload: statutoryPendingLifecycleRediscoveryResponse() });
+    let releaseRead!: () => void;
+    const loading = new Promise<void>((resolve) => { releaseRead = resolve; });
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      if (url.includes("/v1/webpay/statutory-discounts/decisions/") && init?.method === "GET") {
+        await loading;
+      }
+      return baseFetch(url, init);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    render(<App />);
+    await resolveTicket();
+    await waitFor(() => expect(fetchMock.mock.calls.some(([url, init]) =>
+      url.includes("/v1/webpay/statutory-discounts/decisions/") && init?.method === "GET")).toBe(true));
+    expectPaymentMethodsHidden();
+    await act(async () => { releaseRead(); });
+    expect(await screen.findByText(/existing statutory discount request was restored/i)).toBeInTheDocument();
+    expectPaymentMethodsHidden();
+    expect(routeCalls(baseFetch, "/v1/webpay/payment-intents")).toHaveLength(0);
+  });
+
   it("defaults to Plate lookup and focuses the plate input while preserving Ticket selection", async () => {
     stubWebPayFetch();
 
@@ -750,7 +886,7 @@ describe("ExitPass WebPay UI", () => {
     expect(screen.queryByLabelText(/expiry date/i)).not.toBeInTheDocument();
   });
 
-  it("WebPay_OnMobile_HidesTheGlobalPaymentCtaThroughoutEvidenceCaptureAndRestoresItAfterCancel", async () => {
+  it("WebPay_OnMobile_HidesTheGlobalPaymentCtaThroughoutEvidenceCaptureAndRequiresConfirmationAfterCancel", async () => {
     const originalInnerWidth = window.innerWidth;
     Object.defineProperty(window, "innerWidth", { configurable: true, value: 390 });
     stubWebPayFetch();
@@ -769,7 +905,8 @@ describe("ExitPass WebPay UI", () => {
     expect(screen.queryByRole("button", { name: /continue to payment/i })).not.toBeInTheDocument();
 
     await userEvent.click(screen.getByRole("button", { name: /^cancel$/i }));
-    expect(screen.getByRole("button", { name: /continue to payment/i })).toBeEnabled();
+    expect(screen.getByRole("button", { name: /continue to payment/i })).toBeDisabled();
+    expectPaymentMethodsHidden();
     Object.defineProperty(window, "innerWidth", { configurable: true, value: originalInnerWidth });
   });
 
@@ -1777,6 +1914,7 @@ describe("ExitPass WebPay UI", () => {
     render(<App />);
 
     await submitBasicStatutoryRequest();
+    expectPaymentMethodsHidden();
     await userEvent.type(screen.getByLabelText(/customer name/i), "Juan Dela Cruz");
     const payRegular = await screen.findByRole("button", { name: /pay regular amount/i });
     await waitFor(() => expect(payRegular).toBeEnabled(), { timeout: 6000 });
@@ -1787,12 +1925,14 @@ describe("ExitPass WebPay UI", () => {
     await userEvent.click(payRegular);
 
     expect(screen.getByRole("dialog", { name: /proceed without the parking discount/i })).toBeInTheDocument();
+    expectPaymentMethodsHidden();
     expect(routeCalls(fetchMock, "/v1/webpay/payment-intents")).toHaveLength(0);
     expect(screen.getByText(/approval after payment will not automatically refund or retroactively adjust/i)).toBeInTheDocument();
     await userEvent.click(screen.getByRole("button", { name: /keep waiting/i }));
 
     expect(screen.queryByRole("dialog", { name: /proceed without the parking discount/i })).not.toBeInTheDocument();
     expect(screen.getByRole("heading", { name: /awaiting review/i })).toBeInTheDocument();
+    expectPaymentMethodsHidden();
     expect(screen.getByLabelText(/customer name/i)).toHaveValue("Juan Dela Cruz");
     expect(fetchMock.mock.calls.filter((call) => String(call[0]).includes("/v1/webpay/payment-intents"))).toHaveLength(0);
   });
@@ -1803,6 +1943,7 @@ describe("ExitPass WebPay UI", () => {
     render(<App />);
 
     await submitBasicStatutoryRequest();
+    expectPaymentMethodsHidden();
     await userEvent.type(screen.getByLabelText(/customer name/i), "Juan Dela Cruz");
     await userEvent.type(screen.getByLabelText(/^address$/i), "Paranaque City");
     await userEvent.type(screen.getByLabelText(/^tin$/i), "123-456-789-000");
@@ -1810,6 +1951,7 @@ describe("ExitPass WebPay UI", () => {
     const payRegular = await screen.findByRole("button", { name: /pay regular amount/i });
     await waitFor(() => expect(payRegular).toBeEnabled(), { timeout: 6000 });
     await userEvent.click(payRegular);
+    expectPaymentMethodsHidden();
     await userEvent.click(screen.getByRole("button", { name: /continue with regular payment/i }));
 
     await waitFor(() => expect(screen.queryByRole("dialog", { name: /proceed without the parking discount/i })).not.toBeInTheDocument());
@@ -2492,6 +2634,7 @@ describe("ExitPass WebPay UI", () => {
     render(<App />);
 
     expect(await screen.findByText(/Existing statutory discount request restored/i)).toBeInTheDocument();
+    expectPaymentMethodsHidden();
     expect(await screen.findByRole("button", { name: /take evidence photo/i })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /^upload photo$/i })).toBeInTheDocument();
     const paths = fetchMock.mock.calls.map((call) => `${(call[1] as RequestInit | undefined)?.method ?? "GET"} ${String(call[0])}`);

@@ -521,7 +521,7 @@ export function App() {
       setStage("SESSION_RESOLVED");
       if (hasAuthoritativePayableBasis(response)) {
         void refreshStatutoryAvailability(response);
-        void rediscoverStatutoryPendingLifecycle(response, sessionGeneration);
+        await rediscoverStatutoryPendingLifecycle(response, sessionGeneration);
       } else {
         setStatutoryAvailabilityState(emptyStatutoryDiscountAvailabilityState);
         setStatutoryPendingLifecycle(null);
@@ -1019,6 +1019,7 @@ export function App() {
       currency: regularPaymentConfirmation.currency || resolvedSession.currency,
       tariffSnapshotId: regularPaymentConfirmation.tariffSnapshotId || resolvedSession.tariffSnapshotId
     });
+    setShowStatutoryDiscountForm(false);
     setRegularPaymentConfirmation(emptyRegularPaymentConfirmation);
     setError("");
   }
@@ -1151,6 +1152,11 @@ export function App() {
     const activeRecoveryRecord = statutoryRecoveryRecord;
     if (hasKnownInFlightStatutoryRecoveryStage(activeRecoveryRecord) && activeRecoveryRecord) {
       setError(getCrossTabRecoveryMessage(activeRecoveryRecord));
+      return;
+    }
+
+    if (statutoryDiscountPaymentBlocked) {
+      setError("Choose Pay regular amount and confirm before continuing to payment.");
       return;
     }
 
@@ -1616,17 +1622,23 @@ export function App() {
   const authoritativeSummary = hasAuthoritativePayableBasis(summary) ? summary : null;
   const isDegradedSession = Boolean(summary && !authoritativeSummary);
   const statutoryRecoveryMutationInFlight = hasKnownInFlightStatutoryRecoveryStage(statutoryRecoveryRecord);
+  const hasStatutoryRequest = showStatutoryDiscountForm || isPayablePending ||
+    Boolean(statutoryDiscountState.requestReference || statutoryDiscountState.decision) ||
+    statutoryPendingLifecycle?.classification === "FOUND" ||
+    Boolean(statutoryRecoveryRecord && (!summary || statutoryRecoveryRecord.parkingSessionId === summary.parkingSessionId));
   const canPayRegularWhilePending =
     stage === "SESSION_RESOLVED" &&
+    !regularPaymentSelection &&
     Boolean(resolvedSession) &&
     !isPaymentComplete &&
     !appliedStatutoryBasis &&
     !statutoryRecoveryMutationInFlight &&
-    (isPayablePending || Boolean(statutoryDiscountState.decision && isPendingReviewStatutoryDecision(statutoryDiscountState.decision)));
+    (showStatutoryDiscountForm || Boolean(statutoryDiscountState.requestReference) ||
+      isPayablePending || Boolean(statutoryDiscountState.decision && isPendingReviewStatutoryDecision(statutoryDiscountState.decision)));
   const statutoryDiscountPaymentBlocked =
     stage === "SESSION_RESOLVED" &&
     !regularPaymentSelection &&
-    (isPayablePending || (isActiveStatutoryWorkflow && !appliedStatutoryBasis));
+    (isPayablePending || (hasStatutoryRequest && !appliedStatutoryBasis));
   const statutoryRecoveryPaymentBlocked = stage === "SESSION_RESOLVED" && !regularPaymentSelection && statutoryRecoveryMutationInFlight;
   const coveredStatutoryEntitlements = getCoveredStatutoryEntitlementTypes(statutoryAvailabilityState.availability);
   const canStartStatutoryDiscountRequest = coveredStatutoryEntitlements.length > 0 || Boolean(statutoryDiscountState.decision);
@@ -1667,7 +1679,10 @@ export function App() {
             className="ghost-button"
             onClick={() => {
               clearStatutoryRecovery();
-              setStatutoryDiscountState(emptyStatutoryDiscountUiState);
+              setStatutoryDiscountState((current) => ({
+                ...emptyStatutoryDiscountUiState,
+                requestReference: current.requestReference || createRequestReference()
+              }));
               setStatutoryRecoveryMessage("This page's saved recovery details were cleared. Your submitted request was not cancelled.");
             }}
           >
@@ -1810,7 +1825,7 @@ export function App() {
           />
         )}
 
-        {!isDegradedSession && !regularPaymentSelection && summary && !isPaymentComplete && !isPayablePending &&
+        {!isDegradedSession && summary && !isPaymentComplete && !isPayablePending &&
           (stage === "SESSION_RESOLVED" || Boolean(statutoryDiscountState.decision && (stage === "HANDOFF_READY" || stage === "ACTIVE_ATTEMPT"))) && (
           <StatutoryDiscountRequestPanel
             readOnly={stage !== "SESSION_RESOLVED"}
@@ -1821,15 +1836,17 @@ export function App() {
             evidenceFile={statutoryEvidenceFile}
             evidenceFileError={statutoryEvidenceFileError}
             idReferenceValid={statutoryIdReferenceValid}
-            state={statutoryDiscountState}
+            state={regularPaymentSelection ? emptyStatutoryDiscountUiState : statutoryDiscountState}
             availabilityState={statutoryAvailabilityState}
-            pendingLifecycle={statutoryPendingLifecycle}
+            pendingLifecycle={regularPaymentSelection ? null : statutoryPendingLifecycle}
             coveredEntitlements={coveredStatutoryEntitlements}
             canStartRequest={canStartStatutoryDiscountRequest}
-            showForm={showStatutoryDiscountForm}
+            showForm={showStatutoryDiscountForm && !regularPaymentSelection}
             onShowForm={() => {
+              setRegularPaymentSelection(null);
+              setRegularPaymentConfirmation(emptyRegularPaymentConfirmation);
               setShowStatutoryDiscountForm(true);
-              setStatutoryDiscountState(emptyStatutoryDiscountUiState);
+              setStatutoryDiscountState({ ...emptyStatutoryDiscountUiState, requestReference: createRequestReference() });
               setStatutoryPendingLifecycle(null);
               clearStatutoryRecoveryRecord();
               statutoryRecoveryRecordRef.current = null;
@@ -1843,7 +1860,10 @@ export function App() {
               setStatutoryEvidenceFile(null);
               setStatutoryEvidenceFileError("");
               setStatutoryIdReferenceValid(true);
-              setStatutoryDiscountState(emptyStatutoryDiscountUiState);
+              setStatutoryDiscountState((current) => ({
+                ...emptyStatutoryDiscountUiState,
+                requestReference: current.requestReference
+              }));
               setStatutoryPendingLifecycle(null);
               clearStatutoryRecovery();
             }}
@@ -1868,7 +1888,8 @@ export function App() {
           />
         )}
 
-        {summary && !isDegradedSession && stage === "SESSION_RESOLVED" && !isPaymentComplete && !zeroPayableStatutoryCompletion && (
+        {summary && !isDegradedSession && stage === "SESSION_RESOLVED" && !isResolving && !isRestoringStatutoryRecovery &&
+          !isPaymentComplete && !zeroPayableStatutoryCompletion && (regularPaymentSelection || !hasStatutoryRequest) && (
         <section className="method-section" aria-labelledby="payment-method-heading">
           <h2 id="payment-method-heading">Payment method</h2>
           <div className="method-grid">
@@ -2272,6 +2293,21 @@ function StatutoryDiscountRequestPanel({
         </div>
       )}
 
+      {!readOnly && canPayRegularWhilePending && (!decision || isPendingReviewStatutoryDecision(decision)) && (
+        <div className="regular-payment-choice">
+          <button
+            type="button"
+            className="primary-button regular-payment-button"
+            onClick={onPayRegular}
+            ref={regularPaymentButtonRef}
+            disabled={state.isApplying}
+          >
+            Pay regular amount
+          </button>
+          <p>The parking discount is not applied. You may keep waiting or choose to pay the regular amount.</p>
+        </div>
+      )}
+
       {decision && copy && (
         <div className={`statutory-status is-${copy.tone}`} aria-live="polite">
           <div>
@@ -2378,20 +2414,7 @@ function StatutoryDiscountRequestPanel({
                   </button>
                 )}
               </div>
-              {canPayRegularWhilePending && isPendingReviewStatutoryDecision(decision) ? (
-                <div className="regular-payment-choice">
-                  <button
-                    type="button"
-                    className="primary-button regular-payment-button"
-                    onClick={onPayRegular}
-                    ref={regularPaymentButtonRef}
-                    disabled={state.isApplying}
-                  >
-                    Pay regular amount
-                  </button>
-                  <p>The parking discount is not applied while review is pending. You may keep waiting or choose to pay the regular amount.</p>
-                </div>
-              ) : (
+              {!(canPayRegularWhilePending && isPendingReviewStatutoryDecision(decision)) && (
                 <p className="statutory-copy">
                   {getStatutoryDiscountPaymentAvailabilityCopy(decision)}
                 </p>
