@@ -204,7 +204,7 @@ public sealed class DigitalPaymentFiscalIssuanceService : IDigitalPaymentFiscalI
                 statutory is null ? null : FiscalLineTypeCodeId,
                 statutory is null ? "Parking fee - digital payment" : "Parking fee - statutory discount applied",
                 1m,
-                lineGrossAmount,
+                statutory?.OriginalAmountMinorUnits ?? context.AmountMinorUnits,
                 lineGrossAmount,
                 discountAmount,
                 parkingVat?.VatAmountMinorUnits ?? ordinaryVat?.VatAmountMinorUnits ?? 0,

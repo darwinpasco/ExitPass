@@ -71,7 +71,8 @@ public sealed class DigitalPaymentStatutoryFiscalIssuanceTests
         Assert.Equal(WebPayTerminalIdentifier, request.RuntimeTerminalRef);
 
         var line = Assert.Single(request.DocumentLines);
-        Assert.Equal(expectedVatableSalesMinorUnits, line.UnitAmountMinorUnits);
+        Assert.Equal(1m, line.Quantity);
+        Assert.Equal(grossAmountMinorUnits, line.UnitAmountMinorUnits);
         Assert.Equal(expectedVatableSalesMinorUnits, line.GrossAmountMinorUnits);
         Assert.Equal(0, line.DiscountAmountMinorUnits);
         Assert.Equal(expectedVatAmountMinorUnits, line.TaxAmountMinorUnits);
@@ -91,6 +92,39 @@ public sealed class DigitalPaymentStatutoryFiscalIssuanceTests
         Assert.Equal("VAT_INCLUSIVE_NO_EXEMPTION", tax.TaxContext["basis"]);
         Assert.Equal(grossAmountMinorUnits, tax.TaxableAmountMinorUnits + tax.TaxAmountMinorUnits);
         Assert.Equal(line.TaxAmountMinorUnits, tax.TaxAmountMinorUnits);
+    }
+
+    [Theory]
+    [InlineData(5000, 4464, 536)]
+    [InlineData(35000, 31250, 3750)]
+    public async Task ParkingFeeUnit_ChangesOnlyTheUnitInputAndPreservesFiscalEconomics(
+        long parkingFee, long vatableSales, long vat)
+    {
+        var fixture = CreateFixture(Context() with
+        {
+            AmountMinorUnits = parkingFee,
+            AppliedStatutoryFiscalContext = null
+        });
+
+        await fixture.Sut.IssueOrReadAsync(Command(), CancellationToken.None);
+
+        var request = new PosServerFiscalDocumentRequestMapper().Map(fixture.CapturedMapping!);
+        var line = Assert.Single(request.DocumentLines);
+        Assert.Equal(1m, line.Quantity);
+        Assert.Equal(parkingFee, line.UnitAmountMinorUnits);
+        Assert.Equal(vatableSales, line.GrossAmountMinorUnits);
+        Assert.Equal(0, line.DiscountAmountMinorUnits);
+        Assert.Equal(vat, line.TaxAmountMinorUnits);
+        Assert.Equal(parkingFee, line.NetAmountMinorUnits);
+        var tax = Assert.Single(request.TaxDetails);
+        Assert.Equal(vatableSales, tax.TaxableAmountMinorUnits);
+        Assert.Equal(vat, tax.TaxAmountMinorUnits);
+        Assert.Equal(VatableTaxClassificationId, tax.TaxClassificationCodeId);
+        Assert.Equal(parkingFee, request.PayableBasis.PayableAmountMinorUnits);
+        Assert.Equal(parkingFee, Assert.Single(request.Totals).AmountMinorUnits);
+        Assert.Equal(parkingFee, Assert.Single(request.Tenders).AmountMinorUnits);
+        Assert.Empty(request.DiscountPrivilegeDetails);
+        Assert.Null(request.AppliedStatutoryFiscalFacts);
     }
 
     [Fact]
@@ -143,6 +177,8 @@ public sealed class DigitalPaymentStatutoryFiscalIssuanceTests
         Assert.Equal(10000, Assert.Single(request.Totals).AmountMinorUnits);
 
         var line = Assert.Single(request.DocumentLines);
+        Assert.Equal(1m, line.Quantity);
+        Assert.Equal(Context().AppliedStatutoryFiscalContext!.OriginalAmountMinorUnits, line.UnitAmountMinorUnits);
         Assert.Equal(11161, line.GrossAmountMinorUnits);
         Assert.Equal(2232, line.DiscountAmountMinorUnits);
         Assert.Equal(1071, line.TaxAmountMinorUnits);
