@@ -1155,6 +1155,11 @@ export function App() {
       return;
     }
 
+    if (statutoryDiscountPaymentBlocked) {
+      setError("Choose Pay regular amount and confirm before continuing to payment.");
+      return;
+    }
+
     await handleCreatePaymentIntent();
   }
 
@@ -1633,7 +1638,7 @@ export function App() {
   const statutoryDiscountPaymentBlocked =
     stage === "SESSION_RESOLVED" &&
     !regularPaymentSelection &&
-    (isPayablePending || (isActiveStatutoryWorkflow && !appliedStatutoryBasis));
+    (isPayablePending || (hasStatutoryRequest && !appliedStatutoryBasis));
   const statutoryRecoveryPaymentBlocked = stage === "SESSION_RESOLVED" && !regularPaymentSelection && statutoryRecoveryMutationInFlight;
   const coveredStatutoryEntitlements = getCoveredStatutoryEntitlementTypes(statutoryAvailabilityState.availability);
   const canStartStatutoryDiscountRequest = coveredStatutoryEntitlements.length > 0 || Boolean(statutoryDiscountState.decision);

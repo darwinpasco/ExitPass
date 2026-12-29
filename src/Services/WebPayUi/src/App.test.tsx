@@ -1,4 +1,4 @@
-import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "./App";
@@ -770,6 +770,56 @@ describe("ExitPass WebPay UI", () => {
     expect(routeCalls(baseFetch, "/v1/webpay/payment-intents")).toHaveLength(0);
   });
 
+  it.each(["visible action", "form submission"] as const)(
+    "RegularPaymentChoice_CancelledStatutoryFormCannotBypassConfirmationThrough %s",
+    async (action) => {
+      const fetchMock = stubWebPayFetch();
+      render(<App />);
+      await resolveTicket();
+      await screen.findByRole("heading", { name: /^payment method$/i });
+      await userEvent.click(screen.getByRole("button", { name: /request statutory discount/i }));
+      await userEvent.click(screen.getByRole("button", { name: /^cancel$/i }));
+      expectPaymentMethodsHidden();
+
+      const continueButton = screen.getByRole("button", { name: /^continue to payment$/i });
+      if (action === "visible action") {
+        await userEvent.click(continueButton);
+      } else {
+        await act(async () => { fireEvent.submit(continueButton.closest("form")!); });
+      }
+      await act(async () => {});
+
+      expect(routeCalls(fetchMock, "/v1/webpay/payment-intents")).toHaveLength(0);
+      expect(providerCheckoutMocks.redirect).not.toHaveBeenCalled();
+      expectPaymentMethodsHidden();
+      if (action === "visible action") {
+        expect(continueButton).toBeDisabled();
+      } else {
+        expect(screen.getByRole("alert")).toHaveTextContent(/pay regular amount.*confirm/i);
+      }
+    }
+  );
+
+  it("RegularPaymentChoice_CancelledRequestRequiresConfirmationThenSeparatePaymentAction", async () => {
+    const fetchMock = stubWebPayFetch();
+    render(<App />);
+    await resolveTicket();
+    await screen.findByRole("heading", { name: /^payment method$/i });
+    await userEvent.click(screen.getByRole("button", { name: /request statutory discount/i }));
+    await userEvent.click(screen.getByRole("button", { name: /^cancel$/i }));
+    expect(screen.getByRole("button", { name: /^continue to payment$/i })).toBeDisabled();
+
+    await userEvent.click(screen.getByRole("button", { name: /pay regular amount/i }));
+    await userEvent.click(screen.getByRole("button", { name: /continue with regular payment/i }));
+    expect(screen.getByRole("heading", { name: /^payment method$/i })).toBeInTheDocument();
+    expect(routeCalls(fetchMock, "/v1/webpay/payment-intents")).toHaveLength(0);
+    expect(providerCheckoutMocks.redirect).not.toHaveBeenCalled();
+
+    await userEvent.click(screen.getByRole("button", { name: /^continue to payment$/i }));
+    await waitFor(() => expect(routeCalls(fetchMock, "/v1/webpay/payment-intents")).toHaveLength(1));
+    expect(providerCheckoutMocks.redirect).toHaveBeenCalledTimes(1);
+  });
+
   it("PaymentMethodVisibility_DoesNotFlashWhileRediscoveredRequestDetailsAreLoading", async () => {
     const baseFetch = stubWebPayFetch({ statutoryRediscoveryPayload: statutoryPendingLifecycleRediscoveryResponse() });
     let releaseRead!: () => void;
@@ -836,7 +886,7 @@ describe("ExitPass WebPay UI", () => {
     expect(screen.queryByLabelText(/expiry date/i)).not.toBeInTheDocument();
   });
 
-  it("WebPay_OnMobile_HidesTheGlobalPaymentCtaThroughoutEvidenceCaptureAndRestoresItAfterCancel", async () => {
+  it("WebPay_OnMobile_HidesTheGlobalPaymentCtaThroughoutEvidenceCaptureAndRequiresConfirmationAfterCancel", async () => {
     const originalInnerWidth = window.innerWidth;
     Object.defineProperty(window, "innerWidth", { configurable: true, value: 390 });
     stubWebPayFetch();
@@ -855,7 +905,8 @@ describe("ExitPass WebPay UI", () => {
     expect(screen.queryByRole("button", { name: /continue to payment/i })).not.toBeInTheDocument();
 
     await userEvent.click(screen.getByRole("button", { name: /^cancel$/i }));
-    expect(screen.getByRole("button", { name: /continue to payment/i })).toBeEnabled();
+    expect(screen.getByRole("button", { name: /continue to payment/i })).toBeDisabled();
+    expectPaymentMethodsHidden();
     Object.defineProperty(window, "innerWidth", { configurable: true, value: originalInnerWidth });
   });
 
