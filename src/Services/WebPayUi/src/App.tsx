@@ -3235,8 +3235,35 @@ function SalesInvoicePresentationPanel({
   const canonicalText = receipt?.authoritativePresentation?.canonicalText ?? "";
   const hasCanonicalText = canonicalText.trim().length > 0;
   const receiptElementRef = useRef<HTMLElement>(null);
+  const receiptPreviewRef = useRef<HTMLDivElement>(null);
+  const receiptPreviewStageRef = useRef<HTMLDivElement>(null);
   const [isDownloading, setIsDownloading] = useState(false);
   const [downloadError, setDownloadError] = useState("");
+
+  useLayoutEffect(() => {
+    const paper = receiptElementRef.current;
+    const preview = receiptPreviewRef.current;
+    const stage = receiptPreviewStageRef.current;
+    if (!paper || !preview || !stage) return;
+    let active = true;
+    const updatePreview = () => {
+      if (!active) return;
+      fitSalesInvoiceCanonicalText(paper);
+      const size = getComputedStyle(paper);
+      const width = Number.parseFloat(size.width);
+      const height = Number.parseFloat(size.height);
+      const scale = Math.min(4 / 3, preview.clientWidth / width);
+      paper.style.transform = `scale(${scale})`;
+      stage.style.width = `${width * scale}px`;
+      stage.style.height = `${height * scale}px`;
+    };
+    updatePreview();
+    const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(updatePreview);
+    observer?.observe(preview);
+    observer?.observe(paper);
+    void document.fonts?.ready.then(updatePreview);
+    return () => { active = false; observer?.disconnect(); };
+  }, [canonicalText, status]);
 
   return (
     <section className="sales-invoice-panel" aria-labelledby="sales-invoice-heading">
@@ -3276,16 +3303,18 @@ function SalesInvoicePresentationPanel({
       )}
 
       {status === "available" && receipt && hasCanonicalText && (
-        <>
+        <div className="sales-invoice-preview" ref={receiptPreviewRef}>
+          <div className="sales-invoice-preview-stage" ref={receiptPreviewStageRef}>
           <article
             ref={receiptElementRef}
             className="thermal-receipt"
-            data-paper-width="80mm"
+            data-paper-width="57mm"
             aria-label="Printable Sales Invoice"
           >
             <pre className="canonical-sales-invoice-text">{canonicalText}</pre>
           </article>
-        </>
+          </div>
+        </div>
       )}
 
       {status !== "checking" && (
@@ -3357,6 +3386,21 @@ function ExitQrCodePanel({ ticketReference }: { ticketReference?: string }) {
   );
 }
 
+function fitSalesInvoiceCanonicalText(receiptElement: HTMLElement): void {
+  const text = receiptElement.querySelector<HTMLElement>(".canonical-sales-invoice-text");
+  const view = receiptElement.ownerDocument.defaultView;
+  if (!text || !view) return;
+  text.style.removeProperty("font-size");
+  const paperStyle = view.getComputedStyle(receiptElement);
+  const textStyle = view.getComputedStyle(text);
+  const available = Number.parseFloat(paperStyle.width)
+    - Number.parseFloat(paperStyle.paddingLeft) - Number.parseFloat(paperStyle.paddingRight);
+  const required = Number.parseFloat(textStyle.width);
+  if (required > available && available > 0) {
+    text.style.fontSize = `${Number.parseFloat(textStyle.fontSize) * (available - 0.1) / required}px`;
+  }
+}
+
 async function downloadSalesInvoicePdf(receiptElement: HTMLElement, fiscalDocumentNumber?: string | null): Promise<void> {
   const [{ default: html2canvas }, { jsPDF }] = await Promise.all([
     import("html2canvas"),
@@ -3366,12 +3410,22 @@ async function downloadSalesInvoicePdf(receiptElement: HTMLElement, fiscalDocume
     backgroundColor: "#ffffff",
     logging: false,
     scale: 2,
-    useCORS: true
+    useCORS: true,
+    windowWidth: 1024,
+    onclone: (clonedDocument, paper) => {
+      clonedDocument.body.appendChild(paper);
+      paper.dataset.siPdfCapture = "true";
+      Object.assign(paper.style, {
+        position: "absolute", left: "0", top: "0", width: "57mm", maxWidth: "none",
+        margin: "0", transform: "none", outline: "none"
+      });
+      fitSalesInvoiceCanonicalText(paper);
+    }
   });
-  const widthMm = 80;
+  const widthMm = 57;
   const heightMm = Math.max(1, (canvas.height * widthMm) / canvas.width);
   const pdf = new jsPDF({
-    orientation: "portrait",
+    orientation: heightMm >= widthMm ? "portrait" : "landscape",
     unit: "mm",
     format: [widthMm, heightMm],
     compress: true

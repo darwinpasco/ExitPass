@@ -1,4 +1,6 @@
 import { expect, test, type Page, type Request, type Route } from "@playwright/test";
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
 
 const baseFixtureUrl = `http://127.0.0.1:${process.env.WEBPAY_BROWSER_SMOKE_PORT ?? 5196}`;
 const ids = {
@@ -67,6 +69,23 @@ type RecordedFixtureResponse = {
 };
 
 const consoleMessagesByTest = new Map<string, string[]>();
+
+// Reuse the existing WebPay canonical receipt fixture; do not construct an invoice in production.
+const existingReceiptFixture = readFileSync(new URL("../src/App.test.tsx", import.meta.url), "utf8")
+  .match(/const canonicalSalesInvoiceText = (\[[\s\S]*?\])\.join\("\\r\\n"\) \+ "\\r\\n";/);
+if (!existingReceiptFixture) throw new Error("Existing canonical receipt fixture was not found.");
+const retainedReceiptPath = process.env.WEBPAY_SI_READONLY_RECEIPT_FIXTURE;
+const liveFormattingUrl = process.env.WEBPAY_SI_LIVE_URL;
+const retainedReceipt = retainedReceiptPath ? JSON.parse(readFileSync(retainedReceiptPath, "utf8")) : null;
+const canonicalReceiptFixture: string = retainedReceipt?.authoritativePresentation?.canonicalText
+  ?? (JSON.parse(existingReceiptFixture[1]) as string[]).join("\r\n") + "\r\n";
+const canonicalFixtureNumber = canonicalReceiptFixture.match(/^SI NO\s+([^\r\n]+)/m)![1].trim();
+const longCanonicalLine = canonicalReceiptFixture.split("\r\n")[1].repeat(4);
+const receiptFormattingCases = retainedReceipt ? [{ name: "canonical", text: canonicalReceiptFixture }] : [
+  { name: "canonical", text: canonicalReceiptFixture },
+  { name: "long-unchanged-line", text: canonicalReceiptFixture.replace("===== NOTHING FOLLOWS =====", `${longCanonicalLine}\r\n===== NOTHING FOLLOWS =====`) }
+];
+const formattingRasters = new Map<string, string>();
 
 test.beforeEach(async ({ page }, testInfo) => {
   await fetch(`${baseFixtureUrl}/__fixture/reset`, { method: "POST", body: "{}" });
@@ -220,7 +239,7 @@ test.describe("WebPay authoritative Sales Invoice browser smoke", () => {
     await expect(page.locator(".sales-invoice-panel")).not.toContainText("CASHLESS");
     await expect(page.getByRole("button", { name: /download sales invoice/i })).toBeVisible();
     const printableInvoice = page.getByLabel("Printable Sales Invoice");
-    await expect(printableInvoice).toHaveAttribute("data-paper-width", "80mm");
+    await expect(printableInvoice).toHaveAttribute("data-paper-width", "57mm");
     await expect(page.getByRole("group", { name: /receipt paper width/i })).toHaveCount(0);
     await expect(page.getByRole("button", { name: "57 mm" })).toHaveCount(0);
     await expect(page.getByRole("button", { name: "58 mm" })).toHaveCount(0);
@@ -260,6 +279,182 @@ test.describe("WebPay authoritative Sales Invoice browser smoke", () => {
     await expectNoDuplicatePaymentOrFiscalSubmission();
     await expectApiBoundary(apiRequests);
   });
+
+  for (const viewport of [{ width: 1280, height: 900 }, { width: 390, height: 844 }, { width: 320, height: 740 }]) {
+    test(`57mm SI formatting and actual PDF at ${viewport.width}px`, async ({ page }, testInfo) => {
+      const apiRequests = collectApiRequests(page);
+      await page.setViewportSize(viewport);
+      let returnedCanonical = canonicalReceiptFixture;
+      const blockedWrites: string[] = [];
+      // The legacy browser server omits canonicalText. Supply the existing canonical fixture
+      // only in this read-only mock response, without changing the server or any API contract.
+      if (liveFormattingUrl) {
+        expect(new URL(liveFormattingUrl).origin).toBe("https://dev-webpay.ngrok.dev");
+        expect(retainedReceipt).not.toBeNull();
+        await page.route("**/*", async (route) => {
+          if (!["GET", "HEAD"].includes(route.request().method())) {
+            blockedWrites.push(`${route.request().method()} ${new URL(route.request().url()).pathname}`);
+            await route.abort("blockedbyclient");
+          } else await route.continue();
+        });
+      } else await page.route("**/v1/webpay/payment-attempts/*/receipt-presentation", async (route) => {
+        const response = await route.fetch();
+        const body = await response.json();
+        await route.fulfill({ response, json: {
+          ...body,
+          fiscalDocumentNumber: canonicalFixtureNumber,
+          authoritativePresentation: { ...body.authoritativePresentation, canonicalText: returnedCanonical }
+        } });
+      });
+      await page.addInitScript(() => {
+        const state = window as typeof window & { siExportLayout?: Record<string, unknown>; siRaster?: { width: number; height: number; data: string } };
+        const removeChild = Node.prototype.removeChild;
+        Node.prototype.removeChild = function<T extends Node>(child: T): T {
+          if (child instanceof HTMLIFrameElement && child.classList.contains("html2canvas-container")) {
+            const paper = child.contentDocument?.querySelector<HTMLElement>("[data-si-pdf-capture]");
+            const text = paper?.querySelector<HTMLElement>("pre");
+            const view = child.contentWindow;
+            if (paper && text && view) {
+              const style = view.getComputedStyle(paper);
+              const font = view.getComputedStyle(text);
+              const bounds = paper.getBoundingClientRect();
+              const block = text.getBoundingClientRect();
+              state.siExportLayout = {
+                canonical: text.textContent,
+                width: bounds.width, height: bounds.height,
+                fontFamily: font.fontFamily, fontPx: Number.parseFloat(font.fontSize),
+                lineHeight: Number.parseFloat(font.lineHeight), whiteSpace: font.whiteSpace,
+                padding: [style.paddingTop, style.paddingRight, style.paddingBottom, style.paddingLeft].map(Number.parseFloat),
+                transform: style.transform,
+                centered: Math.abs((block.left + block.right) / 2 - (bounds.left + bounds.right) / 2),
+                blockWidth: block.width,
+                contentWidth: bounds.width - Number.parseFloat(style.paddingLeft) - Number.parseFloat(style.paddingRight),
+                scrollWidth: text.scrollWidth, clientWidth: text.clientWidth
+              };
+            }
+          }
+          return removeChild.call(this, child) as T;
+        };
+        const toDataUrl = HTMLCanvasElement.prototype.toDataURL;
+        HTMLCanvasElement.prototype.toDataURL = function(type?: string, quality?: unknown): string {
+          const data = toDataUrl.call(this, type, quality);
+          if (type === "image/png" && this.width >= 420 && this.width <= 440) {
+            state.siRaster = { width: this.width, height: this.height, data };
+          }
+          return data;
+        };
+      });
+
+      for (const fixture of receiptFormattingCases) {
+        returnedCanonical = fixture.text;
+        if (liveFormattingUrl) await page.goto(liveFormattingUrl);
+        else await openReturnPage(page, ids.available);
+        const invoice = page.getByLabel("Printable Sales Invoice");
+        await expect(invoice).toHaveAttribute("data-paper-width", "57mm");
+        await expect.poll(() => invoice.locator("pre").evaluate((element) => element.textContent)).toBe(fixture.text);
+        await page.evaluate(() => document.fonts.ready);
+        const screen = await invoice.evaluate((paper) => {
+          const text = paper.querySelector<HTMLElement>("pre")!;
+          const style = getComputedStyle(paper);
+          const font = getComputedStyle(text);
+          const bounds = paper.getBoundingClientRect();
+          const viewportBounds = paper.closest(".sales-invoice-preview")!.getBoundingClientRect();
+          const block = text.getBoundingClientRect();
+          return {
+            canonical: text.textContent, logicalWidth: Number.parseFloat(style.width),
+            fontFamily: font.fontFamily, fontPx: Number.parseFloat(font.fontSize),
+            lineHeight: Number.parseFloat(font.lineHeight), whiteSpace: font.whiteSpace,
+            padding: [style.paddingTop, style.paddingRight, style.paddingBottom, style.paddingLeft].map(Number.parseFloat),
+            screenScale: new DOMMatrixReadOnly(style.transform).a,
+            paperWithinViewport: bounds.left >= viewportBounds.left - 0.5 && bounds.right <= viewportBounds.right + 0.5,
+            centered: Math.abs((block.left + block.right) / 2 - (bounds.left + bounds.right) / 2),
+            blockWidth: Number.parseFloat(font.width),
+            contentWidth: Number.parseFloat(style.width) - Number.parseFloat(style.paddingLeft) - Number.parseFloat(style.paddingRight),
+            scrollWidth: text.scrollWidth, clientWidth: text.clientWidth
+          };
+        });
+        expect(screen.canonical).toBe(fixture.text);
+        expect(screen.logicalWidth * 25.4 / 96).toBeCloseTo(57, 2);
+        expect(screen.fontFamily).toContain("Consolas");
+        expect(screen.whiteSpace).toBe("pre");
+        expect(screen.lineHeight / screen.fontPx).toBeCloseTo(1.2, 2);
+        screen.padding.forEach((value) => expect(value * 25.4 / 96).toBeCloseTo(2.4975, 2));
+        expect(screen.blockWidth).toBeLessThanOrEqual(screen.contentWidth + 0.2);
+        expect(screen.scrollWidth).toBeLessThanOrEqual(screen.clientWidth + 1);
+        expect(screen.centered).toBeLessThan(0.5);
+        expect(screen.paperWithinViewport).toBe(true);
+        expect(screen.screenScale).toBeLessThanOrEqual(4 / 3 + 0.00001);
+        if (fixture.name === "canonical") expect(screen.fontPx * 25.4 / 96).toBeCloseTo(2.4375, 2);
+        else expect(screen.fontPx * 25.4 / 96).toBeLessThan(2.4375);
+
+        const downloadPromise = page.waitForEvent("download");
+        await page.getByRole("button", { name: /download sales invoice/i }).click();
+        const download = await downloadPromise;
+        expect(download.suggestedFilename()).toBe(`${canonicalFixtureNumber}.pdf`);
+        const path = await download.path();
+        expect(path).not.toBeNull();
+        const pdf = readFileSync(path!);
+        expect(pdf.subarray(0, 5).toString()).toBe("%PDF-");
+        const pdfText = pdf.toString("latin1");
+        const mediaBox = pdfText.match(/\/MediaBox\s*\[\s*0\s+0\s+([\d.]+)\s+([\d.]+)\s*\]/);
+        expect(mediaBox).not.toBeNull();
+        const widthMm = Number(mediaBox![1]) * 25.4 / 72;
+        const heightMm = Number(mediaBox![2]) * 25.4 / 72;
+        expect(widthMm).toBeCloseTo(57, 2);
+        const captured = await page.evaluate(() => {
+          const state = window as typeof window & { siExportLayout?: Record<string, unknown>; siRaster?: { width: number; height: number; data: string } };
+          return { layout: state.siExportLayout, raster: state.siRaster };
+        });
+        const layout = captured.layout as typeof screen & { width: number; height: number; transform: string };
+        const raster = captured.raster!;
+        expect(layout.canonical).toBe(fixture.text);
+        expect(layout.fontFamily).toBe(screen.fontFamily);
+        expect(layout.fontPx).toBeCloseTo(screen.fontPx, 3);
+        expect(layout.padding).toEqual(screen.padding);
+        expect(layout.transform).toBe("none");
+        expect(layout.width * 25.4 / 96).toBeCloseTo(57, 2);
+        expect(layout.blockWidth).toBeLessThanOrEqual(layout.contentWidth + 0.2);
+        expect(layout.scrollWidth).toBeLessThanOrEqual(layout.clientWidth + 1);
+        expect(layout.centered).toBeLessThan(0.5);
+        // html2canvas rounds CSS bounds up before applying the retained 2x raster scale.
+        expect(raster.width).toBe(Math.ceil(layout.width) * 2);
+        expect(raster.height).toBe(Math.ceil(layout.height) * 2);
+        expect(heightMm).toBeCloseTo(raster.height * 57 / raster.width, 2);
+        const pdfFontMm = layout.fontPx * 2 * widthMm / raster.width;
+        const pdfPaddingMm = layout.padding.map((value) => value * 2 * widthMm / raster.width);
+        expect(Math.abs(pdfFontMm - screen.fontPx * 25.4 / 96)).toBeLessThan(0.01);
+        pdfPaddingMm.forEach((value) => expect(Math.abs(value - 2.4975)).toBeLessThan(0.01));
+        expect(pdfText).toMatch(new RegExp(`/Width ${raster.width}\\b`));
+        expect(pdfText).toMatch(new RegExp(`/Height ${raster.height}\\b`));
+        const png = Buffer.from(raster.data.split(",")[1], "base64");
+        const rasterHash = createHash("sha256").update(png).digest("hex");
+        const existingHash = formattingRasters.get(fixture.name);
+        if (existingHash) expect(rasterHash).toBe(existingHash);
+        else formattingRasters.set(fixture.name, rasterHash);
+        await testInfo.attach(`${fixture.name}-57mm.pdf`, { body: pdf, contentType: "application/pdf" });
+        await testInfo.attach(`${fixture.name}-export.png`, { body: png, contentType: "image/png" });
+        await testInfo.attach(`${fixture.name}-measured-layout.json`, { body: JSON.stringify({ viewport, screen, layout, widthMm, heightMm, pdfFontMm, pdfFontPt: pdfFontMm * 72 / 25.4, pdfPaddingMm, rasterWidth: raster.width, rasterHeight: raster.height, rasterHash }), contentType: "application/json" });
+        await expect.poll(() => invoice.locator("pre").evaluate((element) => element.textContent)).toBe(fixture.text);
+        if (liveFormattingUrl) {
+          expect(blockedWrites).toEqual([]);
+          expect(apiRequests.length).toBeGreaterThan(0);
+          for (const request of apiRequests) {
+            expect(request.method()).toBe("GET");
+            const url = new URL(request.url());
+            expect(url.origin).toBe("https://dev-webpay.ngrok.dev");
+            expect(url.pathname).toMatch(/^\/v1\/webpay\//);
+            const headers = await request.allHeaders();
+            for (const name of ["authorization", "x-posserver-admin-key", "x-posserver-admin-permission", "x-exitpass-service-identity-id", "x-exitpass-permissions"]) {
+              expect(headers[name]).toBeUndefined();
+            }
+          }
+        } else {
+          await expectNoDuplicatePaymentOrFiscalSubmission();
+          await expectApiBoundary(apiRequests);
+        }
+      }
+    });
+  }
 
   test("expired transaction reference is safe and does not create a fallback receipt", async ({ page }) => {
     const apiRequests = collectApiRequests(page);

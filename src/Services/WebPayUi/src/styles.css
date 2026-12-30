@@ -710,25 +710,44 @@ summary:focus-visible {
   margin-top: 1rem;
 }
 
+.sales-invoice-preview {
+  display: flex;
+  justify-content: center;
+  width: 100%;
+  min-width: 0;
+}
+
+.sales-invoice-preview-stage {
+  position: relative;
+  flex: none;
+  width: 57mm;
+}
+
 .thermal-receipt {
   box-sizing: border-box;
-  width: min(100%, 80mm);
-  margin-inline: auto;
-  padding: 4mm;
-  border: 1px solid #667085;
+  position: absolute;
+  width: 57mm;
+  max-width: none;
+  margin: 0;
+  padding: 2.4975mm;
+  border: 0;
+  outline: 1px solid #667085;
   color: #000000;
   background: #ffffff;
-  font-family: "Courier New", Courier, monospace;
-  font-size: 11px;
-  line-height: 1.25;
+  font-family: Consolas, "Courier New", monospace;
+  font-size: 2.4375mm;
+  line-height: 1.2;
+  transform-origin: top left;
 }
 
 .canonical-sales-invoice-text {
-  min-width: max-content;
-  margin: 0;
+  width: max-content;
+  min-width: 35ch;
+  margin: 0 auto;
   color: inherit;
   font: inherit;
   line-height: inherit;
+  letter-spacing: 0;
   white-space: pre;
 }
 
@@ -934,9 +953,19 @@ summary:focus-visible {
   }
 
   .thermal-receipt {
-    width: 80mm;
-    max-width: 80mm;
+    position: static;
+    width: 57mm;
+    max-width: 57mm;
     border: 0;
+    outline: 0;
+    transform: none !important;
+  }
+
+  .sales-invoice-preview,
+  .sales-invoice-preview-stage {
+    display: block;
+    width: 57mm !important;
+    height: auto !important;
   }
 }
 
